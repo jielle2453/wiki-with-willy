@@ -1,7 +1,7 @@
 """整理 ingest 的介面（D-132、D-134、D-135）：cards.todo 的結果算成 plan、asks、tell 三樣，併進 --json。
 
 plan：照順序要做的事，每步 {"step","items","do","read"}；多量先問時只留 sync。做卡、抽日程、寫綜合卡收成一步 dispatch
-      （kb cards dispatch --json，交給背景的 card-maker，D-196～D-198）；link 條目、檔名像密碼的、記過有密碼的留一步 cards 給主對話。
+      （kb cards dispatch --json，D-196～D-198；誰做照 batches.helper_mode，#85）；link 條目、檔名像密碼的、記過有密碼的留一步 cards 給主對話。
 asks：排好序、編好號的問題，每題 {"id","kind","question","results":[{"n","label","do","strict","fill"}]}；
       順序：實體夾或綜合卡不見 → 原檔不見 → 裁示遇到原檔改版（ruling_recheck）→ 逾期、日程有出入、結案 → 草稿還在等（draft，
       produce）→ 收件匣的檔要放哪（inbox_place，收件匣第 5 點）→ 名字確認；
@@ -10,7 +10,8 @@ tell：回答末尾要講的現成句子；兩份寫法不同的（待處理 con
 密碼與守門（D-181、D-182、D-183）：plan 多 unlock_same_kind（授權過的種類在、待處理有新的「有密碼」PDF：列檔與每一種的例子給 AI 判斷，
 排在寫卡之前、份數算進 ingest_auto_max）；asks 多 credential_same_kind（有帶 label 的「可以讀」裁示時，每份新的檔名像密碼的檔一題，
 排在原檔不見之後）；tell 的「有密碼」PDF 與 Word／Excel 分開講、不製卡的密碼檔接「要讓我讀哪一份跟我說」、這一回合用存好的密碼開了的講一句。
-announce：要整理的份數在 ingest_auto_max 以內時，開始整理前先說的一句（份數、大約多久、要停說一聲，D-199、D-200），否則 None；
+announce：要整理的份數在 ingest_auto_max 以內時，開始整理前先說的一句（份數、大約多久、怎麼停，照主對話做或派製卡助手分兩句，
+      D-199、D-200、#85），否則 None；份數多那題 batch 在 card_helper 是 ask 時三個結果（派助手並記 always／自己做並記 never／之後再說）；
       kb asks（tell_all 是 False）不帶這鍵。
 名字（D-202，build 第 7 點）：有到門檻還沒確認的新名字（synthesis_new 沒確認的、unconfirmed_names）時，plan 最前面多一步 names：
 AI 讀掛的卡判斷，有把握的 kb entity accept（記成 AI 判斷，算確認），有疑慮的不動、留給 asks 的名字題；
@@ -44,6 +45,7 @@ PURGE_STEPS = ("purge_synthesis", "purge")
 DISPATCH = "kb cards dispatch --json"
 RESUME = "resume"
 RESUME_NOTE = "這個對話說過停：客戶說「整理」「繼續整理」才跑 do 接著做；沒說就不做，照常回答"
+PAUSED_NOTE = "上一次整理停在一半：客戶說好、「整理」「繼續整理」才跑 do 接著做；沒說就不做，照常回答，不要說她按了停止"  # #85 裁定 7
 NAMES = "names"
 NAMES_DO = "到門檻的新名字：有把握的 kb entity accept，有疑慮的留給 asks"  # D-202
 JUDGED_TELL = "名字有把握的我直接登記了 {n} 個（{names}）；要看名單或有不對的跟我說"
@@ -51,8 +53,14 @@ JUDGED_SHOWN = 5
 TAGGED_TELL = "{name}標了：{what}"  # 標籤字典第五節（D-238）：這一回合標籤正本多了的詞（D-505，沒有綜合卡的也講）
 TAGGED_MORE = "另外 {n} 個也照字典標了"
 TAGGED_SHOWN = 3
-ANNOUNCE = "有 {n} 份要整理，大約{how_long}；要停的話跟我說一聲"  # 門檻內開始前先說（D-199、D-200）：背景整理時打字就停得下來
-BATCH_QUESTION = "有 {n} 份要整理，大約{how_long}；份數多，會用掉比平常多的額度。現在做嗎？"  # D-199：只講時間，用量一句話
+# 門檻內開始前先說（D-199、D-200）：鍵是主對話自己做嗎（#85）。自己做時打字停不下來，要按停止；派助手時打字就停得下來
+ANNOUNCE = {True: "有 {n} 份要整理，大約{how_long}，我做完再回答你；要停按停止",
+            False: "有 {n} 份要整理，大約{how_long}；要停的話跟我說一聲"}
+# 份數多那題（D-199：只講時間，用量一句話）：鍵是 card_helper 的模式；ask 兩種時間都講、讓她選誰做（#85，不寫「比較省」）
+BATCH_QUESTION = {"ask": "有 {n} 份要整理，份數多，會用掉比平常多的額度。要我自己做（大約{alone}，做完前要等我）"
+                         "還是派製卡助手在背景做（大約{helper}，這期間照常問我）？",
+                  "always": "有 {n} 份要整理，大約{helper}；份數多，會用掉比平常多的額度。現在做嗎？",
+                  "never": "有 {n} 份要整理，大約{alone}；份數多，會用掉比平常多的額度。現在做嗎？"}
 UNREADABLE_LISTED = 5
 PENDING_FILE = "記在 系統/待處理.md"
 # 讀不到的原因（convert 會記進待處理的那幾種）→ 客戶怎麼辦；這是講法的唯一來源，commands.md 只指向 tell
@@ -156,7 +164,7 @@ def build(out, vault, config, tell_all=True):
         return {"plan": steps, "asks": _number(asks), "tell": agenda.tell_lines(vault) + _tagged_tell(vault),
                 "set_aside": hidden}
     waiting = _waiting(out, vault)
-    announce = ANNOUNCE.format(n=waiting, how_long=_how_long(waiting, vault, config)) if waiting and not batch else None
+    announce = _announce(waiting, vault, config, out) if waiting and not batch and state != "paused" else None
     return {"plan": steps, "asks": _number(asks), "tell": _tell(out, vault), "announce": announce, "set_aside": hidden}
 
 
@@ -166,10 +174,24 @@ def _waiting(out, vault):
     return batches.waiting(vault, out) + len(out.get(UNLOCK_STEP) or [])
 
 
-def _how_long(waiting, vault, config):
-    """秒數 = 份數 × card_seconds_per_file + card_batch_overhead_seconds（D-199，spike 第 7 題）；不到 60 秒說一兩分鐘。"""
-    seconds = waiting * config.get(vault, "card_seconds_per_file") + config.get(vault, "card_batch_overhead_seconds")
+def _how_long(waiting, vault, config, alone):
+    """秒數 = 份數 × card_seconds_per_file + card_batch_overhead_seconds（D-199，spike 第 7 題）；不到 60 秒說一兩分鐘。
+    card_seconds_per_file 是 card_parallel 個助手並行的牆鐘；alone（主對話自己做，一份一份、沒有並行）乘回 card_parallel（#85，
+    先用現有的鍵，量了再調）。"""
+    per = config.get(vault, "card_seconds_per_file") * (config.get(vault, "card_parallel") if alone else 1)
+    seconds = waiting * per + config.get(vault, "card_batch_overhead_seconds")
     return "一兩分鐘" if seconds < 60 else f" {math.ceil(seconds / 60)} 分鐘"
+
+
+def _alone(cards_n, vault, config):
+    """這次整理主對話自己做嗎：跟 dispatch 同一個判斷（batches.main_does）。"""
+    return batches.main_does(batches.helper_mode(vault), cards_n, config.get(vault, "card_self_max"))
+
+
+def _announce(waiting, vault, config, out):
+    parts = batches.waiting_parts(vault, out)
+    alone = not (parts["cards"] or parts["agenda"]) or _alone(parts["cards"], vault, config)  # 只剩線上文件、密碼檔：主對話做
+    return ANNOUNCE[alone].format(n=waiting, how_long=_how_long(waiting, vault, config, alone))
 
 
 # ---------- plan ----------
@@ -225,13 +247,13 @@ def _plan(out, vault, state=None):
         steps.append(step)
     parts = batches.split(vault, out)
     sent = sum(len(parts[k]) for k in batches.KINDS)
-    if sent and state == "stopped":  # 說過停：最前面給 resume，客戶說整理才跑（B 段落差 6，D-200）
+    if sent and state in ("stopped", "paused"):  # 說過停、停在一半：最前面給 resume，客戶說整理才跑（B 段落差 6，D-200）
         step = _step(RESUME, sent, DISPATCH, None)
-        step["note"] = RESUME_NOTE
+        step["note"] = PAUSED_NOTE if state == "paused" else RESUME_NOTE
         steps.insert(0, step)
-    elif sent:  # 做卡、抽日程、寫綜合卡一律交給 card-maker（D-196、D-198）；清單由 dispatch 切
+    elif sent:  # 做卡、抽日程、寫綜合卡由 dispatch 切批，誰做照 batches.helper_mode（D-196、D-198、D-561）
         steps.append(_step("dispatch", sent, DISPATCH, None))
-    if parts["main"]:  # card-maker 讀不到線上文件、不碰密碼檔：留給主對話（B-415、card-maker 交界第 1 點）
+    if parts["main"]:  # 線上文件、密碼檔不進 dispatch：留給主對話照這步做（B-415、card-maker 交界第 1 點）
         step = _step("cards", len(parts["main"]), MAIN_CARDS, f"{CARDING} 一～六節")
         step["files"] = [key for _b, key, _i in parts["main"]]
         steps.append(step)
@@ -294,10 +316,23 @@ def _asks(out, vault, config, full_plan, state=None):
     return asks
 
 
+BATCH_NOW_NOTE = "客戶說做就照 then 的步驟做，做的過程這題不再問"
+
+
 def _batch(waiting, full_plan, vault, config):
-    return _ask("batch", "batch", BATCH_QUESTION.format(n=waiting, how_long=_how_long(waiting, vault, config)), [
-        _result("現在做", note="客戶說做就照 then 的步驟做，做的過程這題不再問", then=full_plan),
-        _result("之後再說", note="這個對話不再問")])
+    """份數多那題（D-199）：card_helper 是 ask 時多問誰做、答了記住（#85）；always、never 照舊兩個結果。"""
+    mode = batches.helper_mode(vault)
+    question = BATCH_QUESTION[mode].format(n=waiting, alone=_how_long(waiting, vault, config, True),
+                                           helper=_how_long(waiting, vault, config, False))
+    later = _result("之後再說", note="這個對話不再問")
+    if mode != "ask":
+        return _ask("batch", "batch", question, [_result("現在做", note=BATCH_NOW_NOTE, then=full_plan), later])
+    return _ask("batch", "batch", question, [
+        _result("現在做，派製卡助手在背景做（之後也派）", [cmd("config", "set", "card_helper", "always")],
+                note=BATCH_NOW_NOTE, then=full_plan),
+        _result("現在做，我自己做（之後也是）", [cmd("config", "set", "card_helper", "never")],
+                note=BATCH_NOW_NOTE, then=full_plan),
+        later])
 
 
 def _rename(name, to, *more):

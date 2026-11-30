@@ -43,7 +43,8 @@
 ## 盤點
 
 - 跑 `kb build facts --json`，講：每個來源幾份（`files`，跟登記時講的同一個數；`duplicates` 有數字就加一句幾份內容重複、只做一張卡）、主要是什麼格式、分成哪些夾；讀不到幾份與原因（有密碼的之後給密碼或說哪一份可以讀、舊格式另存新格式、只在雲端的按右鍵保留在這台電腦）；`estimate` 的時間照講，`usage` 有句子就加這一句。不講 token、金額、換算幾次問答（D-199）。
-- 她說要做才 `kb build done inventory`。
+- 接著一定問「這次建置要不要派製卡助手？派的話在背景做、比較快（`estimate.text`），這期間可以繼續；不派的話我一份一份做、要等比較久（`estimate.alone_text`）」，答了跑 `kb build set helper on|off`；再帶一句「之後平常整理，份數多時我會再問。」（只管這次建置，D-561）
+- 她說要做才 `kb build done inventory`（沒答派不派會擋）。
 
 ## 抽樣
 
@@ -120,7 +121,7 @@
 
 ## 交付報告
 
-- `kb build report --facts --json` 拿數字與清單；`given_up`（製卡助手沒做成的）與 `adopt_skipped`（舊 wiki 裡檔名像密碼、沒讀的）寫進「讀不到的」或「要你決定的」。
+- `kb build report --facts --json` 拿數字與清單；`given_up`（沒做成的，`self` 是你自己做的）與 `adopt_skipped`（舊 wiki 裡檔名像密碼、沒讀的）寫進「讀不到的」或「要你決定的」。
 - 照 SKILL.md 參考那節給的報告範本（`build-report.md`）寫成白話：六個 `##` 標題都留著，沒內容的留空（程式會拿掉），「數字」那段留空（程式接上）；不寫檔案內容細節、英文或內部編號。用 Write 存到 `build status` 的 `do` 給的工作區路徑。
 - 跑 `kb build report --from "<那份>"`：說少了或多了哪一段就照改再跑。
 - 對話裡講三句重點：資料去了哪、怎麼開始問、還有什麼要她決定；問她要不要現在試問一個問題。最後 `kb build done finish`。

@@ -1,6 +1,6 @@
 """門檻與預設數字：config/defaults.json 是底，客戶端 .system/config.json 同鍵覆寫。
 鍵一定要在 defaults.json 裡（每個鍵旁一個 _why_<鍵>），不在就 KeyError，客戶端檔加不了新鍵。
-客戶端的值型別跟預設不同（例如 "十"）就用預設並寫一行 hook-errors.log，不讓守門因此 deny（第一輪 L5）。
+客戶端的值型別跟預設不同（例如 "十"）、或不在 CHOICES 的允許值裡，就用預設並寫一行 hook-errors.log，不讓守門因此 deny（第一輪 L5）。
 """
 from pathlib import Path
 
@@ -16,8 +16,10 @@ USER_KEYS = (
     "versions_keep_turns", "backup_keep", "snapshots_keep", "home_timeline_days", "home_recent_max", "find_recent_days",
     "find_results_max", "card_parallel", "preference_max", "preference_max_chars", "ask_expire_days",
     "card_section_map_min_chars", "card_section_map_min_pages", "index_icons", "index_order", "background_scan_minutes",
-    "web_chat_keep_days",
+    "web_chat_keep_days", "card_helper",
 )
+# 只收幾個值的鍵：值 → 給客戶看的白話（kb config set 擋其他值；get 讀到別的值照型別不對記 log、用預設）
+CHOICES = {"card_helper": {"ask": "份數多時問", "always": "派製卡助手", "never": "我自己做"}}
 CLIENT_REL = Path(".system") / "config.json"
 
 
@@ -68,6 +70,9 @@ def get(vault, key):
         return float(value)
     if type(value) is not type(default):  # bool 不當 int，"十" 不當 10
         ledger.log_error(vault, f"config.json 的 {key} 型別不對（{type(value).__name__}），用預設 {default!r}")
+        return default
+    if key in CHOICES and value not in CHOICES[key]:
+        ledger.log_error(vault, f"config.json 的 {key} 不是允許的值（{value!r}），用預設 {default!r}")
         return default
     return value
 

@@ -1,7 +1,7 @@
 """kb config show／set／reset：使用者說一句就改的門檻與頻率（放寬甲 D-322 第 2 件）。
 
 show 列使用者可調的鍵（USER_KEYS，在 _lib/config.py）：現值、預設、_why 的白話；--json 回 {"keys": [{"key","value","default","why"}]}。
-set <鍵> <值>：型別照預設檢查（數字、true／false），寫 .system/config.json（寫前備進回合）；不在 USER_KEYS 的鍵
+set <鍵> <值>：型別照預設檢查（數字、true／false），只收幾個值的鍵（config.CHOICES）照允許值檢查，寫 .system/config.json（寫前備進回合）；不在 USER_KEYS 的鍵
 （憑證走訪上限、指紋上限、逾時…）回「「{鍵}」是保護用的，不給改」。reset <鍵> 拿掉覆寫、回預設。
 終端機跑的記一段工作日誌程式段（D-085），command 是 config set／config reset。
 """
@@ -17,6 +17,7 @@ from kb.inventory_cli import NOT_IN_VAULT, find_vault
 CLI_LOCK_TIMEOUT = 30
 PROTECTED = "「{key}」是保護用的，不給改"
 BAD_VALUE = "「{key}」要填{kind}，「{value}」不行"
+BAD_CHOICE = "{key} 只能是 {choices}"
 CONFIG_POSIX = ".system/config.json"
 KIND_WORD = {int: "整數", float: "數字", bool: "true 或 false", str: "文字"}
 
@@ -85,6 +86,9 @@ def _set(vault, key, raw, as_json, conversation):
     value = _parse(base[key], raw)
     if value is None:
         print(BAD_VALUE.format(key=key, kind=KIND_WORD.get(type(base[key]), "照預設的型別"), value=raw))
+        return 3
+    if key in config.CHOICES and value not in config.CHOICES[key]:
+        print(BAD_CHOICE.format(key=key, choices="、".join(f"{v}（{w}）" for v, w in config.CHOICES[key].items())))
         return 3
     turn_id = turn.current(vault)["turn"]
     with kio.FileLock(Path(vault) / config.CLIENT_REL):

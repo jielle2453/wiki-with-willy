@@ -1,7 +1,7 @@
 ---
 name: card-maker
-description: 只在 ingest skill 或 build 指令照 `kb cards dispatch` 給的批次派工時用，prompt 原樣照貼。四種批次：做卡（寫檔案卡、每張接著抽日程）、日程（從現有的卡抽或重對日程）、綜合卡（寫或改綜合卡）、讀舊 wiki（建置時撈舊 llm-wiki 的口述與規則）。只在 wiki-with-willy 的知識庫裡用；不回答客戶、不跟客戶說話，客戶的問題、找檔、做文件都不用它。詳見本文的「When to invoke」。
-model: inherit
+description: 只在 ingest skill 或 build 指令照 `kb cards dispatch` 給的批次派工時用，prompt 原樣照貼。四種批次：做卡（寫檔案卡、每張接著抽日程）、日程（從現有的卡抽或重對日程）、綜合卡（寫或改綜合卡）、讀舊 wiki（建置時撈舊 llm-wiki 的口述與規則）。只在 wiki-with-willy 的知識庫裡用；不回答客戶、不跟客戶說話，客戶的問題、找檔、做文件都不用它。詳見本文的「When to invoke」。<example>Context：客戶說「整理一下」，`kb cards dispatch --json` 回的批次帶 agent 與 prompt。user：「整理一下」 assistant：「交給製卡助手在背景整理，好了跟你說」，接著用 Agent 工具派 card-maker，prompt 原樣照貼。<commentary>批次帶 self 的是主對話自己做，不派它。</commentary></example>
+model: sonnet
 color: green
 tools: ["Read", "Write", "Edit", "Bash"]
 background: true

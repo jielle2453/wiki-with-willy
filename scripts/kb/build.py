@@ -9,6 +9,7 @@ facts、report、adopt 只在建置中的知識庫跑，建好的照 status 那�
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 
 from kb import journal_cli
@@ -28,8 +29,9 @@ def add_arguments(sub):
     st.add_argument("--takeover", action="store_true", help="接手建置：另一個對話已經關掉了，鎖換成這個對話")
     sa = subs.add_parser("start", help="開始建置：在這個資料夾建知識庫", description="在目前的資料夾跑 kb init、記下環境檢查。")
     ev = subs.add_parser("env", help="檢查這台電腦（只讀）", description="Python、kb、信任、自動記憶、智慧型應用程式控制、PDF 元件、Office、磁碟、舊 llm-wiki。")
-    se = subs.add_parser("set", help="記下幾個人用、舊 wiki 在哪", description="people：幾個人用（她的原話）；adopt：舊 llm-wiki 的資料夾。")
-    se.add_argument("key", choices=["people", "adopt"], help="people 或 adopt")
+    se = subs.add_parser("set", help="記下幾個人用、舊 wiki 在哪、要不要派製卡助手",
+                         description="people：幾個人用（她的原話）；adopt：舊 llm-wiki 的資料夾；helper：這次建置派不派製卡助手（on／off）。")
+    se.add_argument("key", choices=["people", "adopt", "helper"], help="people、adopt 或 helper")
     se.add_argument("value", help="值（有空白加引號）")
     fa = subs.add_parser("facts", help="盤點（只讀）", description="每個來源幾份、什麼格式、哪些夾、讀不到幾份與原因、大約多久。")
     dn = subs.add_parser("done", help="這一步做完了", description="程式驗前提，過了往下一步。")
@@ -85,6 +87,9 @@ def _env(cwd, as_json):
 
 
 def _set(cwd, args, as_json):
+    if args.key == "helper" and args.value.strip() not in lib.HELPER_VALUES:  # 跟 argparse choices 一樣 exit 2
+        print(lib.BAD_HELPER, file=sys.stderr)
+        return 2
     vault, _data, line = lib.set_value(cwd, args.key, args.value)
     _journal(vault, line, BUILD_CHANGED, "build set")
     _out(as_json, [line], {"key": args.key, "value": _data.get(args.key), "message": line})

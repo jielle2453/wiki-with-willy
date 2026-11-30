@@ -9,9 +9,10 @@ redo <編號>：客戶說卡讀錯了（D-147 第一種），清冊記 redo，�
 mount <編號> --entity <名>…：卡掛錯實體，重設檔頭的 實體 欄，重寫總目錄與兩邊綜合卡的快取（note 改知識第 5 點）。
 list：列卡（answer 第 2 點，D-153、D-157），按卡型、年、實體、來源篩，窮舉不挑；另回庫裡實際有的卡型與份數，只讀、不開回合。
 todo 在對話裡跑時在目前回合記 ingest（turn.mark，回合狀態不是知識）：主對話自己整理時被按停止，下一句的 UserPromptSubmit 認得出來（D-156）。
-整批製卡（card-maker，D-195～D-200）：dispatch 開或沿用 job、切批、回每批給 Agent 工具的 prompt（終端機跑拒絕）；
-batch <批次> 給 card-maker 自己那批的材料（只讀，帶 --agent 記上 agent_id；--done 標主對話自己做的批次做完，#48；Codex：製卡者也自己 --done [--failed …] 收尾）；status 看進度（只讀）；
-stop 放掉這個 session 的批次、關 job、目前回合記 ingest_stopped（背景整理要停：說一聲，D-200）。
+整批製卡（card-maker，D-195～D-200）：dispatch 開或沿用 job、切批，每批回主對話自己做的步驟（self）或給 Agent 工具的 prompt
+（誰做照 batches.helper_mode，#85；終端機跑拒絕）；batch <批次> 給那批的材料（只讀，帶 --agent 記上 agent_id；--done [--failed …]
+標主對話自己做的批次做完，#48、#85；Codex：製卡者也自己 --done [--failed …] 收尾）；status 看進度（只讀）；
+stop 放掉這個 session 的批次、關 job、目前回合記 ingest_stopped（D-200）。
 mode <編號> full|pointer [--track yes|no]：會一直改的檔記成指路卡或完整卡（放寬丙 11，D-331）：只記清冊 card_mode、track（記進回合），
 指路卡且記過程時現在的抽字存本機 .system/local/textcache/<編號>.txt；seen <編號>：AI 看完指路卡的檔改了什麼，卡檔頭指紋與 textcache 換成現在的。
 todo --json 的 stale 每項多 change，指路卡的檔改了改列進 pointer_changed（帶 diff）；封存（kb archive）的不列。
@@ -80,16 +81,16 @@ def add_arguments(sub):
     ls.add_argument("--year", type=_year, help="文件日期的年 YYYY；沒寫日期的另外講份數")
     ls.add_argument("--entity", action="append", default=[], help="掛的實體名稱，可以重複")
     ls.add_argument("--source", help="原檔的來源別名")
-    dp = subs.add_parser("dispatch", help="派背景製卡（對話裡用）", description="切批交給 card-maker，回每批的 prompt。")
+    dp = subs.add_parser("dispatch", help="派整理（對話裡用）", description="切批：每批回主對話自己做的步驟，或交給製卡助手的 prompt。")
     dp.add_argument("--source", help="只整理這個來源（別名）")
     dp.add_argument("--ids", action="append", help="只做這幾份（清冊編號，逗號隔開或重複寫；建置抽樣用）")
     dp.add_argument("--adopt", action="store_true", help="讀舊 wiki 切好的段（建置收舊 wiki 用）")
-    bt = subs.add_parser("batch", help="card-maker 拿自己那批的材料（只讀）", description="列這一批要做的項目與要讀的規則。")
+    bt = subs.add_parser("batch", help="拿一批的材料（只讀）", description="列這一批要做的項目與要讀的規則。")
     bt.add_argument("batch", help="批次編號（b-…）")
     bt.add_argument("--done", action="store_true", help="這批做完了：主對話自己做的（dispatch 回 self）；Codex：製卡者自己收尾")
     bt.add_argument("--failed", action="append", default=[], help="跟 --done 一起：沒做成的一份「<編號>：<原因>」，可重複")
-    st = subs.add_parser("status", help="背景整理到哪了（只讀）", description="還在跑幾批、這次做好幾份、還剩幾份。")
-    sp = subs.add_parser("stop", help="停背景整理", description="放掉這個對話的批次；回要停的子代理。")
+    st = subs.add_parser("status", help="整理到哪了（只讀）", description="還在跑幾批、這次做好幾份、還剩幾份。")
+    sp = subs.add_parser("stop", help="停整理", description="放掉這個對話的批次；有派製卡助手的回要停的助手。")
     wp = subs.add_parser("wip", help="製作中的檔（只讀）", description="新放、改過、她還沒說整理的檔與算在哪個實體下（D-525）。")
     mo = subs.add_parser("mode", help="這份檔記成完整卡或指路卡", description="會一直改的檔：記成指路卡（pointer）或完整卡（full）；只記清冊，判斷交 AI。")
     mo.add_argument("id", help="清冊編號（f-…）")
@@ -558,12 +559,12 @@ def _mount(vault, fid, names, as_json, conversation):
     return 0
 
 
-# ---------- 背景製卡（card-maker） ----------
+# ---------- 整批製卡（主對話做或派 card-maker） ----------
 
 NOT_IN_CONVERSATION = "整理要在對話裡派"
 NOT_RUNNING = "現在沒有在整理"
 LINK_ONLY = "這個指令只收線上文件；檔案讀不到由 convert 記"
-STOPPED_HERE = "這一句說了停，不再派；客戶說整理再派"
+STOPPED_HERE = "這一句說了停，不再整理；客戶說整理再接著做"
 REASON_LABEL = "原因"
 
 
@@ -652,19 +653,23 @@ def _dispatch(vault, args, as_json):
     if not got["batches"] and not got["running"] and not got["done"] and got["say"]:
         print(got["say"])  # 別的對話認領著（認領不分對話）
         return 0
+    alone = batches.job_is_self(vault, got["job"])  # 主對話自己做的不說「派」（#85 裁定 6）
+    failed = (f"；{'沒整理成' if alone else '沒做成'} {len(got['failed'])} 份" if got["failed"] else "")
     if got["done"]:
-        print(got["say"] if args.adopt else
-              "整理完了" + (f"；沒做成 {len(got['failed'])} 份" if got["failed"] else ""))
+        print(got["say"] if args.adopt else "整理完了" + failed)
         return 0
     made = got["batches"]
     if made and made[0].get("self"):
         for b in made:
             print(f"這 {b['items']} 項我自己做（{batches.KIND_TEXT[b['kind']]}）：先跑 {b['do'][0]}，做完跑 {b['do'][1]}")
         return 0
-    head = (f"派了 {len(made)} 批（{batches.KIND_TEXT[made[0]['kind']]} " + "、".join(str(b["items"]) for b in made) + "）"
-            if made else "沒有新派的")
-    print(f"{head}；還在跑 {got['running']} 批；{_left_text(got['left'])}"
-          + (f"；沒做成 {len(got['failed'])} 份" if got["failed"] else ""))
+    if alone:
+        head, run = "這次沒有新的要整理", f"還在做 {got['running']} 批"
+    else:
+        head = (f"派了 {len(made)} 批（{batches.KIND_TEXT[made[0]['kind']]} " + "、".join(str(b["items"]) for b in made) + "）"
+                if made else "沒有新派的")
+        run = f"還在跑 {got['running']} 批"
+    print(f"{head}；{run}；{_left_text(got['left'])}{failed}")
     if got["approval"]:
         print(got["approval"]["question"])
     return 0
@@ -684,14 +689,14 @@ def _batch(vault, batch_id, agent, as_json):
 
 
 def _batch_done(vault, args, as_json):
-    """#48：dispatch 回 self 的批次，主對話做完標 done（跟製卡助手停下時同一段），再 dispatch 拿下一步。
+    """#48：dispatch 回 self 的批次，主對話做完標 done（跟製卡助手停下時同一段；--failed 的原因也收，#85），再 dispatch 拿下一步。
     Codex（Codex版 spec 裁定 8）：不是 self 的（交給製卡者的）由製卡者自己 --done 收（Codex 沒有 SubagentStop），可帶 --failed。"""
     from kb._lib import journal
     sid = _session(vault, args, strict=True)
     try:
         if not sid:
             raise batches.Refused(batches.NOT_SELF)  # 沒有對話編號：不會是這個對話 self 的批次，照製卡者的收
-        tid = batches.self_done(vault, sid, args.batch)
+        tid = batches.self_done(vault, sid, args.batch, args.failed)
     except batches.Refused as e:
         if str(e) != batches.NOT_SELF:
             print(str(e))
@@ -722,6 +727,8 @@ def _status(vault, args, as_json):
     got = batches.status(vault, _session(vault, args))
     if as_json:
         print(json.dumps(got, ensure_ascii=False))
+    elif got["job"] is None and (got["last"] or {}).get("paused") and got["waiting_parts"]["total"]:  # 主對話做的被打斷（#85 裁定 7）
+        print("整理停在一半：" + batches.paused_left_text(got["waiting_parts"]))
     elif got["job"] is None:
         last = got["last"]
         done = (f"；{'停下' if last['stopped'] else '上次'}做好 {last['done']} 份" if last else "")

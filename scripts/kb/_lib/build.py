@@ -12,7 +12,9 @@ session 取守門插的 --session（build 每個子子命令都插）；沒有�
 接手時把前一個對話的 job 與 open 批次放掉（batches.release_session，S1）；done 判「還在跑」跟 cards status 同一支
 （batches.running，只數這個對話的）。done sample 收掉抽樣的 ids job、抽樣批次還在跑擋（S3）。start 在 init 前先拿鎖（S10）。
 finish 之後的知識庫，facts、report、adopt 也照 status 那句擋（S9）。adopt：檔名像密碼的頁跳過、記進 skipped（跟 convert 同一套樣式，S2）；
-讀 hot.md、log.md、agenda.md、CLAUDE.md 前先看是不是連結。report --facts 多 given_up（製卡助手沒做成的，S7）。
+讀 hot.md、log.md、agenda.md、CLAUDE.md 前先看是不是連結。report --facts 多 given_up（沒做成的，S7；帶 self 分誰做的）。
+誰做卡（#85，D-561）：盤點那步一定問這次要不要派製卡助手，kb build set helper on|off 記 build.json 的 helper（沒答 done inventory 擋）；
+建置沒做完時 batches.helper_mode 照它。還在跑擋下的那幾句照「主對話自己做／派製卡助手」分兩種說法（RUNNING 等是兩句的表）。
 第二輪修：走訪舊 wiki 不跟目錄連結（symlink、junction、reparse point、realpath 對不上），跳過的列進 skipped（R2）；
 終端機（沒有 --session）一律不認領鎖：鎖空著或過期照做、不記成終端機，有對話拿著時 status 照讀、done／redo／set 回 BUSY（R3）。
 桌面版確認 A 段修：接手時把前一個對話記成被接手（batches.release_session 的 by，那個對話之後不准再派）；done adopt 要等剛記的口述、
@@ -72,10 +74,10 @@ PROFILE_ERROR = "客戶設定檔讀不懂：{error}，改好再往下"
 PROFILE_PENDING = "客戶設定檔有改還沒套用，先跑 kb profile apply"
 PROFILE_MISSING = "還沒有客戶設定檔，跑 kb init 補"
 LEFT_CARDS = "還有 {n} 份沒整理完，整理完再往下"
-RUNNING = "還有 {n} 批在背景整理，做完再往下"
+RUNNING = {True: "還有 {n} 批沒整理完，做完再往下", False: "還有 {n} 批在背景整理，做完再往下"}  # 鍵：主對話自己做嗎
 LEFT_NAMES = "還有 {n} 個名字沒確認，確認完再往下"
 LEFT_SYNTHESIS = "還有 {n} 張綜合卡沒寫好，寫完再往下"
-RUNNING_ADOPT = "還在背景讀舊的 wiki，讀完再往下"
+RUNNING_ADOPT = {True: "舊的 wiki 還沒讀完，讀完再往下", False: "還在背景讀舊的 wiki，讀完再往下"}
 ADOPT_SYNTHESIS = "剛記的口述、裁示要寫進 {n} 張綜合卡，先跑 kb cards dispatch 更新完再往下"
 LEFT_TAGS = "還有 {n} 張綜合卡沒補完標籤，補完再往下"
 NO_REPORT = "建置報告還沒寫，先跑 kb build report --from <寫好的那份>"
@@ -85,7 +87,12 @@ REPORT_EXTRA = "建置報告多了一段：{}"
 REPORT_PLACE = "建置報告要先寫在工作區（.system/temp/office/ 底下）再交給我"
 REPORT_UNREADABLE = "讀不到寫好的建置報告：{}"
 ADOPT_PLACE = "切段的暫存位置不對（.system/temp 是連結），沒有寫"
-SAMPLE_RUNNING = "抽樣還在背景做，做完再往下"
+SAMPLE_RUNNING = {True: "抽樣還沒做完，做完再往下", False: "抽樣還在背景做，做完再往下"}
+SET_HELPER = {"on": "記好了：這次建置派製卡助手", "off": "記好了：這次建置不派製卡助手"}
+HELPER_VALUES = tuple(SET_HELPER)
+BAD_HELPER = "helper 只能是 on 或 off"
+NO_HELPER = "還沒問這次建置要不要派製卡助手"
+GIVEN_UP = {True: "- 沒整理成 {n} 份：{names}", False: "- 製卡助手沒做成 {n} 份：{names}"}
 TERMINAL = "終端機"  # 沒有守門插的 --session：終端機跑的
 ENV_KEYS = ("python", "kb", "trust", "memory", "sac", "pdf", "office", "disk", "old_wiki")  # 九項
 
@@ -266,7 +273,7 @@ def view(vault, data):
                   'kb folders exclude "<別名/相對路徑>" --kind hidden|unused --reason "<一句>"',
                   "kb profile add <節> <欄>=<值>…", 'kb build set people "<她的話>"',
                   'kb build set adopt "<舊 wiki 的路徑>"'],
-        "inventory": ["kb build facts --json"],
+        "inventory": ["kb build facts --json", "kb build set helper on|off"],
         "sample": ["kb build facts --json", "kb cards dispatch --ids <挑的編號> --json"],
         "cards": ["kb cards todo --json", "kb cards dispatch --json"],
         "names": ["kb cards todo --json"],
@@ -280,7 +287,7 @@ def view(vault, data):
     read = "references/adopt.md" if step == "adopt" else f"references/steps.md {STEP_TEXT[step]}"
     got = {"step": step, "not_empty": False, "do": do, "read": read, "after": f"kb build done {step}",
            "done": data.get("done") or {}, "people": data.get("people"), "adopt": data.get("adopt"),
-           "no_sources": bool(data.get("no_sources"))}
+           "no_sources": bool(data.get("no_sources")), "helper": data.get("helper")}
     if step == "tags":
         from kb._lib import config
         got["tag_suggest_cards_max"] = config.get(vault, "tag_suggest_cards_max")
@@ -296,7 +303,7 @@ def status(cwd, takeover=False):
     if not (p / ".system").is_dir():
         return {"step": "env", "not_empty": not_empty(p), "do": ["kb build env --json"],
                 "read": f"references/steps.md {STEP_TEXT['env']}", "after": "kb build start", "done": {},
-                "people": None, "adopt": None, "no_sources": False}
+                "people": None, "adopt": None, "no_sources": False, "helper": None}
     vault, data, _got = _locked(p, lambda v, d, t: None, takeover, readonly=True)
     return view(vault, data)
 
@@ -394,11 +401,17 @@ def people_number(text):
 
 
 def set_value(cwd, key, value):
-    """kb build set people|adopt "<值>"：people 記她的原話（一句、遮值）；adopt 要是舊 llm-wiki vault，記絕對路徑。"""
+    """kb build set people|adopt|helper "<值>"：people 記她的原話（一句、遮值）；adopt 要是舊 llm-wiki vault，記絕對路徑；
+    helper（這次建置要不要派製卡助手，#85）只收 on、off。"""
     def change(vault, data, tid):
         text = str(value or "").strip()
         if not text:
             raise Refused(VALUE_EMPTY)
+        if key == "helper":
+            if text not in HELPER_VALUES:
+                raise Refused(BAD_HELPER)
+            data["helper"] = text
+            return SET_HELPER[text]
         if key == "people":
             if len(text) > 200 or "\n" in text:
                 raise Refused(VALUE_LONG)
@@ -425,8 +438,21 @@ def _running(vault, kinds):
     return [b for b in run if b.get("kind") in kinds]
 
 
+def _alone(vault, run):
+    """run（_running 回的、擋下的那幾批）都是主對話自己做的嗎（#85）：擋下的那句照誰在做說。"""
+    try:
+        data = batches.load(vault)
+    except ValueError:
+        return False
+    return all(batches._is_self(batches._job_of(data, b)) for b in run)
+
+
+def running_text(n, alone):
+    return RUNNING[alone].format(n=n)
+
+
 def _given_up(vault):
-    """製卡助手回報沒做成過的項目（每個 job 的 failed）：這次建置不擋在它們身上，平常整理還會再試（D-196 的 S2 那套）。"""
+    """回報沒做成過的項目（每個 job 的 failed）：這次建置不擋在它們身上，平常整理還會再試（D-196 的 S2 那套）。"""
     try:
         data = batches.load(vault)
     except ValueError:
@@ -438,7 +464,10 @@ def _check(vault, data, step):
     """done 的前提（build 釐清）：不過丟 Refused 一句原因。"""
     if step == "sample":
         if batches.ids_running(vault, session_of(vault)):
-            raise Refused(SAMPLE_RUNNING)
+            raise Refused(SAMPLE_RUNNING[_alone(vault, _running(vault, ("cards", "agenda")))])
+    elif step == "inventory":
+        if data.get("helper") not in HELPER_VALUES:
+            raise Refused(NO_HELPER)
     elif step == "setup":
         profile.render_if_missing(vault)  # md 還沒畫先畫（#42 問題 12）
         st = profile.status(vault)
@@ -451,7 +480,7 @@ def _check(vault, data, step):
     elif step == "cards":
         run = _running(vault, ("cards", "agenda"))
         if run:
-            raise Refused(RUNNING.format(n=len(run)))
+            raise Refused(running_text(len(run), _alone(vault, run)))
         parts = batches.split(vault, batches._collect(vault))
         skip = _given_up(vault)
         n = (sum(1 for _b, k, _i in parts["cards"] + parts["agenda"] if k not in skip)
@@ -466,18 +495,19 @@ def _check(vault, data, step):
     elif step == "synthesis":
         run = _running(vault, ("synthesis",))
         if run:
-            raise Refused(RUNNING.format(n=len(run)))
+            raise Refused(running_text(len(run), _alone(vault, run)))
         parts = batches.split(vault, batches._collect(vault))
         skip = _given_up(vault)
         n = sum(1 for _b, k, _i in parts["synthesis"] if k not in skip)
         if n:
             raise Refused(LEFT_SYNTHESIS.format(n=n))
     elif step == "adopt":
-        if _running(vault, (batches.ADOPT,)):
-            raise Refused(RUNNING_ADOPT)
+        adopting = _running(vault, (batches.ADOPT,))
+        if adopting:
+            raise Refused(RUNNING_ADOPT[_alone(vault, adopting)])
         run = _running(vault, ("synthesis",))
         if run:
-            raise Refused(RUNNING.format(n=len(run)))
+            raise Refused(running_text(len(run), _alone(vault, run)))
         parts = batches.split(vault, batches._collect(vault))
         skip = _given_up(vault)
         n = sum(1 for _b, k, _i in parts["synthesis"] if k not in skip)
@@ -486,7 +516,7 @@ def _check(vault, data, step):
     elif step == "tags":
         run = _running(vault, ("synthesis",))
         if run:
-            raise Refused(RUNNING.format(n=len(run)))
+            raise Refused(running_text(len(run), _alone(vault, run)))
         parts = batches.split(vault, batches._collect(vault))
         skip = _given_up(vault)
         n = sum(1 for b, k, i in parts["synthesis"] if k not in skip and batches.tag_only(b, i))
@@ -786,7 +816,8 @@ def _count(d, key):
 def facts(vault):
     """kb build facts：每個來源 {"alias","files"（檔數，同 folders add）,"contents"（內容不同的份數）,"duplicates"（跟別的檔內容一樣的）,
     "formats","folders","subfolders","unreadable":{"count","reasons"}}；
-    total、unreadable 合計、estimate（要整理的份數、大約幾分鐘、份數多時的用量那句）。只讀。"""
+    total、unreadable 合計、estimate（要整理的份數、派製卡助手大約幾分鐘 text、主對話自己做大約幾分鐘 alone_text（#85）、
+    份數多時的用量那句）。只讀。"""
     from kb._lib import plan
     srcs = sources_lib.load(vault)
     aliases = {s["alias"].casefold(): s["alias"] for s in srcs.entries}
@@ -831,11 +862,12 @@ def facts(vault):
         rows.append(row)
     out = batches._collect(vault)
     waiting = batches.waiting(vault, out)
-    how_long = plan._how_long(waiting, vault, config).strip() if waiting else "不用"
     many = waiting > config.get(vault, "ingest_auto_max")
+    texts = {alone: f"大約 {plan._how_long(waiting, vault, config, alone).strip()}" if waiting else "沒有要整理的"
+             for alone in (False, True)}
     return {"sources": rows, "total": sum(r["files"] for r in rows),
             "unreadable": sum(r["unreadable"]["count"] for r in rows),
-            "estimate": {"files": waiting, "text": f"大約 {how_long}" if waiting else "沒有要整理的",
+            "estimate": {"files": waiting, "text": texts[False], "alone_text": texts[True],
                          "usage": "份數多，會用掉比平常多的額度" if many else None}}
 
 
@@ -1160,8 +1192,10 @@ def numbers_lines(f):
     if f["unreadable"]:
         why = "、".join(f"{k} {n}" for k, n in f["unreadable_counts"].items())
         lines.append(f"- 讀不到 {len(f['unreadable'])} 份（{why}）")
-    if f["given_up"]:
-        lines.append(f"- 製卡助手沒做成 {len(f['given_up'])} 份：" + "、".join(g["name"] for g in f["given_up"]))
+    for alone in (True, False):
+        got = [g["name"] for g in f["given_up"] if bool(g.get("self")) is alone]
+        if got:
+            lines.append(GIVEN_UP[alone].format(n=len(got), names="、".join(got)))
     if f["adopt_skipped"]:
         lines.append("- 舊 wiki 裡檔名像密碼、沒讀的：" + "、".join(f["adopt_skipped"]))
     if f["ai_judged"]:

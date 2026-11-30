@@ -41,7 +41,7 @@ def run(args):
         print(json.dumps({"decision": d.decision, "zone": d.zone, "reason_code": d.reason_code, "reason": d.reason},
                          ensure_ascii=False))
     elif d.decision == "pass":
-        print("pass")
+        print(" ".join(part for part in ("pass", d.reason_code) if part))  # 放行也印原因（trusted_script，D-564）
     else:
         print(" ".join(part for part in (d.decision, d.zone, d.reason_code, d.reason) if part))
     return 0

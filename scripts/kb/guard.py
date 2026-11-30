@@ -89,6 +89,7 @@ SEARCH_CODE = "search"  # D-550：知識庫與來源裡整夾找字，改走 kb 
 SEARCH_REASON = ("在知識庫或來源裡整夾找字不准：找資料用 kb find \"<字>\"（卡與綜合卡）或 kb lookup <實體>；"
                  "要看原檔某一段，先從卡找到那份，再 Read，或 kb convert 後對那一個檔 Grep。" + AI_TAIL)
 SCRIPT_UNREAD = "script_unread"  # 腳本檔讀不到或超過 guard_script_max_bytes：照 D-306(4) 放行，ledger 記一行
+TRUSTED_SCRIPT = "trusted_script"  # D-564：程式檔在已裝外掛的夾或這台登記的工具夾，不判內容放行（ledger 不記，kb guard decide 印得出）
 RUN_FILE = ("deny", "run_file", "知識庫與原檔夾裡的程式或巨集檔不直接執行；要打開給使用者看，用 PDF、Word 這類文件。" + AI_TAIL)
 _RUN_EXT = ("", ".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".lnk", ".wsf", ".wsh", ".vbe", ".jse", ".msc", ".cpl")  # 裸程式名在效用 cwd 底下找的副檔名
 # 備份還原與換電腦（D-206）：AI 自己下指令搬或複製整個知識庫（寫入目標是總資料夾本身），理由句說客戶自己搬怎麼做
@@ -935,20 +936,23 @@ def _original_segment(target, seg):
 
 
 KB_CALL_REASON = "知識庫腳本"
-# D-212：開新口子的密碼動作要客戶按允許（PreToolUse 回 ask）；理由句只用名稱、檔名，不帶密碼值
+# D-212：開新口子的動作（密碼、手機登入、工具夾）要客戶按允許（PreToolUse 回 ask）；理由句只用名稱、檔名，不帶密碼值
 SECRET_ACTION = "secret_action"
-SECRET_COMMANDS = ("unlock", "ruling", "convert")
+SECRET_COMMANDS = ("unlock", "ruling", "convert", "tools")  # tools 也列：包在 bash -c 裡的 kb tools add 由 secret_in 照 ASK_UNKNOWN 問
 ASK_GET = "要把存好的「{}」密碼顯示出來"
 ASK_READ = "要讓 AI 讀「{}」"
 ASK_READ_ANY = "要讓 AI 讀一份檔名像密碼的檔"
 ASK_AUTHORIZE = "要讓「{}」這一種的檔都用「{}」這組密碼自動開"
 ASK_EXPLICIT = "要用存好的「{}」密碼開「{}」這一份"
-ASK_UNKNOWN = "認不出這個知識庫指令要做什麼，可能是密碼相關的動作；請確認再按允許"
+ASK_UNKNOWN = "認不出這個知識庫指令要做什麼，可能是密碼或工具夾相關的動作；請確認再按允許"
 # 網頁手機（#74 第 4 份，D-357、R-09）：誰能從手機登入、換 Cloudflare 權杖，也要她按允許（網頁上就是允許卡）
 WEB_ASK_COMMANDS = ("access", "token")
 ASK_WEB_ADD = "要讓 {} 可以從手機登入，看得到整個知識庫、能叫 AI"
 ASK_WEB_REMOVE = "要讓 {} 不能再從手機登入"
 ASK_WEB_TOKEN = "要換掉手機登入用的 Cloudflare 權杖"
+ASK_TOOLS_CODE = "程式裡要改工具夾的清單；登記成工具夾之後，在知識庫裡跑那裡的程式不會先檢查、不會先備份"  # 測試第 1 輪裁定 9
+_TOOLS_CODE = re.compile(r"tool_dirs|tools_cli|set_tool_dirs")
+ASK_TOOLS_ADD = "要把「{}」登記成工具夾；把這個夾登記成工具夾之後，在知識庫裡跑那裡的程式不會先檢查、不會先備份"  # D-564
 ASK_PREFIX = "需要客戶按允許才會執行："
 NO_SUCH_FILE = "no_such_file"
 NO_SUCH_FILE_REASON = "找不到這份檔"
@@ -1449,6 +1453,8 @@ class _Ctx:
         self.tool, self.command, self.vault, self.vault_n, self.sources = tool, command, vault, vault_n, sources
         self.powershell = tool == "PowerShell"
         self.rows = rows
+        self.ask = False  # 裁定 9：這句有一行程式提到工具夾清單；整句判完沒擋就回 ask
+        self.trusted = False  # D-564：這句有程式檔因為在信任的夾而沒判內容；放行時 reason_code 記 trusted_script
 
     def deny(self, zone, code, reason):
         return Decision("deny", zone, code, reason, [_row(self.tool, "deny", zone, code, self.command)], self.vault)
@@ -1866,23 +1872,159 @@ def _arg_words(plan, inline, script_path):
     return [w for w in rest if not w.startswith("-")]
 
 
+def _plugins_dir():
+    """Claude Code 裝外掛的夾（realpath、正斜線、原大小寫）：有 CLAUDE_CONFIG_DIR 用它底下的 plugins/，沒有用 ~/.claude/plugins/（D-564）。"""
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+    base = os.path.expanduser(cfg) if cfg else os.path.join(os.path.expanduser("~"), ".claude")
+    return os.path.realpath(os.path.join(base, "plugins")).replace("\\", "/")
+
+
+def _trusted_roots(ctx):
+    """D-564：程式檔放在這些夾裡就不判內容：已裝外掛的夾、這台 env.json 登記的工具夾（willy 自己的在 _script_of 先跳過）。
+    都走 realpath（normalize）。
+    在知識庫或來源裡、或包住它們的夾不算（env.json 被手改也一樣；kb tools add 本來就拒絕）；
+    登記後 realpath 變了的（換成 junction、symlink）也不算（實作疑義 6）。"""
+    from kb._lib import env
+    roots = [normalize(_plugins_dir(), None)]
+    for d in env.tool_dirs(ctx.vault):
+        if env.tool_dir_moved(d):
+            continue
+        try:
+            roots.append(normalize(d, None))
+        except (OSError, ValueError):
+            continue
+    return [r for r in dict.fromkeys(roots)
+            if classify(r, ctx.vault_n, ctx.sources)[0] == "Z11" and not _ancestor_zone(r, ctx.vault_n, ctx.sources)[0]]
+
+
 def _script_of(plan, base, ctx):
-    """第一個存在的腳本檔參數：回 (路徑或 None, 內容或 None, 狀態 ok｜unread｜none)。大小超過 guard_script_max_bytes 或讀不到是 unread；
-    plugin 自己的腳本不看。"""
+    """第一個存在的腳本檔參數：回 (路徑或 None, 內容或 None, 狀態 ok｜unread｜trusted｜none)。大小超過 guard_script_max_bytes
+    或讀不到是 unread；在信任的夾（_trusted_roots）裡的跳過、找下一個，都沒有別的才回 trusted（內容由呼叫端要時再讀）。
+    plugin 自己的腳本照舊一律不看、也不算 trusted（參數帶知識庫的檔也不改判：kb 指令本來就帶，#86 實作疑義 3）。"""
+    trusted, roots, own = None, None, normalize(str(plugin_root()), None)
     for w in plan["args"][1:]:
         if w.startswith("-") or not w.lower().endswith(cmdparse.SCRIPT_EXTS):
             continue
         p = _norm(w, base)
-        if p is None or not os.path.isfile(p) or inside(p, normalize(str(plugin_root()), None)):
+        if p is None or not os.path.isfile(p) or inside(p, own):
             continue
-        try:
-            if os.path.getsize(p) > config.get(ctx.vault, "guard_script_max_bytes"):
-                return p, None, "unread"
-            with open(p, encoding="utf-8", errors="replace") as f:
-                return p, f.read(), "ok"
-        except OSError:
-            return p, None, "unread"
-    return None, None, "none"
+        if classify(p, ctx.vault_n, ctx.sources)[0] == "Z11":
+            roots = _trusted_roots(ctx) if roots is None else roots
+            if any(inside(p, r) for r in roots):
+                trusted = trusted or p
+                continue
+        return (p, *_read_script(p, ctx))
+    return (trusted, None, "trusted") if trusted else (None, None, "none")
+
+
+def _read_script(p, ctx):
+    """回 (內容或 None, ok｜unread)。"""
+    try:
+        if os.path.getsize(p) > config.get(ctx.vault, "guard_script_max_bytes"):
+            return None, "unread"
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read(), "ok"
+    except OSError:
+        return None, "unread"
+
+
+def _arg_values(w):
+    """一個參數詞可能帶的路徑（寧可多判）：原詞；旗標 -x、--x、/x 去掉開頭的 - 或 /、再去掉旗標字母（-o值、-O值、/out:值）；
+    以上每一個再照 , = : @ + 切開的每一片（--x=值、-Path:值、@值、+值、a,值）（review 1、2，測試第 1 輪裁定 10）。"""
+    heads = [w]
+    if w[:1] in "-/":
+        s = w.lstrip("-") if w.startswith("-") else w[1:]
+        heads += [s] + [s[k:] for k in (1, 2, 3) if s[:k].isascii() and s[:k].isalpha()]  # -vo值：黏著的短旗標（review 3-5）
+    out = []
+    for h in heads:
+        out += [h] + re.split(r"[,=:@+]", h)
+    return [x for x in dict.fromkeys(out) if x]
+
+
+def _word_touches(w, base, ctx):
+    """一個字可能指到知識庫或來源：看不出的（變數、萬用字元、效用 cwd 推不出來）算有；不像路徑的字只有 cwd 底下真的有才算。"""
+    if any(c in w for c in "$%`*?[{~"):
+        return True
+    if not cmdparse._ABS_START.match(w) and not re.search(r"[/\\]|\.[A-Za-z0-9]{1,6}$", w) \
+            and (base is None or not os.path.lexists(os.path.join(base, w))):
+        return False
+    p = _norm(w, base)
+    return p is None or classify(p, ctx.vault_n, ctx.sources)[0] != "Z11" or bool(_ancestor_zone(p, ctx.vault_n, ctx.sources)[0])
+
+
+# 同一句設的環境變數的值：VAR=… 前綴、export／set VAR=…、PowerShell $env:X = …
+_ENV_SET = re.compile(r"""(?:^|[\s;&|(])(?:export\s+|set\s+)?[A-Za-z_]\w*=("[^"]*"|'[^']*'|[^\s;&|]*)"""
+                      r"""|\$env:\w+\s*=\s*("[^"]*"|'[^']*'|[^\s;&|]+)""", re.IGNORECASE)
+
+
+def _fed_touch(plan, base, ctx):
+    """測試第 1 輪裁定 10：信任的程式從別處拿到碰知識庫的值也照判：同一句設的環境變數、管線前段或 xargs 餵進來的字。
+    拿不準就當碰到。"""
+    words = [v.strip("\"'") for m in _ENV_SET.finditer(ctx.command) for v in m.groups() if v]
+    fed = (plan.get("code") or "").strip()  # 管線前段（echo … | python 工具、… | xargs python 工具）
+    if fed:
+        words += [t for t, _q, _g, _a in _tokens_q(cmdparse.strip_marks(fed), powershell=ctx.powershell)]
+        words += fed.split()  # 沒配對的引號會把後面吞成一個字：照空白再切一次（review 3-4）
+    return any(_word_touches(c, base, ctx) for w in words for c in _arg_values(w))
+
+
+def _args_touch(plan, script_path, base, ctx):
+    """D-564：給信任的程式的參數（腳本檔之後的詞，--x=值 的值也算）有沒有可能指到知識庫或來源。看不出的（變數、萬用字元、
+    效用 cwd 推不出來）算有；不像路徑的字（--role x 的 x）只有在 cwd 底下真的有那個檔或夾才算。"""
+    args = plan["args"]
+    start = next((i for i, w in enumerate(args[1:], 1) if not w.startswith("-") and _norm(w, base) == script_path), None)
+    if start is None:
+        return True
+    dirs = _dir_args(plan, start, base, ctx)
+    return any(_word_touches(c, base, ctx) for a in args[start + 1:] for c in _arg_values(a)
+               if _norm(c, base) not in dirs)
+
+
+def _dir_args(plan, start, base, ctx):
+    """裁定 16（D-564 第 5 點）：信任程式的參數裡解析後是存在的資料夾的（正規化路徑）。不讀夾（Z10）不算，照舊擋。"""
+    out = set()
+    for a in plan["args"][start + 1:]:
+        for c in _arg_values(a):
+            if any(ch in c for ch in "$%`*?[{~"):
+                continue
+            p = _norm(c, base)
+            if p is not None and os.path.isdir(p) and classify(p, ctx.vault_n, ctx.sources)[0] != "Z10":
+                out.add(p)
+    return out
+
+
+def _trusted_args(info, ctx):
+    """裁定 16（D-564 第 5 點）：整句裡被信任的程式那幾段的參數。回 (路徑, 原字, 夾)：路徑與原字不跑憑證那道
+    （密碼檔名、裸檔名）；夾不做 folder_scan、不擋「範圍含不讀夾」。知識庫裡的檔由 _interp_check 讀內容判，不讀夾照 Z10 擋。"""
+    paths, words, dirs = set(), set(), set()
+    other_paths, other_words = set(), set()  # 同一句其他段也用到的（; cat 密碼.txt）照舊走憑證那道
+    for plan in info["stages"]:
+        base = plan.get("base")
+        path, _s, status = _script_of(plan, base, ctx) if plan.get("interp") else (None, None, "none")
+        if status != "trusted":
+            for c in (c for a in plan["args"] for c in _arg_values(a)):
+                other_words.add(c)
+                other_paths.add(_norm(c, base))
+            other_paths.update((plan.get("own") or []) + (plan.get("redirects") or []) + (plan.get("reads") or []))
+            if plan["verb"] not in _CD_VERBS:
+                other_paths.add(base)  # 沒帶路徑的段（grep -r x、ls）範圍是效用 cwd（review 4-3）
+            continue
+        args = plan["args"]
+        start = next((i for i, w in enumerate(args[1:], 1) if not w.startswith("-") and _norm(w, base) == path), None)
+        if start is None:
+            continue
+        dirs |= _dir_args(plan, start, base, ctx)
+        for c in (c for a in args[start + 1:] for c in _arg_values(a)):
+            words.add(c)
+            p = _norm(c, base) if not any(ch in c for ch in "$%`*?[{~") else None
+            if p is not None:
+                paths.add(p)
+        paths.update((plan.get("own") or []) + (plan.get("reads") or []))  # 這段抽出的路徑（含反斜線的另一種讀法）
+        other_paths.update((plan.get("redirects") or []))  # 信任程式那段的導向目標（> 密碼.txt）不算它的參數
+    other_paths.update(info.get("implicit_dirs") or [])  # 隱含的範圍（grep -r、cat *）照舊走訪
+    multi = sum(1 for pl in info["stages"] if pl["verb"] not in _CD_VERBS) > 1
+    # 裸檔名那道只記第一個字：句子不只信任程式這一段時不略過（review 4-1）
+    return paths - other_paths, set() if multi else words - other_words, dirs - other_paths
 
 
 def _code_arg(plan):
@@ -1921,6 +2063,11 @@ def _interp_check(plan, ctx, recurse):
     base = plan.get("base")
     runs = plan["runs"]
     path, script, status = _script_of(plan, base, ctx)
+    if status == "trusted":  # D-564：參數指到知識庫或來源時照舊讀內容判；沒有就不判程式檔，一行程式照判
+        if _args_touch(plan, path, base, ctx) or _fed_touch(plan, base, ctx):
+            script, status = _read_script(path, ctx)
+        else:
+            ctx.trusted = True
     if status == "unread":
         ctx.rows.append(_row(ctx.tool, "pass", "", SCRIPT_UNREAD, ctx.command))
     inline, extra = _code_arg(plan), []
@@ -1934,6 +2081,8 @@ def _interp_check(plan, ctx, recurse):
             inline = decoded
             extra = [args[i + 1] for i, w in enumerate(args) if w.lower() in ("-c", "-command") and i + 1 < len(args)]
     bodies = plan.get("code") or ""
+    if any(_TOOLS_CODE.search(s) for s in (inline, *extra, bodies) if s):
+        ctx.ask = True  # 一行程式改工具夾清單：要客戶按允許（裁定 9）；會擋的照判完、都沒擋才問（review 3-1）
     shell_like = runs in cmdparse.SHELL_WRAPPERS
     ext = (path or "").lower()
     snippets = [s for s in (inline, *extra, bodies if bodies.strip() else "", script) if s]
@@ -2054,7 +2203,12 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
     def recurse(tool2, text2, base2):  # U6：腳本檔、-c 字串、subprocess 常數裡的指令照整套判斷
         if depth >= SUBST_DEPTH_MAX:
             return unparsed()
-        return _shell_tool(tool2, text2, base2 or cwd, vault, sources, depth + 1)
+        d = _shell_tool(tool2, text2, base2 or cwd, vault, sources, depth + 1)
+        if d.reason_code == TRUSTED_SCRIPT:  # bash -c "python <外掛>/x.py"：放行原因帶上來（D-564）
+            ctx.trusted = True
+        if d.decision == "ask":  # bash -c 裡的一行程式改工具夾：記著，整句沒擋才問（裁定 9）
+            ctx.ask = True
+        return d
 
     # 指令替換與展開（$(…)、反引號、<(…)、PowerShell 的 (…)、{…}）裡是會執行的指令：外層是 echo、ls 也一樣，
     # 照同一套遞迴判斷，效用 cwd 用替換出現的位置之前算出來的那個；拆不出來照 unparsed 擋（測試 28，D-186）
@@ -2071,6 +2225,8 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
         d = _shell_tool(tool, text, base or cwd, vault, sources, depth + 1)
         if d.decision == "deny":
             return deny(d.zone, d.reason_code, d.reason)
+        if d.decision == "ask":  # $(python -c "…set_tool_dirs…")：記著，整句沒擋才問（裁定 9、review 3-1）
+            ctx.ask = True
         if base is None and _analyze(*cmdparse.split_bodies(text, powershell=powershell)[:1], cwd, vault_n, tool)["has_write"]:
             what = _u5_words({"text": text, "code": ""}, ctx)  # 效用 cwd 推不出來（cd $X 之後）又要寫：照 U5 看動詞
             if what:
@@ -2148,15 +2304,20 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
             ids = readable_ids(vault)
         return ruled_readable(vault, sources, p, ids)
 
+    trusted_paths, trusted_words, trusted_dirs = _trusted_args(info, ctx)  # 裁定 16：信任程式那段的參數不跑憑證那道
     # 憑證三道先於區（D-079 補、D-081）。第一道：抽出的每個路徑、萬用字元前綴夾與展開命中的段（P2）；命中排除項目的交 Z10（Q5）
-    for p, zone, _alias in classified + glob_classified:
-        if zone == "Z10" or (not os.path.exists(p) and any(ch in _REGEX_ONLY_CHARS for ch in p)):
+    # 信任程式的參數只免字面抽出的路徑；萬用字元展開命中的照判（別段 cat 密* 讀到同一份，review 4-2）
+    for (p, zone, _alias), globbed in [(c, False) for c in classified] + [(c, True) for c in glob_classified]:
+        if zone == "Z10" or (p in trusted_paths and not globbed) or (
+                not os.path.exists(p) and any(ch in _REGEX_ONLY_CHARS for ch in p)):
             continue  # N3／P2：引號裡帶副檔名的正規式（"密碼[0-9]+\.log"）會被抽成路徑；不存在又含正規式字元的不當檔名比
         seg = credential_hit(p, zone, vault_n, sources)
         if seg is not None and not readable(p):
             return deny(zone, "credential", CREDENTIAL_REASON.format(seg=_original_segment(command, seg)))
     # 第二道：裸 token 的檔名部分（cat id_rsa、type .env），效用 cwd 不在總資料夾裡才做
-    if info["token"] is not None:
+    # 只有整句就是信任程式一段時才略過（多段時 trusted_words 是空的，token_path 那條也不放行，裁定 19）
+    if info["token"] is not None and not (trusted_words and (info["token"] in trusted_words
+                                                             or info.get("token_path") in trusted_paths)):
         tp = info.get("token_path")
         if tp is None or info.get("token_write") or not readable(tp):
             return deny("", "credential", CREDENTIAL_REASON.format(seg=info["token"]))
@@ -2165,7 +2326,7 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
     # 總資料夾內部不走訪（D-081）
     if not info["list_only"]:
         extra = [(p, *classify(p, vault_n, sources)) for p in info["read_dirs"]]
-        scanned = []
+        scanned = list(trusted_dirs)
         for p, zone, _alias in classified + head_classified + extra:
             if p in scanned or p in writes or p in body_only or zone == "Z10" or not os.path.isdir(p) or (
                     p in info["open_exempt"] and p not in info["read_dirs"]) or p in info["git_exempt"]:
@@ -2222,7 +2383,8 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
         decision, code, reason = _verdict(zone, "read", alias)
         if decision == "deny" and not (zone == "Z10b" and p not in writes and (
                 (cd_only and p in info["cd_targets"]) or p in info["git_exempt"])) and not (
-                zone == "Z10b" and p in info["open_exempt"]):  # 開一個含排除夾的夾不是讀它（D-514）
+                zone == "Z10b" and (p in info["open_exempt"] or (p in trusted_dirs and p not in writes))):
+            # 開一個含排除夾的夾不是讀它（D-514）；信任程式的夾參數照放（裁定 16）
             return deny(zone, code, reason)
         if p in writes:
             checked.add(p)
@@ -2256,7 +2418,10 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
         return got
     if saw_unresolved:
         rows = _unresolved_rows(tool, sources, command)
-    return Decision("pass", "", "", "", rows, vault)
+    if ctx.ask:  # 一行程式改工具夾清單（裁定 9）：會擋的都判完了才問
+        return Decision("ask", "", SECRET_ACTION, ASK_PREFIX + ASK_TOOLS_CODE,
+                        [_row(tool, "ask", "", SECRET_ACTION, command)], vault)
+    return Decision("pass", "", TRUSTED_SCRIPT if ctx.trusted else "", "", rows, vault)
 
 
 def _file_label(vault, arg):
@@ -2293,8 +2458,9 @@ def _read_label(vault, cwd, arg):
 
 
 def secret_action(command, tool, vault, cwd=None):
-    """D-212：單一 kb 呼叫是不是四種開新口子的密碼動作（kb unlock get、kb ruling add --kind 可以讀、kb unlock authorize、
-    kb convert --saved … --explicit），或網頁手機的 kb web access add／remove、kb web token set／forget（D-357）。是回理由句，不是回 None。參數照 kb 自己的 argparse 認（縮寫、--x=值、順序都一樣）；
+    """D-212：單一 kb 呼叫是不是要客戶按允許的開新口子動作：四種密碼動作（kb unlock get、kb ruling add --kind 可以讀、kb unlock authorize、
+    kb convert --saved … --explicit）、網頁手機的 kb web access add／remove、kb web token set／forget（D-357）、
+    登記工具夾 kb tools add（D-564，登記後那裡的程式不判內容）。是回理由句，不是回 None。參數照 kb 自己的 argparse 認（縮寫、--x=值、順序都一樣）；
     子命令那個字、或 unlock／ruling／convert 的參數裡有看不出實際值的字（變數、萬用字元），認不出來，照 ask。
     argparse 拆不過的不問：守門用的就是 kb.py 跑的那一份 argparse，拆不過 kb 就什麼都不做。
     #50：後面接 # 註解時殼不會把註解傳給 kb：每個可能的註解開頭都截掉再認一次，任何一種是密碼動作就問。"""
@@ -2363,6 +2529,8 @@ def _secret_action_one(command, tool, vault, cwd=None):
             return (ASK_WEB_ADD if args.access_command == "add" else ASK_WEB_REMOVE).format(m(args.email))
     if command_name == "web" and getattr(args, "web_command", None) == "token":
         return ASK_WEB_TOKEN
+    if command_name == "tools" and getattr(args, "tools_command", None) == "add":
+        return ASK_TOOLS_ADD.format(m(args.folder))
     return None
 
 

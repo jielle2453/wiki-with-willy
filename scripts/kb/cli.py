@@ -72,6 +72,7 @@ COMMANDS = {
     "home": ("kb.home_cli", "Obsidian 首頁：--json 一次給齊首頁要的（時間軸、待辦、要你確認的、最近），只讀，給外掛用"),
     "renders": ("kb.renders_cli", "程式產生的頁（日程、待處理、裁示）：apply 照你在頁面上直接改的做，drop 把「你加的」裡的一筆拿掉"),
     "obsidian": ("kb.obsidian_cli", "Obsidian：status 裝了沒、登記了沒、外掛放了沒，open 替她把知識庫加進 Obsidian 並打開"),
+    "tools": ("kb.tools_cli", "工具夾：add 登記這台的一個工具夾（在知識庫裡跑那裡的程式不檢查內容，要你按允許），remove 拿掉，list 列出"),
     "web": ("kb.web_cli", "網頁：on 打開（記連接埠、設排程），off 關掉，ensure 照開關把排程設對，status 看有沒有在跑，serve 前景跑小伺服器"),
     "index": ("kb.index_cli", "卡片索引：rebuild 重建（找的結果跟卡對不上時用；平常索引自己會跟上）"),
     "find": ("kb.find_cli", "找檔：把一串字拆成實體、卡型、標籤、時間詞和字，找卡與綜合卡；只讀，不讀原檔"),

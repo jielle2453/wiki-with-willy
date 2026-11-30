@@ -6,6 +6,7 @@ vault_path、backup_dir 是備份還原與換電腦加的選填欄（D-206、D-2
 update_check 是升級打包加的選填欄（背景查新版的結果）：{"date","latest","kind","allowed","note","auto_patched","error","verify_failed"}，
 讀不到、形狀不對一律當沒查過（開場只用上一次查的結果，D-072、D-216）。verify_failed（換版前先驗新版，D-230）是背景驗新版沒過的那份
 （upgrade.verify 的回傳，null 是沒有）；同一版、同一個 Python 背景不再重抓，換成功或清單換了新版本時清掉。
+tool_dirs 是選填欄（字串陣列，realpath、正斜線、不重複）：這台登記的工具夾，守門在知識庫裡跑那裡的程式時不判程式內容（D-564）。
 daily_done 是選填欄（YYYY-MM-DD）：這台電腦每天第一句要做的那批最近做完的日期（放寬丙 3b，D-327）。舊的 inbox_reminded 欄（D-045）不再用，讀到就略過。
 讀改寫包 FileLock；壞 JSON 或形狀不對當空的重建（這個檔只有提示記號，別讓它拖垮開場，I-046）。
 """
@@ -345,4 +346,38 @@ def set_source_path(vault, src_id, path):
             paths.pop(src_id, None)
         else:
             paths[src_id] = str(path)
+        _save(vault, p, data)
+
+
+def tool_dirs(vault):
+    """這台登記的工具夾（D-564）；沒記過、形狀不對回 []。只讀：守門每次判斷會叫，env.json 不在就不去拿回（_recover 會跑 git）。"""
+    if not _path(vault).exists():
+        return []
+    machine = _machine(_load(vault))
+    value = machine.get("tool_dirs") if machine else None
+    if not isinstance(value, list):
+        return []
+    return list(dict.fromkeys(v for v in value if isinstance(v, str) and v))
+
+
+def tool_dir_moved(d):
+    """登記的工具夾現在的 realpath 跟登記時記的不同（被換成 junction、symlink）回 True：這個夾暫停不信任（#86 實作疑義 6）。"""
+    import os
+    def form(p):  # Windows 不分大小寫、POSIX 分（review 2-5）
+        return os.path.normcase(p).replace("\\", "/").rstrip("/")
+    return form(os.path.realpath(d)) != form(str(d))
+
+
+def set_tool_dirs(vault, dirs):
+    """整份換掉這台的工具夾清單（呼叫端先 realpath）；空的就拿掉這個欄。"""
+    dirs = list(dict.fromkeys(str(d) for d in dirs if d))
+    p = _path(vault)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(p):
+        data = _load(vault)
+        machine = _machine(data, create=True)
+        if dirs:
+            machine["tool_dirs"] = dirs
+        else:
+            machine.pop("tool_dirs", None)
         _save(vault, p, data)

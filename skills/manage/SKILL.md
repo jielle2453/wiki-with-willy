@@ -21,7 +21,7 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/kb.py" <子命令> …
 
 - **管讀哪些資料夾**（`kb folders`）：加、不讀（不想讓 AI 看到、用不到）、拿掉、恢復讀、現在讀哪些、登記的夾搬家或改名了。
 - **動原檔**（`kb source-edit`）：搬一份或整個夾、改檔名、刪。沒說放哪看 `where` 推薦，看得出就直接搬、說一聲，兩個夾差不多才問一句；說了夾只對到一個就直接搬。
-- **整個知識庫**（`kb backup`、`restore`、`versions clean`、`moved`、`output links`、`upgrade`）：備份、回到某份備份、空間不夠、換位置或換電腦、換帳號、升級。「上一步、剛剛」是退回（`kb versions`，R-05），「整個回到某天」是還原，「退回舊版」是換回舊版；分不清問一句。
+- **整個知識庫**（`kb backup`、`restore`、`versions clean`、`moved`、`output links`、`upgrade`、`tools`）：備份、回到某份備份、空間不夠、換位置或換電腦、換帳號、升級、工具夾。「上一步、剛剛」是退回（`kb versions`，R-05），「整個回到某天」是還原，「退回舊版」是換回舊版；分不清問一句。
 - **不是這裡**：自己在檔案總管搬了檔 → ingest；實體改名 → note；改檔案內容 → produce；整批整理不對 → ingest（先問重做還是不想讓我整理）；重建知識庫先拍快照再代做（R-07）。
 - 「那個不要了」拿不準是不讀還是刪檔，先問；刪整個夾用 `kb source-edit trash` 收夾（B-098）。
 
@@ -57,4 +57,4 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/kb.py" <子命令> …
 
 - `references/sources.md`：`kb folders` 全部子子命令、`--check` 怎麼轉白話、拒絕原因。
 - `references/files.md`：`kb source-edit` 的參數、`trash`、`where`、OneDrive、被擋時怎麼接著做。
-- `references/ops.md`：備份、還原、清空間、換位置、換電腦、換帳號、升級的指令、輸出、說法與拒絕表。
+- `references/ops.md`：備份、還原、清空間、換位置、換電腦、換帳號、升級、工具夾的指令、輸出、說法與拒絕表。

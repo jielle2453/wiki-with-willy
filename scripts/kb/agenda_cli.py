@@ -8,6 +8,8 @@ list 可篩（answer 第 8 點）：--from／--to 照 parse_date（YYYY-MM-DD）
 照登記的名稱認。
 export（D-500）：不帶參數立刻匯出一次；--set 先試寫一個暫存檔、過了才寫進 .system/config.json（寫前備進回合）再匯出；--off 只清設定、
 不刪已經匯出的檔；--status 印設定與 .system/agenda_export.json。匯出失敗與拒絕 exit 1（spec 定的），白話原因。
+--stdout（D-568，#90）：把匯出檔那份內容（agenda.export_payload）印到 stdout，UTF-8、一行；不寫任何檔、不用先設資料夾、不開回合、
+不記日誌；帶不帶 --json 印的都是那份本身；組不出來一句原因寫 stderr、exit 1、stdout 不印。
 check（D-552）：子項 add／done／undo／remove／restore／edit／move／comment／uncomment；本來就那樣的 exit 0、不寫檔，
 子項那欄兩邊改得不一樣時照寫一行定下來；--json 印 {id, checklist, progress}。--json 的條目一律是對外的形狀（agenda.public）。
 """
@@ -15,6 +17,7 @@ import argparse
 import copy
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -86,11 +89,13 @@ def add_arguments(sub):
     ls.add_argument("--tag", action="append", default=[], help="只列有這個標籤的，可以重複（都要有）；" + TAG_HELP)
     rd = subs.add_parser("render", help="重寫日程.md", description="手動重寫 系統/日程.md。")
     ex = subs.add_parser("export", help="把日程放到指定資料夾",
-                         description="不帶參數立刻匯出一次 willy-agenda.json；--set 設定資料夾並匯出、--off 停止匯出、--status 看設定與上次結果。")
+                         description="不帶參數立刻匯出一次 willy-agenda.json；--set 設定資料夾並匯出、--off 停止匯出、--status 看設定與上次結果；"
+                                     "--stdout 把同一份內容印出來，不寫檔。")
     mode = ex.add_mutually_exclusive_group()
     mode.add_argument("--set", dest="set_dir", metavar="<資料夾>", help="之後每次日程有變就放一份到這個資料夾（要已經存在、寫得進去）")
     mode.add_argument("--off", action="store_true", help="不再匯出（已經匯出的檔不刪）")
     mode.add_argument("--status", action="store_true", help="印設定的資料夾與上次匯出的結果")
+    mode.add_argument("--stdout", action="store_true", help="把匯出內容印出來，不寫檔、不用先設資料夾")
     ck = subs.add_parser("check", help="子項目", description=CHECK_HELP)
     cks = ck.add_subparsers(dest="check_command", metavar="<動作>", required=True)
     ck_parsers = []
@@ -450,7 +455,35 @@ def _export_out(as_json, got):
     return 0
 
 
+def _export_stdout(vault):
+    """D-568：印匯出檔那份內容。先組好整串才寫出（不印半份）；位元組直接寫，不看主控台的編碼。對知識庫只讀。"""
+    try:
+        text = json.dumps(agenda.export_payload(vault, agenda.load(vault)), ensure_ascii=False, allow_nan=False) + "\n"
+        data = text.encode("utf-8")
+    except Exception as e:  # noqa: BLE001  任何原因組不出來都一樣：stdout 不印、exit 1
+        print(f"日程匯出內容組不出來：{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    try:
+        out = getattr(sys.stdout, "buffer", None)
+        if out is None:  # stdout 被換成沒有 buffer 的東西
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        else:
+            sys.stdout.flush()
+            out.write(data)
+            out.flush()
+    except (OSError, AttributeError, ValueError) as e:  # 管線斷了、stdout 關了或沒有：不讓外層把別的句子印到 stdout
+        try:
+            print(f"日程匯出內容印不出去：{type(e).__name__}: {e}", file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
+    return 0
+
+
 def _export(vault, args, as_json):
+    if getattr(args, "stdout", False):
+        return _export_stdout(vault)
     current = config.get(vault, "agenda_export_dir").strip()
     if args.status:
         state = agenda.export_state(vault)
@@ -501,7 +534,8 @@ WRITERS = {"add": _add, "edit": _edit, "done": _status, "cancel": _status, "reop
 def run(args):
     vault = find_vault(args)
     if vault is None:
-        print(NOT_IN_VAULT)
+        to_stdout = not (args.agenda_command == "export" and getattr(args, "stdout", False))
+        print(NOT_IN_VAULT, file=sys.stdout if to_stdout else sys.stderr)  # --stdout 的 stdout 只放那份 JSON（#90 裁定 2）
         return 3
     kio.LOCK_TIMEOUT = CLI_LOCK_TIMEOUT
     as_json = getattr(args, "json", False)

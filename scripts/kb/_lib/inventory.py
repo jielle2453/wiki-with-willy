@@ -1195,8 +1195,9 @@ def apply(vault, report, turn_id):
     這次新追加的指紋與新條目（turn／created_turn 是 None）填上 turn_id，舊的不動（審閱裁定 6）。
     scan 之後才登記的成品（id 不在 report 裡）照樣留著。
     寫完、出了清冊的鎖之後接待處理（ingest 製卡第 5 點）：照清冊狀態開／關 missing_file，這次 modified 的條目關掉 unreadable；
-    這段任何例外只記 hook-errors.log、不往上丟（folders add 的交易不受影響）。回這次有沒有改到待處理。"""
-    from kb._lib import turn
+    這段任何例外只記 hook-errors.log、不往上丟（folders add 的交易不受影響）。回這次有沒有改到待處理。
+    最後叫 agenda.safe_export（D-565：日程匯出檔帶來源文件的位置與狀態，清冊變了要跟上；一樣在清冊的鎖外，失敗不影響回傳）。"""
+    from kb._lib import agenda, turn
     p = _path(vault)
     p.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(p):
@@ -1211,7 +1212,9 @@ def apply(vault, report, turn_id):
                 if fp.get("turn") is None:
                     fp["turn"] = turn_id
         _write(vault, entries)
-    return _sync_pending(vault, entries, report.get("modified") or [], turn_id)
+    touched = _sync_pending(vault, entries, report.get("modified") or [], turn_id)
+    agenda.safe_export(vault)
+    return touched
 
 
 def _sync_pending(vault, entries, modified, turn_id):
@@ -1256,8 +1259,9 @@ def reconcile(vault, sources, turn_id):
     - 落進 hidden 排除（審閱裁定 40）：位置直接拿掉、不留檔名；條目沒位置剩下就整筆刪。
     - 來源拿掉了、落進 unused 排除（裁定 21）：active／missing 條目位置全沒了 → excluded，保留最後的位置清單。
     保留別名的位置不動（審閱裁定 11）；spec 展不開的來源不算拿掉。有改才在同一把鎖裡備份、寫。
-    回 {"excluded": 轉成 excluded 的條目數, "removed": 整筆刪掉的條目數, "trimmed": 只少了 hidden 位置、別處還在的條目數}。"""
-    from kb._lib import turn
+    回 {"excluded": 轉成 excluded 的條目數, "removed": 整筆刪掉的條目數, "trimmed": 只少了 hidden 位置、別處還在的條目數}。
+    有改的話出了清冊的鎖之後叫 agenda.safe_export（D-565，同 apply）。"""
+    from kb._lib import agenda, turn
     p = _path(vault)
     if not p.exists():
         return {"excluded": 0, "removed": 0, "trimmed": 0}
@@ -1319,6 +1323,8 @@ def reconcile(vault, sources, turn_id):
         if changed:
             turn.backup(vault, INVENTORY_POSIX, turn_id)
             _write(vault, kept_entries)
+    if changed:
+        agenda.safe_export(vault)
     return {"excluded": excluded, "removed": removed, "trimmed": trimmed}
 
 

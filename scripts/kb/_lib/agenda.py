@@ -11,6 +11,7 @@ lead_days、created_turn、history（每筆 {date, change, by, turn}）；有 pr
 日程匯出（D-500）：寫日程或實體的路徑放開鎖之後 export（_mutate、entities 存檔後；render 不叫，T-1）：設定了
 agenda_export_dir 就在匯出自己的鎖裡重讀 agenda.json 與實體，把 willy-agenda/1 寫到 <夾>/willy-agenda.json（T-3；
 exported_at 以外都一樣就不寫）；失敗不擋日程，寫 hook-errors.log（source agenda_export），每次結果記在 .system/agenda_export.json。
+每件帶 docs（D-565，#87）：origin.card 那份文件的清冊編號、標題、來源別名與相對路徑、卡的位置、狀態，每次匯出時查清冊與卡，不進指紋；檔頭 rev 2。
 重複（D-501）：repeat {every year|month|week, from 錨點}，一條永遠代表「下一次」。會議、提醒過了就移到下一次（load 在記憶體移，
 _mutate 寫回並記歷程）；到期、期間要 done 才移、狀態維持 open。改日期錨點跟著換。
 #65 拿掉記帳：日程頁不再列帳的到期件，日程不記錢。實體名字寫成連到卡實際位置的連結（linker）。
@@ -1496,6 +1497,7 @@ def render(vault, turn_id=None, data=None, today=None, base=None, hand=None):
 
 EXPORT_NAME = "willy-agenda.json"
 EXPORT_SCHEMA = "willy-agenda/1"
+EXPORT_REV = 2  # 同一個 schema 裡加欄就加一：2 是每件多 docs（D-565）
 EXPORT_STATE_POSIX = ".system/agenda_export.json"
 EXPORT_FIELDS = ("id", "kind", "start", "date", "time", "text", "entities", "status", "source", "lead_days", "repeat", "owner",
                  "checklist", "tags", "note")
@@ -1505,27 +1507,79 @@ EXPORT_NO_WRITE = "資料夾寫不進去"
 EXPORT_FAILED = "程式出錯，詳見 .system/hook-errors.log"
 
 
+_ABSOLUTE = re.compile(r"[A-Za-z]:|[/~]")  # 磁碟機代號、/ 開頭、家目錄：匯出檔不給（D-565）
+
+
 def item_fp(it):
     """條目指紋：FP_FIELDS 照鍵排序的 JSON 取 sha256 前 12 碼。"""
     body = json.dumps({k: it.get(k) for k in FP_FIELDS}, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
 
 
+def export_docs(it, entries_by_id, groups):
+    """這件日程的文件清單（D-565）：有 origin.card 就一筆來源文件（role source），沒有回 []。
+    entries_by_id 是清冊 {編號: 條目}，groups 是 cards._scan_groups 的 {編號: [{"path", "front"}]}。
+    位置只給來源別名加相對路徑，不給絕對路徑；excluded（不讀，D-184）與清冊認不得的不給位置。
+    線上文件（位置是網址）只給 uri，標題沒有卡時用清冊那筆的 title（裁定 2）。清冊條目形狀怪的欄給 null，不丟例外。"""
+    from kb._lib import inventory
+    origin = it.get("origin")
+    cid = origin.get("card") if isinstance(origin, dict) else None
+    if not isinstance(cid, str) or not cid:
+        return []
+    entry = entries_by_id.get(cid)
+    entry = entry if isinstance(entry, dict) else {}
+    status = entry.get("status") if entry.get("status") in ("active", "missing", "excluded", inventory.OUTSIDE) else "gone"  # outside：裁定 4，不給位置
+    group = groups.get(cid) or []
+    card = group[0] if group else None
+    if status == "excluded":  # 裁定 7：不讀的檔只留編號與狀態，標題、卡、指紋都不給（D-184）
+        return [{"id": cid, "role": "source", "title": None, "source": None, "path": None, "uri": None, "card": None,
+                 "status": status, "fp": None}]
+    source = path = uri = None
+    locs = entry.get("locations") if status in ("active", "missing") else None
+    first = locs[0] if isinstance(locs, list) and locs and isinstance(locs[0], dict) else {}
+    raw = first.get("uri")
+    title = card["front"].get("標題") if card else None
+    title = title if isinstance(title, str) and title.strip() else None
+    if isinstance(raw, str) and inventory.is_file_uri(raw):
+        alias, rel = inventory.split_uri(raw.replace("\\", "/"))
+        if alias and rel and not _ABSOLUTE.match(alias) and not _ABSOLUTE.match(rel):  # file:///D:/…（知識庫外）不給
+            source, path, uri = alias, rel, inventory.make_uri(alias, rel)
+            title = title or rel.rsplit("/", 1)[-1]
+    elif isinstance(raw, str) and re.match(r"https?://", raw):  # 線上文件：不拆
+        uri = re.sub(r"^(https?://)[^/?#]*@", r"\1", raw)  # 裁定 8：帳密那段拿掉，query 照留
+        linked = entry.get("title")
+        title = title or (linked if isinstance(linked, str) and linked.strip() else None)
+    fps = entry.get("fingerprints")
+    last = fps[-1] if isinstance(fps, list) and fps and isinstance(fps[-1], dict) else {}
+    sha = last.get("sha256")
+    return [{"id": cid, "role": "source", "title": title, "source": source, "path": path, "uri": uri,
+             "card": str(card["path"]).replace("\\", "/") if card else None, "status": status,
+             "fp": sha[:12] if isinstance(sha, str) else None}]
+
+
 def export_payload(vault, data):
-    """willy-agenda/1：全部條目（含完成、取消）只取 EXPORT_FIELDS 加 fp；實體只列 active、不是她自己的。"""
+    """willy-agenda/1：全部條目（含完成、取消）只取 EXPORT_FIELDS 加 fp 與 docs；實體只列 active、不是她自己的。
+    docs（D-565）要查清冊與卡：迴圈外各讀一次，沒有任何一件有 origin.card 時兩樣都不讀；讀不了往上丟（不匯出半份）。"""
     from kb._lib import entities, paths
+    shown = visible(vault, data["items"])
+    by_id, groups = {}, {}
+    if any(isinstance(it.get("origin"), dict) and it["origin"].get("card") for it in shown):
+        from kb._lib import cards, inventory
+        by_id = {e.get("id"): e for e in inventory.load(vault)["entries"]}
+        groups = cards._scan_groups(vault)[0]
     items = []
-    for it in visible(vault, data["items"]):
+    for it in shown:
         row = {k: it.get(k) for k in EXPORT_FIELDS}
         row["repeat"] = (it.get("repeat") or {}).get("every")  # D-501：只給週期，不進指紋
         row["owner"] = list(it.get("owner") or [])  # D-549：一律清單，不進指紋
         row["checklist"] = public_checklist(it)  # D-552：一律清單、有效狀態、不列拿掉的，不進指紋
         row["tags"] = list(it.get("tags") or [])  # D-553：一律清單、註記沒有是 null，都不進指紋
         row["fp"] = item_fp(it)
+        row["docs"] = export_docs(it, by_id, groups)  # D-565：一律清單，不進指紋
         items.append(row)
     names = [{"id": e.get("id"), "name": e.get("name"), "type": e.get("type")} for e in entities.load(vault)["entities"]
              if e.get("status") == "active" and not entities.is_self(e)]
-    return {"schema": EXPORT_SCHEMA, "exported_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+    return {"schema": EXPORT_SCHEMA, "rev": EXPORT_REV, "exported_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
             "willy_version": (paths.read_manifest() or {}).get("version"),
             "fp": hashlib.sha256("".join(r["fp"] for r in items).encode("utf-8")).hexdigest()[:12],
             "items": items, "entities": names}

@@ -23,6 +23,7 @@
 .system/ledger.tsv
 .system/hook-errors.log
 .system/asks_seen.json
+.system/skeleton.json
 .system/revert*
 .system/*.lock
 .system/*.tmp
@@ -49,7 +50,7 @@
 暫存區/
 .obsidian/workspace*.json
 .obsidian/cache
-.obsidian/plugins/wiki-with-willy/data.json
+.obsidian/plugins/wiki-with-willy/
 
 # 憑證檔名樣式（同 kb/_lib/credentials.py）
 .env

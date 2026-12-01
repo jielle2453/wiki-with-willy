@@ -6,6 +6,9 @@
 
 上層 vault（#66 丙，D-542）：知識庫是她原本那個 Obsidian 資料夾裡的子夾時，上層的 .obsidian/ 也放一份同版的外掛（plan_outer／place_outer），
 Obsidian 已登記上層就從上層打開。上層＝從知識庫根往上最多兩層、最近一個有 .obsidian/ 資料夾的夾；每次現找，不記在任何狀態檔（D-019）。
+
+外掛夾自帶 .gitignore（#89，D-567）：整個夾每台各自一份、不進 git（外掛檔帶版號，混版同步會衝突）；知識庫內外兩份同一招，
+上層那份因此不用碰她上層的 .gitignore。
 """
 import json
 import os
@@ -24,6 +27,8 @@ FILES = ("manifest.json", "main.js", "styles.css")
 PLUGIN_REL = f".obsidian/plugins/{PLUGIN_ID}"
 COMMUNITY_REL = ".obsidian/community-plugins.json"
 CONFIG_ENV = "OBSIDIAN_CONFIG"  # 測試與少見的裝法可以指到別的 obsidian.json
+IGNORE_NAME = ".gitignore"
+IGNORE_BYTES = "# wiki-with-willy 放的：這個資料夾每台電腦各自一份，不同步\n*\n".encode("utf-8")
 OUTER_DEPTH = 2  # 上層 vault 往上找幾層（配合外掛只往下找兩層，#66 乙）
 
 
@@ -54,9 +59,24 @@ def _community(vault):
     return ("ok", data) if isinstance(data, list) and all(isinstance(x, str) for x in data) else ("bad", None)
 
 
+def _wanted():
+    """外掛夾裡要放的 {檔名: bytes}：三個外掛檔加夾自己的 .gitignore（#89）；plugin 沒帶外掛回 None。"""
+    src = source_files()
+    return None if src is None else {**src, IGNORE_NAME: IGNORE_BYTES}
+
+
+def lacks(base):
+    """base 裝過外掛（community-plugins.json 有這個 id）而外掛夾少了三個外掛檔的任何一個（pull 刪掉了，#89）；
+    沒裝過、plugin 沒帶外掛回 False（從沒放過外掛的夾不在同步收拾時順手放）。"""
+    if source_files() is None or not any(not (Path(base) / PLUGIN_REL / n).is_file() for n in FILES):
+        return False
+    state, got = _community(base)
+    return state == "ok" and PLUGIN_ID in got
+
+
 def _plan(base):
     """base（知識庫或上層 vault）底下會寫的項目 [相對路徑]；plugin 沒帶外掛回 []。"""
-    src = source_files()
+    src = _wanted()
     if src is None:
         return []
     todo = []
@@ -79,7 +99,7 @@ def _put(target, data):
 
 def _place(base):
     """放進 base 的 .obsidian/：回 (寫了哪些相對路徑, community-plugins.json 是不是讀不懂)。讀不懂的不動。"""
-    src = source_files()
+    src = _wanted()
     if src is None:
         return [], False
     wrote = []
@@ -101,7 +121,7 @@ def _place(base):
 
 
 def plan(vault):
-    """會寫的項目 [相對路徑]（外掛三個檔內容不同或不在、community-plugins.json 沒有這個 id）；plugin 沒帶外掛回 []。"""
+    """會寫的項目 [相對路徑]（外掛三個檔與夾的 .gitignore 內容不同或不在、community-plugins.json 沒有這個 id）；plugin 沒帶外掛回 []。"""
     return _plan(vault)
 
 
@@ -137,7 +157,7 @@ def _names(rels):
 
 
 def plan_outer(vault):
-    """上層 vault 那份會寫哪幾項 [檔名]（三個外掛檔、community-plugins.json）；沒有上層、都一樣回 []。"""
+    """上層 vault 那份會寫哪幾項 [檔名]（三個外掛檔、.gitignore、community-plugins.json）；沒有上層、都一樣回 []。"""
     outer = outer_vault(vault)
     return _names(_plan(outer[0])) if outer else []
 

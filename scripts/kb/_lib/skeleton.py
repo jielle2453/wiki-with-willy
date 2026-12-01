@@ -161,33 +161,54 @@ def reconcile(vault, turn_id, from_version=None):
             settled.append(rel)
         else:
             ask.append(rel)
-    _untrack_rendered(vault)
+    untrack_local(vault)
     if settled:
         record(vault, settled)
     return {"created": created, "replaced": replaced, "ask": ask}
 
 
-UNTRACKED = ("系統/客戶設定檔.md",)  # 以前放行進 git、現在擋掉的渲染頁（jacky 2026-11-05 定，#42）
+UNTRACKED = ("系統/客戶設定檔.md",  # 以前放行進 git、現在擋掉的渲染頁（jacky 2026-11-05 定，#42）
+             ".system/skeleton.json", ".obsidian/plugins/wiki-with-willy")  # 每台各記的版本戳（#89，D-567；後者是夾）
 
 
-def _untrack_rendered(vault):
-    """.gitignore 已經沒有放行的渲染頁（新版骨架，或她改過但也拿掉了），還在 git 裡的不再追蹤；她自己放行的不動。
-    檔留在這台，別台 pull 後被刪的由 refresh 重畫。重跑無害（--ignore-unmatch）。不是 git、出錯都不擋升級，只記 log。"""
+def _log(vault, text):
+    try:
+        from kb._lib import ledger
+        ledger.log_error(vault, text, source="skeleton")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def untrack_local(vault):
+    """UNTRACKED 列的（不再進 git 的渲染頁、每台各記的檔）還在 git 裡的不再追蹤，只動 index、檔留在這台、不 commit；
+    她在 .gitignore 用 ! 放行的不動。知識庫是上層 repo 的子夾也做（#89 裁定 1）。別台 pull 後被刪的由 refresh 重畫、寫回、補放。
+    重跑無害（--ignore-unmatch）。不是 git、出錯都不擋升級，只記 log。升級對帳收尾與 kb init 都叫。"""
     try:
         from kb._lib import git
-        if not git.is_repo(vault):
+        if git.outer_repo(vault) is None:
             return
-        ignore = (Path(vault) / ".gitignore").read_text(encoding="utf-8") if (Path(vault) / ".gitignore").is_file() else ""
-        allowed = {ln.strip().lstrip("!").lstrip("/") for ln in ignore.splitlines() if ln.strip().startswith("!")}
+        gi = Path(vault) / ".gitignore"  # 記事本存的帶 BOM、舊的中文註解不是 UTF-8：規則照讀（同 refresh.own_ignored）
+        ignore = gi.read_text(encoding="utf-8-sig", errors="replace") if gi.is_file() else ""
+        allowed = {ln.strip().lstrip("!").strip("/") for ln in ignore.splitlines() if ln.strip().startswith("!")}
         rels = [r for r in UNTRACKED if r not in allowed]
         if rels and not git.untrack(vault, rels):
             raise OSError("git rm --cached 失敗")
     except Exception as e:  # noqa: BLE001
-        try:
-            from kb._lib import ledger
-            ledger.log_error(vault, f"設定檔 md 沒能不再追蹤：{type(e).__name__}: {e}", source="skeleton")
-        except Exception:  # noqa: BLE001
-            pass
+        _log(vault, f"不進 git 的檔沒能停止追蹤：{type(e).__name__}: {e}")
+
+
+def untrack_outer(vault):
+    """上層 Obsidian 資料夾（D-542）在 git repo 裡：只把上層的 willy 外掛夾停止追蹤（#89），上層其他東西一律不碰、不 commit。
+    沒有上層、上層不是 git、出錯都只記 log（記在知識庫）。"""
+    try:
+        from kb._lib import git, obsidian
+        outer = obsidian.outer_vault(vault)
+        if outer is None or git.outer_repo(outer[0]) is None:
+            return
+        if not git.untrack(outer[0], [obsidian.PLUGIN_REL]):
+            raise OSError("git rm --cached 失敗")
+    except Exception as e:  # noqa: BLE001
+        _log(vault, f"上層的首頁外掛夾沒能停止追蹤：{type(e).__name__}: {e}")
 
 
 def _check_rel(rel):

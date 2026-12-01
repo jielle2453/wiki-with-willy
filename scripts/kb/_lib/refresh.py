@@ -103,6 +103,7 @@ def _run(vault, turn_id, out, own=True):
         restore_env(vault)
     except Exception as e:  # noqa: BLE001
         _log(vault, f"換回這台的 env.json 失敗：{type(e).__name__}: {str(e)[:100]}，下次再試")
+    _restore_plugin(vault)
     if own:
         pulled = git.changed_by_others(vault, old, head) or []  # 別人寫的 commit 動到的檔；自己（外掛）commit 的不算
         out["pulled"] = pulled
@@ -379,6 +380,22 @@ def _keep_local(vault, old, head):
         return 0, [], False
 
 
+def _restore_plugin(vault):
+    """別台停止追蹤 willy 外掛夾（#89，D-567），pull 把這台的外掛檔刪掉：知識庫、上層各自少了任何一個就照這版放回。
+    只在少的時候做（_keep_local 只寫回 .system/ 底下的本機檔，管不到 .obsidian/）。出錯只記 log。"""
+    from kb._lib import obsidian
+
+    def outer_lacks():
+        outer = obsidian.outer_vault(vault)
+        return bool(outer) and obsidian.lacks(outer[0])
+    for where, lacks, put in (("", lambda: obsidian.lacks(vault), obsidian.place), ("上層", outer_lacks, obsidian.place_outer)):
+        try:  # 知識庫、上層各自做：一邊出錯不擋另一邊
+            if lacks():
+                put(vault)
+        except Exception as e:  # noqa: BLE001
+            _log(vault, f"補放{where}首頁外掛失敗：{type(e).__name__}: {str(e)[:100]}")
+
+
 # ---------- 背景對帳（確認 #2：每句開頭不在 hook 裡跑 refresh） ----------
 
 RESULT_CACHE = LOCAL + "/cache/refresh-lines.json"
@@ -634,8 +651,8 @@ def resolve_conflicts(vault, turn_id, own=True):
     stages = git.unmerged_stages(vault)  # 一次 ls-files -u 拿所有 stage（確認 #2：git 次數不隨檔數增加）
     todo = list(stages)
     ignored = set(own_ignored(vault, todo))
-    drop = [r for r in todo if r in UNTRACKED or r in ignored]
-    # 不進 git 的檔（#42 設定檔 md；D-554 被 .gitignore 列的）：一律不追蹤，留這台的；這台的版本一次 cat-file 讀
+    drop = [r for r in todo if r in UNTRACKED or r.startswith(tuple(u + "/" for u in UNTRACKED)) or r in ignored]
+    # 不進 git 的檔（#42 設定檔 md、#89 版本戳與 willy 外掛夾底下的；D-554 被 .gitignore 列的）：一律不追蹤，留這台的；這台的版本一次 cat-file 讀
     mine_all = git.cat_batch(vault, [stages[r].get(2) for r in drop]) if drop else {}
     if mine_all is None:  # 讀不到這台那版：先不收拾，合併照留、下次再試（不能當成這台沒有而刪掉或留對方的）
         _log(vault, "合併衝突收拾不了：讀不到這台的版本，下次再試")
@@ -645,7 +662,8 @@ def resolve_conflicts(vault, turn_id, own=True):
         mine = mine_all.get(stages[rel].get(2))
         if mine is not None:
             _write_bytes(target, mine)
-        elif target.exists() and classify(rel) != "local":  # 這邊已不追蹤、對方改了：工作區是對方的，刪掉讓這台重畫、重算
+        elif target.exists() and (classify(rel) != "local" or rel in UNTRACKED):  # 這邊已不追蹤、對方改了：工作區是對方的，
+            # 刪掉讓這台重畫、重算；skeleton.json 不留對方那台的版本戳，下次對帳重寫（#89）
             target.unlink()
     if drop:
         git.untrack(vault, drop, force=True)

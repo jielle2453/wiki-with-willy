@@ -211,6 +211,9 @@ def run(args):
     # 上層 vault 也放一份（#66 丙，D-542）：庫外的檔，不進回合備份、不算進「建了 N 項」；放不成只是一句備註
     placed_outer, outer_notes = obsidian.place_outer(p)
     notes += outer_notes
+    # 每台各記的版本戳（#89，D-567）：已收進 git 的停止追蹤，只動 index、不 commit；上層 repo 只動 willy 的外掛夾。出錯只記 log
+    skeleton.untrack_local(p)
+    skeleton.untrack_outer(p)
     try:  # 知識庫編號（密碼與守門）：缺的才補、不算骨架項目、不備進回合；壞檔不覆寫
         vault_lib.ensure_vault_id(p)
     except (ValueError, OSError) as e:

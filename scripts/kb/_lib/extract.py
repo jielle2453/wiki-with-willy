@@ -53,6 +53,7 @@ _CHILD_CODE = ("import json,sys\n"
                "sys.stdout.buffer.write(json.dumps(out,ensure_ascii=False).encode('utf-8'))\n")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 CHECK_EVERY = 1000
+CHECK_BYTES = 1 << 20  # 每讀 1 MB 也問一次 should_stop（B-567）
 CFB_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
 PDF_SCAN_BYTES = 2 * 1024 * 1024
 
@@ -79,21 +80,75 @@ class _Stopped(Exception):
     """should_stop 回真：放棄這個檔。"""
 
 
+class _TooBig(_Stopped):
+    """解壓總量或累積字數超過上限：放棄這個檔（B-567）。"""
+
+
+class _Budget:
+    """一個檔共用的上限（B-567、B-044）：解壓位元組、累積字數、事件數都跨成員累計；
+    每 CHECK_EVERY 個事件、每讀 CHECK_BYTES 位元組問一次 should_stop（一個超大的文字節點也查得到）。"""
+
+    def __init__(self, should_stop=None, max_bytes=None, max_chars=None):
+        self.should_stop, self.max_bytes, self.max_chars = should_stop, max_bytes, max_chars
+        self.bytes = self.chars = self.events = 0
+        self._next = CHECK_BYTES
+
+    def _ask(self):
+        if self.should_stop is not None and self.should_stop():
+            raise _Stopped
+
+    def read(self, n):
+        self.bytes += n
+        if self.max_bytes is not None and self.bytes > self.max_bytes:
+            raise _TooBig
+        if self.bytes >= self._next:
+            self._next = self.bytes + CHECK_BYTES
+            self._ask()
+
+    def event(self):
+        self.events += 1
+        if self.events % CHECK_EVERY == 0:
+            self._ask()
+
+    def add_chars(self, n):
+        self.chars += n
+        if self.max_chars is not None and self.chars > self.max_chars:
+            raise _TooBig
+
+
+def _budget(should_stop):
+    """should_stop 可以是函式、None 或 _Budget；一律回 _Budget（傳 _Budget 進來就是跨成員共用那一份）。"""
+    return should_stop if isinstance(should_stop, _Budget) else _Budget(should_stop)
+
+
+class _Counted:
+    """包住 zip 成員：讀了多少記進 _Budget。"""
+
+    def __init__(self, f, budget):
+        self._f, self._budget = f, budget
+
+    def read(self, n=1 << 16):
+        data = self._f.read(n)
+        self._budget.read(len(data))
+        return data
+
+
 # ---------- 共用（content_fp 也用） ----------
 
 def _events(z, name, should_stop=None):
-    """iterparse 一個成員，給 (event, elem)；每 CHECK_EVERY 個事件問一次 should_stop。"""
+    """iterparse 一個成員，給 (event, elem)；should_stop 是函式、None 或 _Budget（見 _Budget）。"""
+    budget = _budget(should_stop)
     with z.open(name) as f:
-        for i, (event, elem) in enumerate(ET.iterparse(f, events=("start", "end")), 1):
-            if should_stop is not None and i % CHECK_EVERY == 0 and should_stop():
-                raise _Stopped
+        for event, elem in ET.iterparse(_Counted(f, budget), events=("start", "end")):
+            budget.event()
             yield event, elem
 
 
 def _paragraphs(z, name, p_tag, t_tag, should_stop):
     """每個段落底下所有文字接成一行（巢狀段落的文字也算進外層），段落之間 \\n。"""
     lines, stack = [], []
-    for event, elem in _events(z, name, should_stop):
+    budget = _budget(should_stop)
+    for event, elem in _events(z, name, budget):
         if elem.tag == p_tag:
             if event == "start":
                 stack.append([])
@@ -102,6 +157,7 @@ def _paragraphs(z, name, p_tag, t_tag, should_stop):
                 elem.clear()
         elif event == "end" and elem.tag == t_tag:
             text = elem.text or ""
+            budget.add_chars(len(text) * len(stack))  # 巢狀段落每層都接一份
             for buf in stack:
                 buf.append(text)
     return "\n".join(lines)
@@ -149,7 +205,8 @@ def _cell_value(c, strings):
 
 def _shared_strings(z, should_stop):
     strings, current = [], None
-    for event, elem in _events(z, "xl/sharedStrings.xml", should_stop):
+    budget = _budget(should_stop)
+    for event, elem in _events(z, "xl/sharedStrings.xml", budget):
         if elem.tag == S + "si":
             if event == "start":
                 current = []
@@ -159,6 +216,7 @@ def _shared_strings(z, should_stop):
                 elem.clear()
         elif event == "end" and elem.tag == S + "t" and current is not None:
             current.append(elem.text or "")
+            budget.add_chars(len(current[-1]))
     return strings
 
 
@@ -166,13 +224,14 @@ def _shared_strings(z, should_stop):
 
 def _open(path, main, work, max_bytes=None):
     """開 zip、確認主成員在，交給 work(z)；所有抽不出來的情況轉成 Unreadable。
-    max_bytes：任一個 XML 成員（.xml、.rels）解壓後超過就丟 Unreadable("檔案太大")（測試後修正裁定 24）。"""
+    max_bytes：XML 成員（.xml、.rels）解壓後加總超過就丟 Unreadable("檔案太大")（測試後修正裁定 24；B-567 改成加總，
+    一個一個都不大、加起來很大的也擋）。"""
     try:
         with zipfile.ZipFile(long_path(path)) as z:
             if main is not None and main not in z.namelist():
                 raise Unreadable(f"檔案壞了：缺少 {main}")
-            if max_bytes is not None and any(i.file_size > max_bytes for i in z.infolist()
-                                             if i.filename.lower().endswith((".xml", ".rels"))):
+            if max_bytes is not None and sum(i.file_size for i in z.infolist()
+                                             if i.filename.lower().endswith((".xml", ".rels"))) > max_bytes:
                 raise Unreadable(TOO_LARGE)
             return work(z)
     except Unreadable:

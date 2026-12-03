@@ -298,7 +298,8 @@ def drop_pending(data, ids):
     return before - len(data["items"])
 
 
-def drop_agenda(data, ids):
+def drop_agenda(data, ids, turn_id=None):
+    """清掉的清冊編號：來源卡的推測條目拿掉、其他斷 origin；提議拿掉；掛的相關文件（docs，#88）拿掉，有 turn_id（現在那份）記一筆程式的歷程。"""
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         return False
     keep, changed = [], False
@@ -313,8 +314,22 @@ def drop_agenda(data, ids):
         if isinstance(prop, dict) and prop.get("card") in ids:
             it.pop("proposal", None)
             changed = True
+        docs = it.get("docs") if isinstance(it, dict) else None
+        if isinstance(docs, list) and any(isinstance(d, str) and d in ids for d in docs):
+            gone = [d for d in docs if d in ids]
+            rest = [d for d in docs if d not in ids]
+            if rest:
+                it["docs"] = rest
+            else:
+                it.pop("docs", None)
+            if turn_id is not None:
+                agenda._log(it, "文件 " + " ".join(f"-{d}" for d in gone), "program", turn_id)
+            changed = True
         keep.append(it)
+    gone = {it.get("id") for it in data["items"] if isinstance(it, dict)} - {it.get("id") for it in keep if isinstance(it, dict)}
     data["items"] = keep
+    if gone and agenda.drop_links_to(data, gone, turn_id):  # #88 第 3 段：指向清掉那件的關係一起拿掉
+        changed = True
     return changed
 
 
@@ -393,7 +408,7 @@ def _current_state(vault, ids, turn_id, counts):
         counts["finding_ids"] |= before - {c.get("id") for c in data["findings"] if isinstance(c, dict)}
         return n, bool(n)
     parts = ((pending.PENDING_POSIX, lambda: pending._edit(vault, turn_id, p_change)),
-             (agenda.AGENDA_POSIX, lambda: agenda._mutate(vault, turn_id, lambda data: (None, drop_agenda(data, ids)))),
+             (agenda.AGENDA_POSIX, lambda: agenda._mutate(vault, turn_id, lambda data: (None, drop_agenda(data, ids, turn_id)))),
              (rulings.RULINGS_POSIX, lambda: rulings._mutate(vault, turn_id, lambda data: (None, drop_rulings(data, ids)))),
              (findings.FINDINGS_POSIX, lambda: counts.__setitem__(
                  "findings", counts["findings"] + findings._mutate(vault, turn_id, f_change))),

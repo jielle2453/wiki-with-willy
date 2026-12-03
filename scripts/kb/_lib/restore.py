@@ -6,7 +6,9 @@ check：比現在與那份，會不見的（現在有、那份沒有）與會回
 apply：先拍快照（現在是知識庫才拍，reason restore）→ 解到 .system/temp/restore-<時間>/ 並驗 → 現在的東西（除了保留的）移到
 .system/temp/restore-old-<時間>/ → 解出來的移到位 → 成功後刪 restore-old；任何一步失敗全部移回去、什麼都沒動，那句帶第一個開著的檔名。
 保留、不還原的（PRESERVED）：vault.json、env.json（現在有就留；空資料夾還原用備份的）、turns/、snapshots/、temp/、guard-status/、
-ledger.tsv、hook-errors.log、鎖檔。之後：跑 kb init 同一支補骨架與遷移、現在有而那份沒有的 hidden 排除寫回並重清、
+ledger.tsv、hook-errors.log、鎖檔。知識庫根的 .git/、.claude/、.vscode/、.mcp.json、CLAUDE.local.md 與 .obsidian/plugins/
+也留現在的、不用備份的（KEEP_CURRENT；做過手腳的備份能藏 git 設定、hooks、外掛，資安審查 #8）。
+之後：跑 kb init 同一支補骨架與遷移、現在有而那份沒有的 hidden 排除寫回並重清、
 清冊快速比一次回「還原後有 N 份要重新整理」、記一段工作日誌（程式段，對話裡叫的併進回合）。
 check 用 tempfile 解需要的檔到系統暫存，不寫知識庫。
 測試後修正（design/reports/備份還原與換電腦-測試.md）：重清 hidden 走跟 kb folders exclude --kind hidden 同一條路（T-1、T-4：對帳、拿卡、
@@ -38,6 +40,9 @@ RESERVED_TOP = {s.casefold() for s in (".system", ".claude", "系統", HOLD_DIR,
 PRESERVED = {"vault.json", "env.json", "turns", "snapshots", "temp", "guard-status", "ledger.tsv", "hook-errors.log"}
 # 現在有就留、空資料夾還原才用備份的
 KEEP_IF_PRESENT = {"vault.json", "env.json"}
+# 會被執行的設定：一律留現在的（沒有就沒有），備份裡的不解、不換進來（資安審查 #8，B-560）。比對不分大小寫、去掉結尾點與空白
+KEEP_CURRENT = {".git", ".claude", ".vscode", ".mcp.json", "claude.local.md"}
+KEEP_CURRENT_SUB = {".obsidian": {"plugins"}}
 CLASSES = (("statements", "口述", "條"), ("rulings", "裁示", "條"), ("agenda", "日程", "條"),
            ("findings", "推算", "條"),
            ("entities", "實體", "個"), ("cards", "檔案卡", "張"), ("synthesis", "綜合卡", "張"),
@@ -97,15 +102,29 @@ def _guard_target(vault, target):
 
 # ---------- 比對 ----------
 
+def _seg(name):
+    return name.rstrip(". ").casefold()
+
+
+def kept_current(parts):
+    """相對知識庫根的路徑段是不是 KEEP_CURRENT 那幾樣（或底下的）。"""
+    if not parts:
+        return False
+    first = _seg(parts[0])
+    return first in KEEP_CURRENT or (len(parts) > 1 and _seg(parts[1]) in KEEP_CURRENT_SUB.get(first, ()))
+
+
 def _extract(zip_path, dest):
-    """只解比對要用的小檔（.md、.json、.jsonl，不含回合備份）到 dest；回 zip 的檔名清單。"""
+    """只解比對要用的小檔（.md、.json、.jsonl，不含回合備份與 KEEP_CURRENT）到 dest；回 zip 的檔名清單（這台的寫法）。"""
     with zipfile.ZipFile(str(zip_path)) as z:
-        names = z.namelist()
+        names = ["/".join(backup.local_parts(n)) + ("/" if n.endswith("/") else "") for n in z.namelist()]
         for info in z.infolist():
             n = info.filename
             if info.is_dir() or n.startswith(".system/versions/") or not n.lower().endswith((".md", ".json", ".jsonl")):
                 continue
-            target = Path(dest).joinpath(*n.split("/"))
+            if kept_current(backup.local_parts(n)):
+                continue
+            target = backup.member_target(dest, n)  # check 也會寫檔：先驗名字與位置（資安審查 #1）
             target.parent.mkdir(parents=True, exist_ok=True)
             with z.open(info) as src, open(target, "wb") as out:
                 shutil.copyfileobj(src, out)
@@ -213,6 +232,8 @@ def _skeleton_diff(target, extracted):
     """知識庫的骨架檔（CLAUDE.md 這類她可能改過的）跟那份不一樣的：還原後會變回那份的樣子（桌面版確認 B-5：退回舊版沒講）。"""
     out = []
     for rel in _skeleton_rels():
+        if kept_current(rel.split("/")):  # 還原不換這些（.claude/settings.json）：不會變回那份
+            continue
         a, b = Path(target) / rel, Path(extracted) / rel
         mine = _safe(lambda p=a: p.read_bytes() if p.is_file() else None)
         theirs = _safe(lambda p=b: p.read_bytes() if p.is_file() else None)
@@ -367,13 +388,16 @@ def _keep_now(name, vault_exists, in_system):
 
 
 def _unpack(zip_path, dest, meta):
-    """全部解到 dest 並驗（數量與大小）；失敗丟 Refused。"""
+    """全部解到 dest 並驗（數量與大小）；KEEP_CURRENT 的不解（只算檔數）。失敗丟 Refused。"""
+    skipped = 0
     with zipfile.ZipFile(str(zip_path)) as z:
-        for info in z.infolist():
+        infos = z.infolist()
+        targets = [backup.member_target(dest, info.filename) for info in infos]  # 全部驗過才開始寫（資安審查 #1）
+        for info, target in zip(infos, targets):
             n = info.filename
-            if backup._unsafe_member(n):
-                raise backup.Refused(backup.BROKEN.format(why="裡面有不安全的路徑"))
-            target = Path(dest).joinpath(*[s for s in n.split("/") if s])
+            if kept_current(backup.local_parts(n)):
+                skipped += 0 if info.is_dir() else 1
+                continue
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue
@@ -382,22 +406,29 @@ def _unpack(zip_path, dest, meta):
                 shutil.copyfileobj(src, out)
             if os.path.getsize(paths.long_path(target)) != info.file_size:
                 raise backup.Refused(backup.BROKEN.format(why=f"{Path(n).name} 解出來的大小不對"))
-    got = sum(1 for p in Path(dest).rglob("*") if p.is_file()) - 1  # 扣掉 meta
+    got = sum(1 for p in Path(dest).rglob("*") if p.is_file()) - 1 + skipped  # 扣掉 meta、加回沒解的
     if meta.get("files") is not None and got != meta["files"]:
         raise backup.Refused(backup.BROKEN.format(why="解出來的檔數對不上"))
 
 
 def _top_moves(root, vault_exists):
-    """root 底下要處理的項目：[(來源, 相對路徑 parts)]。.system 底下逐項看保留，其他頂層整個。"""
+    """root 底下要處理的項目：[(來源, 相對路徑 parts)]。.system 底下逐項看保留；KEEP_CURRENT 的兩邊都不動
+    （看硬碟上真的名字，不只看 zip 成員名）；.obsidian 底下逐項、plugins 不動；其他頂層整個。"""
     items = []
     for entry in sorted(Path(root).iterdir()):
         if entry.name == SYSTEM:
             for sub in sorted(entry.iterdir()):
                 if not _keep_now(sub.name, vault_exists, True):
                     items.append((sub, (SYSTEM, sub.name)))
+        elif kept_current((entry.name,)):
+            continue
+        elif _seg(entry.name) in KEEP_CURRENT_SUB and entry.is_dir() and not backup._is_link(entry):
+            items += [(sub, (entry.name, sub.name)) for sub in sorted(entry.iterdir())
+                      if not kept_current((entry.name, sub.name))]
         else:
             items.append((entry, (entry.name,)))
     return items
+
 
 
 def _move_all(pairs, done):

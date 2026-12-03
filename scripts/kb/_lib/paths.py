@@ -95,9 +95,13 @@ def _text_forms(p):
 
 
 def _strip_segments(p):
-    """Win32 會吃掉每段尾端的點與空白：薪資. 等於 薪資。保留 . 與 .. 本身。"""
+    """Win32 會吃掉每段尾端的點與空白：薪資. 等於 薪資。保留 . 與 .. 本身。
+    Windows 上第一段以外的冒號是 NTFS 資料流（a.md::$DATA、.git::$INDEX_ALLOCATION、x:$I30:$INDEX_ALLOCATION）：
+    檔案系統動的是冒號前那個檔或夾，只留冒號前那段（資安二 A5）。"""
     out = []
-    for seg in p.split("/"):
+    for k, seg in enumerate(p.split("/")):
+        if os.name == "nt" and k > 0 and ":" in seg:
+            seg = seg.split(":", 1)[0]
         if seg in (".", "..") or seg.endswith(":"):
             out.append(seg)
             continue

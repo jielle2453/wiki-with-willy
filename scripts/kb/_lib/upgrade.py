@@ -279,10 +279,24 @@ def _source_of(entry):
     return {"url": url, "sha256": digest}
 
 
+def _plugin_url(key):
+    """plugin 自帶的 defaults.json 裡的更新網址（測試換掉這個）。"""
+    value = config.defaults().get(key, "")
+    return value if isinstance(value, str) else ""
+
+
+def update_url(vault, key):
+    """更新網址只用 plugin 自帶的；知識庫的 config.json 只能設成空字串關掉，填別的網址不理（多人時它會同步，
+    隊友改了就能讓每台下載他的程式來跑；資安審查 #2，B-554）。"""
+    if config.get(vault, key) == "":
+        return ""
+    return _plugin_url(key)
+
+
 def fetch(vault):
     """抓清單與名單。回 {"latest", "allowed", "note", "source"}；網址空丟 NotConfigured，抓不到或看不懂丟 Offline。"""
-    manifest_url = config.get(vault, "update_manifest_url")
-    rollout_url = config.get(vault, "update_rollout_url")
+    manifest_url = update_url(vault, "update_manifest_url")
+    rollout_url = update_url(vault, "update_rollout_url")
     if not manifest_url:
         raise NotConfigured("清單網址還沒設定")
     seconds = config.get(vault, "update_fetch_seconds")
@@ -1051,7 +1065,7 @@ def _maybe_spawn(vault, chk):
     環境變數 WIKI_WITH_WILLY_NO_BACKGROUND 有值時不開（測試：網址填了以後黑箱跑開場不連網，跟背景健檢同一個開關）。"""
     if os.environ.get("WIKI_WITH_WILLY_NO_BACKGROUND"):
         return
-    if not config.get(vault, "update_manifest_url") or (chk or {}).get("date") == _today():
+    if not update_url(vault, "update_manifest_url") or (chk or {}).get("date") == _today():
         return
     try:
         env.set_update_check(vault, dict(chk or BLANK_CHECK, date=_today()))

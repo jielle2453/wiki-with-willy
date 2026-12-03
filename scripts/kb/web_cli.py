@@ -11,7 +11,9 @@ serve：前景跑小伺服器（排程跑的就是這個）；沒給 --port 用 
 public：--host <網址> --team <team 網域> --aud <AUD> [--account --app --policy]，寫進 web.json（建置時）；--host "" 拿掉對外網址（關對外）。
 token set：從 stdin 讀 Cloudflare 權杖（不收參數，免得進指令紀錄；終端機上不顯示打的字）存進認證管理員；token forget 刪掉。守門兩個都問。
 access list：列 policy 的 include 裡的信箱；access add|remove <信箱>：GET 整份、改信箱、PUT 整份寫回；守門問（D-212、R-09）。
-status 多回對外網址、Access 設好沒、加減名單的編號齊不齊、權杖有沒有存（只說有沒有）。拒絕與 Cloudflare 錯誤 exit 3。
+三個都把讀到（或寫回）的名單記進這台的 web.json，網頁只放名單上的人進來；remove 另記移除時間，之前的登入馬上失效（B-558）。
+public 換了 team 或 policy 編號就拿掉記的名單，伺服器下一輪檢查去 Cloudflare 重讀。
+status 多回對外網址、Access 設好沒、加減名單的編號齊不齊、權杖有沒有存（只說有沒有）、這台記了幾個能登入的。拒絕與 Cloudflare 錯誤 exit 3。
 """
 import argparse
 import json
@@ -43,6 +45,9 @@ TOKEN_PROMPT = "貼上 Cloudflare 權杖（不會顯示），按 Enter："
 TOKEN_SAVED = "Cloudflare 權杖存好了（只存在這台電腦的認證管理員）"
 TOKEN_GONE = "Cloudflare 權杖刪掉了"
 TOKEN_NONE = "這台本來就沒存 Cloudflare 權杖"
+OTHER_RULES = "（另有 {} 條不是單一信箱的規則，照原樣留著；網域規則這台也認，其他種規則的人從手機進不來）"
+ALLOW_NONE = "手機登入名單：這台還沒記（伺服器會自己去 Cloudflare 讀，或跑 kb web access list）"
+ALLOW_SOME = "手機登入名單：這台記了 {} 個信箱"
 
 
 def add_arguments(sub):
@@ -125,9 +130,10 @@ def _status(vault, as_json):
     access = bool(pub["access_team"] and pub["access_aud"])
     missing = [name for key, name in CF_IDS if not pub[key]]
     token = web_access.has_token(vault)
+    allow = web.read_allow(vault)
     data = {"on": sw["on"], "port": sw["port"], "url": web.url(sw["port"]), "task": task, "running": mine,
             "server": server, "claude": claude, "public_host": pub["public_host"], "access": access,
-            "cf_ids": not missing, "token": token}
+            "cf_ids": not missing, "token": token, "allow_list": None if allow is None else len(allow["emails"])}
     lines = [f"開關：{'開' if sw['on'] else '關'}", f"網址：{web.url(sw['port'])}", f"排程：{STATE_TEXT[task]}",
              f"伺服器：在回（pid {server['pid']}，版本 {server['version']}）" if mine else "伺服器：沒在回",
              f"Claude：{claude}" if claude else NO_CLAUDE_LINE]
@@ -137,6 +143,8 @@ def _status(vault, as_json):
         lines.append("手機網址：沒設（只在這台電腦用）")
     lines.append("加減登入名單：" + ("編號齊了" if not missing else "還缺 " + "、".join(missing)))
     lines.append("Cloudflare 權杖：" + {True: "有存", False: "沒存", None: "這台存不了（不是 Windows）"}[token])
+    if pub["public_host"]:
+        lines.append(ALLOW_NONE if allow is None else ALLOW_SOME.format(len(allow["emails"])))
     _print(as_json, data, "\n".join(lines))
     return 0
 
@@ -172,6 +180,8 @@ def _public(vault, args, as_json):
         print(NEED_ACCESS)
         return 3
     web.write_public(vault, merged)
+    if any(merged[k] != old[k] for k in ("access_team", "cf_account", "cf_app", "cf_policy")):
+        web.forget_allow(vault)  # 換了應用或 policy：記的名單不準了，伺服器下一輪重讀
     missing = [name for key, name in CF_IDS if not merged[key]]
     line = PUBLIC_ON.format(host=host, team=merged["access_team"])
     line += "\n加減登入名單：" + ("編號齊了" if not missing else "還缺 " + "、".join(missing) + "（--account --app --policy）")
@@ -208,16 +218,21 @@ def _access(vault, args, as_json):
     cfg = web.read_public(vault)
     try:
         if args.access_command == "list":
-            got = web_access.access_list(vault, cfg)
+            policy = web_access.read_policy(vault, cfg)
+            web.save_allow(vault, web_access.allow_of(policy["include"]))
+            got = web_access.summary(policy)
             lines = (["能從手機登入的："] + [f"- {e}" for e in got["emails"]]) if got["emails"] else ["名單上沒有信箱"]
             if got["other_rules"]:
-                lines.append(f"（另有 {got['other_rules']} 條不是單一信箱的規則，照原樣留著）")
+                lines.append(OTHER_RULES.format(got["other_rules"]))
             _print(as_json, got, "\n".join(lines))
             return 0
-        changed, said = web_access.access_change(vault, cfg, args.email, args.access_command == "add")
+        add = args.access_command == "add"
+        changed, said, include = web_access.access_change(vault, cfg, args.email, add)
     except web_access.Refused as e:
         _print(as_json, {"error": str(e)}, str(e))
         return 3
+    # 這台的名單跟著 Cloudflare 走；移除的記下時間，那支手機之前的登入馬上不收
+    web.save_allow(vault, web_access.allow_of(include), revoke=args.email if changed and not add else None)
     _print(as_json, {"changed": changed, "message": said}, said)
     return 0
 

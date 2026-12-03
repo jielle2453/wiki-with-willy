@@ -11,6 +11,8 @@
 每行帶 seen（{台代號: 這筆在那台的最大 seq}，測試裁定 11）判「看過沒」，沒有 seen 的舊行照舊用 base；
 合併前每行先驗型別與字數，不合的整行略過、記 log（測試裁定 1、3）。
 標籤（KEYED，D-553）：sub 記「鍵: {on, text}」，加的贏、不算撞到；註記（RESOLVE）是一般欄另套「解掉」。
+日程的相關文件、進度留言、外部單號（#88，D-566）也是 KEYED：sub 記「鍵: {on, 改了的那幾欄}」，每欄各取最後一行；
+鍵怎麼取、輸出順序、拿掉的留不留各欄自己定（KEY_FOLD、KEYED_VALS、KEY_PARTS）。前後關係 links（#88 第 3 段）同一套，鍵 <type>:<to>。
 各模組照舊「整份讀進、整份交回」：io.read_json／write_json_atomic 認得 LEGACY 的檔名，轉到這裡（doc_to_records／records_to_doc）。
 刪掉一筆寫 set {"_del": true}（讀回來不列）；undo 一筆新增寫 RETRACT 的收回欄（kb versions undo）。
 """
@@ -26,8 +28,8 @@ from pathlib import Path
 
 from kb._lib.io import FileLock, read_json, write_json_atomic
 
-FORMAT_VERSION = 5  # 跟大升級走（D-335）：遷移表有新列、或行多了舊版看不懂的寫法（4：子項的 sub，D-552 (12)；
-# 5：profile 的 about 每人一欄，D-556）的那一版 +1，
+FORMAT_VERSION = 6  # 跟大升級走（D-335）：遷移表有新列、或行多了舊版看不懂的寫法（4：子項的 sub，D-552 (12)；
+# 5：profile 的 about 每人一欄，D-556；6：日程的 docs、comments、refs 逐項合併，D-566 (9)）的那一版 +1，
 # tools/release.py 守；舊版讀到比它新的行照讀、寫之前停（D-298）
 STREAMS_REL = ".system/streams"
 LOCAL_REL = ".system/local"
@@ -55,9 +57,15 @@ KINDS = {
 # 種類 → 只往後加的欄（D-337）：合起來時各行的清單聯集、不算撞到；退回只拿掉那次加的元素
 APPEND_ONLY = {"agenda": ("history",)}
 # 種類 → 逐項合併的欄（D-552）：清單的每個元素帶 id，text、done、pos、del 各自合併，留言（comments）照 D-337 合起來
-NESTED = {"agenda": ("checklist", "tags")}
-KEYED = ("tags",)  # 逐項合併的欄裡是字串清單的（D-553 標籤）：元素是比對用的鍵（casefold），只有 on、text；加的贏、不算撞到
-RESOLVE = {"agenda": ("note",)}  # 一般欄、另套「解掉」：之後有一行看過兩邊又設了這一欄就不再列撞到（D-553）
+NESTED = {"agenda": ("checklist", "tags", "docs", "comments", "refs", "links")}
+# 逐項合併的欄裡用鍵比對的（D-553 標籤；#88 文件、留言、單號）：每個元素一個鍵，on 加的贏、其他欄各取最後一行，都不算撞到
+KEYED = ("tags", "docs", "comments", "refs", "links")
+KEY_FOLD = ("tags", "refs")  # 鍵轉小寫比對的（標籤 casefold、單號 <sys>:<key>）；文件（網址）、留言編號照原樣
+KEYED_VALS = {"comments": ("at", "by", "text"), "refs": ("sys", "key", "url", "label"),
+              "links": ("type", "to", "gap")}  # 元素是物件的欄：合併的那幾欄
+KEY_PARTS = {"refs": ("sys", "key"), "links": ("type", "to")}  # 鍵由這兩欄接成 <a>:<b>；on 的改動一律帶這兩欄
+LINK_TYPES = ("after", "relates")
+RESOLVE = {"agenda": ("note", "priority", "track")}  # 一般欄、另套「解掉」：之後有一行看過兩邊又設了這一欄就不再列撞到（D-553）
 SUB_CLASH = ("text", "done", "del")  # 會撞到的子項欄；pos 取最後一行、不算撞到
 # 種類 → 取大的欄（裁定 7）：照一般欄取最後一行，但跟最後一行彼此沒看過的行設了更大的值就取大的，不算撞到
 BIGGER = {"agenda": ("round",)}
@@ -330,8 +338,11 @@ def _read_file(vault, path):
     return out
 
 
-TEXT_MAX = {"agenda": {"checklist": 200, "comment": 500, "tag": 20, "note": 1000}}  # 合併時的字數上限照 CLI
-CAPS = {"agenda": {"checklist": 200, "comments": 1000, "tags": 50}}  # 防亂寫的硬上限：多的不列
+TEXT_MAX = {"agenda": {"checklist": 200, "comment": 500, "tag": 20, "note": 1000, "doc": 2048, "ref": 40, "label": 20,
+                       "url": 2048}}  # 合併時的字數上限照 CLI
+CAPS = {"agenda": {"checklist": 200, "comments": 1000, "tags": 50, "docs": 50, "refs": 50, "links": 50}}  # 防亂寫的硬上限：多的不列
+PRIORITIES = ("high", "low")  # 日程優先（#88）：一般＝沒有這個鍵
+TRACKS = ("skip",)
 BIDI = frozenset("\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
@@ -464,6 +475,72 @@ def _check_agenda(got, sub):
     for key, ch in (sub.get("tags") or {}).items():
         _need(isinstance(ch, dict) and isinstance(ch.get("on"), bool), "標籤的改動不對")
         _need(_ostr(ch.get("text")) and len(ch.get("text") or "") <= lim["tag"], f"標籤不是字串或超過 {lim['tag']} 字")
+    _check_fields(got, sub)
+
+
+def _short_str(v, lim, why):
+    _need(_ostr(v) and len(v or "") <= lim, why)
+
+
+def _check_ref(r, whole):
+    lim = TEXT_MAX["agenda"]
+    _need(isinstance(r, dict), "單號不是物件")
+    for f in ("sys", "key"):
+        _need(isinstance(r.get(f), str) or (not whole and f not in r), f"單號的 {f} 不是字串")
+        _short_str(r.get(f), lim["ref"], f"單號的 {f} 超過 {lim['ref']} 字")
+    _short_str(r.get("url"), lim["url"], "單號的網址不對")
+    _short_str(r.get("label"), lim["label"], f"單號的標示超過 {lim['label']} 字")
+
+
+def _check_link(e, whole):
+    """一條前後關係（#88 第 3 段）：type 是 after／relates，to 是字串，gap 是整數天或沒有。"""
+    _need(isinstance(e, dict), "關係不是物件")
+    for f in ("type", "to"):
+        _need(isinstance(e.get(f), str) or (not whole and f not in e), f"關係的 {f} 不是字串")
+    _need(e.get("type") is None or e["type"] in LINK_TYPES, "關係的 type 不認得")
+    _need(e.get("to") is None or len(e["to"]) <= 40, "關係的 to 太長")
+    gap = e.get("gap")
+    _need(gap is None or (isinstance(gap, int) and not isinstance(gap, bool) and abs(gap) <= 3650), "關係的 gap 不是整數天")
+
+
+def _check_fields(got, sub):
+    """#88 的五欄（D-566）：優先、不開單是一般欄；文件、留言、單號是 KEYED（set 裡整份的舊寫法、sub 的逐項改動）。"""
+    lim = TEXT_MAX["agenda"]
+    if "priority" in got:
+        _need(got["priority"] is None or got["priority"] in PRIORITIES, "priority 不對")
+    if "track" in got:
+        _need(got["track"] is None or got["track"] in TRACKS, "track 不對")
+    if "docs" in got:
+        _need(_strs(got["docs"]) and all(len(d) <= lim["doc"] for d in got["docs"]), "docs 不是字串清單")
+    if "comments" in got:
+        _need(isinstance(got["comments"], list), "comments 不是清單")
+        for c in got["comments"]:
+            _check_comment(c)
+    if "refs" in got:
+        _need(isinstance(got["refs"], list), "refs 不是清單")
+        for r in got["refs"]:
+            _check_ref(r, True)
+    for key, ch in (sub.get("docs") or {}).items():
+        _need(isinstance(ch, dict) and isinstance(ch.get("on"), bool), "文件的改動不對")
+        _short_str(ch.get("text"), lim["doc"], "文件不是字串")
+    for key, ch in (sub.get("comments") or {}).items():
+        _need(isinstance(ch, dict) and isinstance(ch.get("on"), bool), "留言的改動不對")
+        _short_str(ch.get("text"), lim["comment"], f"留言超過 {lim['comment']} 字")
+        _need(_ostr(ch.get("by")) and _ostr(ch.get("at")), "留言的 by、at 不是字串")
+    if "links" in got:
+        _need(isinstance(got["links"], list), "links 不是清單")
+        for e in got["links"]:
+            _check_link(e, True)
+    if "duplicate_of" in got:
+        _need(_ostr(got["duplicate_of"]), "duplicate_of 不是字串")
+    for key, ch in (sub.get("links") or {}).items():
+        _need(isinstance(ch, dict) and isinstance(ch.get("on"), bool), "關係的改動不對")
+        _need(not ch["on"] or (isinstance(ch.get("type"), str) and isinstance(ch.get("to"), str)), "關係缺 type 或 to")
+        _check_link(ch, False)
+    for key, ch in (sub.get("refs") or {}).items():
+        _need(isinstance(ch, dict) and isinstance(ch.get("on"), bool), "單號的改動不對")
+        _need(not ch["on"] or (isinstance(ch.get("sys"), str) and isinstance(ch.get("key"), str)), "單號缺 sys 或 key")
+        _check_ref(ch, False)
 
 
 def _good_rows(vault, path, kind):
@@ -698,7 +775,7 @@ _NONE = object()  # 暫存原本沒有那一格
 
 def _tag_copy(state):
     """標籤暫存的複本：只複製狀態的架子，行（row）照指同一個、不複製（測試第 3 輪裁定 15）。"""
-    return _NONE if state is _NONE else {k: dict(v, rows=dict(v["rows"])) for k, v in state.items()}
+    return _NONE if state is _NONE else {k: dict(v, rows=dict(v["rows"]), vals=dict(v["vals"])) for k, v in state.items()}
 
 
 def _sub_copy(st):
@@ -767,7 +844,7 @@ class _Fold:
         for k, v in (row.get("set") or {}).items():
             if k in self.nested and k in KEYED:  # 整份標籤（舊寫法、新增、purge 重寫）：當成基準
                 if isinstance(v, list):
-                    self.tagst[(rid, k)] = _tag_reset(v, row)
+                    self.tagst[(rid, k)] = _tag_reset(k, v, row)
                     grown.add(k)
                 else:
                     rec[k] = v
@@ -827,7 +904,7 @@ class _Fold:
             rec[k] = [e for key, (_s, e) in sorted(seen.items(), key=lambda kv: kv[1][0]) if key not in gone]
         for k in grown:
             if k in KEYED:
-                tags = _tag_list(self.tagst[(rid, k)])
+                tags = _tag_list(k, self.tagst[(rid, k)])
                 if tags:
                     rec[k] = tags
                 else:
@@ -935,7 +1012,11 @@ def _without_gone(kind, rec):
     """purge 整筆重寫用（裁定 6）：逐項合併的欄拿掉帶 del 的元素與留言，原文不留。"""
     rec = dict(rec)
     for k in nested(kind):
-        if k not in KEYED and isinstance(rec.get(k), list):  # 標籤的清單本來就只有 on 的
+        if k in KEYED and isinstance(rec.get(k), list):  # 標籤、文件、單號的清單本來就只有 on 的；留言拿掉帶 del 的
+            rec[k] = [e for e in rec[k] if not (isinstance(e, dict) and e.get("del"))]
+            if not rec[k]:
+                del rec[k]
+        elif isinstance(rec.get(k), list):
             rec[k] = [dict(e, **({"comments": [c for c in e["comments"] if not (isinstance(c, dict) and c.get("del"))]}
                                  if isinstance(e.get("comments"), list) else {}))
                       for e in rec[k] if isinstance(e, dict) and not e.get("del")]
@@ -949,26 +1030,61 @@ def _tkey(t):
     return str(t).casefold()
 
 
+def _knorm(field, key):
+    """KEYED 欄的鍵比對用的寫法：標籤、單號轉小寫，文件、留言照原樣。"""
+    return str(key).casefold() if field in KEY_FOLD else str(key)
+
+
+def _kkey(field, e):
+    """元素 → 鍵（沒有回 None）：字串清單的是字串本身；留言是 id；單號是 <sys>:<key>。"""
+    if field in KEYED_VALS:
+        if not isinstance(e, dict):
+            return None
+        if field == "comments":
+            return str(e["id"]) if e.get("id") is not None else None
+        a, b = (e.get(f) for f in KEY_PARTS[field])
+        return _knorm(field, f"{a}:{b}") if isinstance(a, str) and isinstance(b, str) else None
+    return _knorm(field, e) if isinstance(e, str) else None
+
+
+def _kvals(field, e):
+    if field in KEYED_VALS:
+        return {f: e[f] for f in KEYED_VALS[field] if e.get(f) is not None}
+    return {"text": e}
+
+
+def _kon(e):
+    return not (isinstance(e, dict) and e.get("del"))
+
+
 def _tag_info(row, on):
     return (bool(on), str(row.get("by", "")), row)
 
 
-def _tag_reset(v, row):
-    info = _tag_info(row, True)
-    return {_tkey(t): {"text": t, "rows": {info[1]: info}, "last": info} for t in v if isinstance(t, str)}
+def _tag_reset(field, v, row):
+    """整份清單（舊寫法、新增、purge 重寫）→ 合併狀態；照清單順序（文件、單號的先後）。"""
+    out = {}
+    for e in v:
+        key = _kkey(field, e)
+        if key is None:
+            continue
+        info = _tag_info(row, _kon(e))
+        out[key] = {"vals": _kvals(field, e), "rows": {info[1]: info}, "last": info}  # 同鍵兩筆取後面那筆（同標籤舊版）
+    return out
 
 
 def _tag_apply(state, items, row):
-    """一行 sub 裡的標籤：每個鍵記每台最後一行與整體最後一行；text 取最後一行。"""
+    """一行 sub 裡的 KEYED 改動：每個鍵記每台最後一行與整體最後一行；其他欄各取最後一行（null 是清掉那一欄）。"""
     for key, ch in items.items():
         if not isinstance(ch, dict) or "on" not in ch:
             continue
-        st = state.setdefault(str(key), {"text": None, "rows": {}, "last": None})
+        st = state.setdefault(str(key), {"vals": {}, "rows": {}, "last": None})
         info = _tag_info(row, ch["on"])
         st["rows"][info[1]] = info
         st["last"] = info
-        if isinstance(ch.get("text"), str):
-            st["text"] = ch["text"]
+        for f, v in ch.items():
+            if f != "on" and not (f == "text" and not isinstance(v, str)):  # 字串元素（標籤、文件）的 text 只收字串（同舊版）
+                st["vals"][f] = v
 
 
 def _tag_on(st):
@@ -979,33 +1095,63 @@ def _tag_on(st):
     return last[0] or any(i[0] and i is not last and _apart(i[2], last[2]) for i in st["rows"].values())
 
 
-def _tag_list(state):
-    return [st["text"] for key, st in sorted(state.items()) if st["text"] and _tag_on(st)]
+def _tag_list(field, state):
+    """合併狀態 → 清單。標籤照鍵排；文件、單號照第一次出現的先後；留言照 at、id 排，拿掉的帶 del 留著（restore、退回、purge 用）。"""
+    if field == "comments":
+        out = []
+        for key, st in state.items():
+            vals = st["vals"]
+            if not isinstance(vals.get("text"), str):
+                continue
+            c = {"id": key, **{f: vals[f] for f in ("by", "at") if vals.get(f) is not None}, "text": vals["text"]}
+            if not _tag_on(st):
+                c["del"] = True
+            out.append(c)
+        return sorted(out, key=lambda c: (str(c.get("at") or ""), c["id"]))
+    if field in KEY_PARTS:
+        return [{f: st["vals"][f] for f in KEYED_VALS[field] if st["vals"].get(f) is not None} for st in state.values()
+                if all(isinstance(st["vals"].get(f), str) for f in KEY_PARTS[field]) and _tag_on(st)]
+    rows = sorted(state.items()) if field == "tags" else state.items()
+    return [st["vals"]["text"] for key, st in rows if isinstance(st["vals"].get("text"), str) and st["vals"]["text"] and _tag_on(st)]
 
 
-def _tag_diff(old, new):
-    """兩份標籤 → {鍵: {"on": True, "text"} | {"on": False}}；有一邊不是清單回 None。"""
+def _tag_diff(field, old, new):
+    """兩份清單 → {鍵: {"on": True, 改了的欄} | {"on": False}}；有一邊不是清單回 None。單號 on 的一律帶 sys、key。"""
     old, new = [] if old is None else old, [] if new is None else new
     if not isinstance(old, list) or not isinstance(new, list):
         return None
-    was = {_tkey(t): t for t in old if isinstance(t, str)}
-    now = {_tkey(t): t for t in new if isinstance(t, str)}
-    out = {k: {"on": True, "text": t} for k, t in now.items() if was.get(k) != t}
-    out.update({k: {"on": False} for k in was if k not in now})
+    was = {k: e for e in old for k in (_kkey(field, e),) if k is not None}
+    now = {k: e for e in new for k in (_kkey(field, e),) if k is not None}
+    out = {}
+    for k, e in now.items():
+        p, on, vals = was.get(k), _kon(e), _kvals(field, e)
+        if p is None:
+            ch = {"on": on, **vals}
+        else:
+            pv = _kvals(field, p)
+            ch = {f: v for f, v in vals.items() if pv.get(f) != v}
+            ch.update({f: None for f in pv if f not in vals})
+            if ch or _kon(p) != on:
+                ch["on"] = on
+        if ch:
+            if field in KEY_PARTS and ch["on"]:
+                ch.update({f: e.get(f) for f in KEY_PARTS[field]})
+            out[k] = ch
+    out.update({k: {"on": False} for k, p in was.items() if k not in now and _kon(p)})
     return out
 
 
-def _undo_tags(old, cur, names):
-    """退回一行的標籤鍵：那行之前有就放回（原本的寫法）、沒有就拿掉；別的鍵照現在。"""
+def _undo_tags(field, old, cur, names):
+    """退回一行的 KEYED 鍵：那行之前在（沒拿掉）就放回原本的樣子、不在就拿掉；別的鍵照現在。"""
     keys = {n.partition(":")[2].rpartition(":")[0] for n in names}
-    was = {_tkey(t): t for t in (old if isinstance(old, list) else []) if isinstance(t, str)}
-    now = {_tkey(t): t for t in (cur if isinstance(cur, list) else []) if isinstance(t, str)}
+    was = {k: e for e in (old if isinstance(old, list) else []) for k in (_kkey(field, e),) if k is not None}
+    now = {k: e for e in (cur if isinstance(cur, list) else []) for k in (_kkey(field, e),) if k is not None}
     for k in keys:
-        if k in was:
+        if k in was and _kon(was[k]):
             now[k] = was[k]
         else:
             now.pop(k, None)
-    return [now[k] for k in sorted(now)]
+    return [now[k] for k in sorted(now)] if field == "tags" else list(now.values())
 
 
 def _by_id(items):
@@ -1354,6 +1500,62 @@ def _finish_agenda(vault, st):
                 rec.pop("tags", None)
         if isinstance(rec.get("note"), str):
             rec["note"] = clean_text(rec["note"], keep_newline=True)
+        _finish_fields(vault, rid, rec, cap)
+
+
+def _ref_url_ok(url):
+    """單號的網址：http(s) 開頭、主機那段沒有帳密（同 agenda._ref_url；別台的行不經 CLI）。"""
+    if not isinstance(url, str) or not url[:8].casefold().startswith(("http://", "https://")):
+        return False
+    host = url.split("://", 1)[1]
+    for stop in "/?#":
+        host = host.split(stop, 1)[0]
+    return "@" not in host
+
+
+def _finish_fields(vault, rid, rec, cap):
+    """#88：文件、留言、單號的硬上限（多的不列、記 log）與控制字元。"""
+    docs = rec.get("docs")
+    if isinstance(docs, list):
+        out = list(dict.fromkeys(d for d in (clean_text(x) for x in docs) if isinstance(d, str) and d))
+        if len(out) > cap["docs"]:
+            _log(vault, f"{rid} 文件 {len(out)} 份超過 {cap['docs']}，多的不列")
+            out = out[:cap["docs"]]
+        if out:
+            rec["docs"] = out
+        else:
+            rec.pop("docs", None)
+    cs = rec.get("comments")
+    if isinstance(cs, list):
+        cs = rec["comments"] = _cap_live(vault, cs, cap["comments"], f"{rid} 留言")
+        for c in cs:
+            if isinstance(c, dict):
+                c["text"] = clean_text(c.get("text"))
+    links = rec.get("links")
+    if isinstance(links, list):
+        links = [e for e in links if isinstance(e, dict)]
+        if len(links) > cap["links"]:
+            _log(vault, f"{rid} 關係 {len(links)} 條超過 {cap['links']}，多的不列")
+            links = links[:cap["links"]]
+        if links:
+            rec["links"] = links
+        else:
+            rec.pop("links", None)
+    refs = rec.get("refs")
+    if isinstance(refs, list):
+        refs = [dict(r, **{f: clean_text(r[f]) for f in ("sys", "key", "label") if isinstance(r.get(f), str)})
+                for r in refs if isinstance(r, dict)]
+        for r in refs:  # #88 裁定 3：網址照 CLI 只收 http(s)、不帶帳密；不對的不收，那筆單號留著
+            if r.get("url") is not None and not _ref_url_ok(r["url"]):
+                r.pop("url")
+                _log(vault, f"{rid} 單號的網址不收（不是 http、https 開頭或帶帳密）")
+        if len(refs) > cap["refs"]:
+            _log(vault, f"{rid} 單號 {len(refs)} 筆超過 {cap['refs']}，多的不列")
+            refs = refs[:cap["refs"]]
+        if refs:
+            rec["refs"] = refs
+        else:
+            rec.pop("refs", None)
 
 
 def _val(row, field):
@@ -1404,7 +1606,7 @@ def diff(before, after, state=None, kind=None):
         for k in nest:
             if k not in rec and k not in old:
                 continue
-            got = (_tag_diff if k in KEYED else _sub_diff)(old.get(k), rec.get(k))
+            got = _tag_diff(k, old.get(k), rec.get(k)) if k in KEYED else _sub_diff(old.get(k), rec.get(k))
             if got is None:  # 不是清單（例如遮掉的字）：照一般欄
                 if k not in rec:
                     un.append(k)
@@ -1621,13 +1823,18 @@ def _scrub_own(vault, kind, path):
                     s[f] = MASKED
                     dirty = True
                 got = (row.get("sub") or {}).get(f) if f in nested(kind) and isinstance(row.get("sub"), dict) else None
+                if f == "refs" and isinstance(got, dict) and any(not k.startswith(MASKED) for k in got):  # 鍵裡有單號（#88）：鍵也換掉
+                    got = row["sub"][f] = {k if k.startswith(MASKED) else MASKED + hashlib.sha256(k.encode("utf-8")).hexdigest()[:12]: v
+                                           for k, v in got.items()}  # 同一個單號各行換成同一個鍵，合併照樣對得上
+                    dirty = True
                 for ch in (got.values() if isinstance(got, dict) else ()):  # 子項的字、留言的字也遮（D-552）
                     if not isinstance(ch, dict):
                         continue
                     for c in [ch] + [c for c in ch.get("comments_add") or [] if isinstance(c, dict)]:
-                        if "text" in c and c["text"] != MASKED:
-                            c["text"] = MASKED
-                            dirty = True
+                        for name in ("text", "key", "url") if f == "refs" else ("text",):  # 單號的 key、url 也遮（#88）
+                            if c.get(name) is not None and c[name] != MASKED:
+                                c[name] = MASKED
+                                dirty = True
         rows.append(row)
     if dirty:
         write_text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
@@ -2110,7 +2317,7 @@ def revert_line(vault, kind, rid, effects, turn_id, who=None):
             else:
                 new.pop(f, None)
         for k, names in subs.items():
-            got = _undo_tags(effects["old"].get(k), cur.get(k), names) if k in KEYED else \
+            got = _undo_tags(k, effects["old"].get(k), cur.get(k), names) if k in KEYED else \
                 _undo_subs(effects["old"].get(k), (effects["new"] or {}).get(k), cur.get(k), names)
             if got or k not in KEYED:
                 new[k] = got
@@ -2137,7 +2344,7 @@ def _line_values(row, skip):
                 if f in _SUB_WATCH and not (k in KEYED and f != "on"):  # 標籤只看有沒有
                     if f in ("done", "del") and isinstance(v, dict):  # 勾、拿掉是一組（誰、什麼時候）：只比真假
                         v = v.get(f)
-                    out.append((f"{k}:{_tkey(cid) if k in KEYED else cid}:{f}", bool(v) if f != "text" else v))
+                    out.append((f"{k}:{_knorm(k, cid) if k in KEYED else cid}:{f}", bool(v) if f != "text" else v))
     return out
 
 
@@ -2180,7 +2387,7 @@ def _value_in(rec, field):
     items = (rec or {}).get(head)
     items = items if isinstance(items, list) else []
     if head in KEYED:
-        return any(isinstance(t, str) and _tkey(t) == _tkey(cid) for t in items) if f == "on" else ABSENT
+        return any(_kkey(head, t) == _knorm(head, cid) and _kon(t) for t in items) if f == "on" else ABSENT
     it = next((i for i in items if isinstance(i, dict) and str(i.get("id")) == cid), None)
     if it is None:
         return ABSENT

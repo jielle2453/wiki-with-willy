@@ -301,13 +301,25 @@
     });
   }
 
+  /** 要重新登入了：sw.js 存著的首頁、卡、對話（willy-data）清掉，登入之前不再給人看（B-565）。 */
+  function forgetSaved() {
+    try {
+      if (window.caches) window.caches.delete("willy-data").catch(function () {});
+    } catch (e) {
+      // 沒有 Cache Storage（http 的網址、舊瀏覽器）：本來就沒存
+    }
+  }
+
   /** 問主機在不在：回 Promise<"ok"|"offline"|"login">（login＝Cloudflare 要她重新登入，轉址到登入頁）。 */
   function probeStatus() {
     var ctrl = typeof AbortController === "function" ? new AbortController() : null;
     var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, STATUS_TIMEOUT) : null;
     return fetch("/api/status", { cache: "no-store", redirect: "manual", signal: ctrl ? ctrl.signal : undefined })
       .then(function (r) {
-        if (r.type === "opaqueredirect" || r.status === 403) return "login";
+        if (r.type === "opaqueredirect" || r.status === 403) {
+          forgetSaved();
+          return "login";
+        }
         if (!r.ok) return "offline";
         return r.json().then(function (d) {
           if (!d || d.app !== "wiki-with-willy") return "offline";

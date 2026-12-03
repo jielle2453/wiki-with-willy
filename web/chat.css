@@ -302,6 +302,13 @@
   font-weight: 500;
 }
 
+.wc-card-detail {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 13px;
+  color: var(--gray-4, #6b6a65);
+  overflow-wrap: anywhere;
+}
+
 .wc-q {
   display: flex;
   flex-direction: column;

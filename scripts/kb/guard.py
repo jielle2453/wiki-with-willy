@@ -36,6 +36,8 @@ Set-ItemProperty）；iwr、irm、Invoke-WebRequest、Invoke-RestMethod、PowerS
 (Get-Item '<p>').Delete() 照刪、寫、搬、複製判（_file_call_check）；Office 帶字面路徑的另存（SaveAs、SaveAs2、SaveCopyAs、
 ExportAsFixedFormat；Excel 匯出的路徑在第二個參數、python 可用 FileName=）既有檔 content、新檔放行（PowerShell 在 _check_plan，python 在 _interp_check）；這兩種的 ::方法(、.方法( 括號
 是方法參數不是指令替換（_substituted_args 的 _METHOD_CALL；別的方法照舊）。沒有字面路徑的（$f.Delete()、變數）照放寬甲放行，等 #67。
+資安二（2026-12-02）：NTFS 資料流照冒號前的檔判（paths.normalize）；子資料夾的 CLAUDE.md、AGENTS.md 算 Z7；改設定的 git config 擋；
+指令寫根的 .gitignore／.gitattributes 擋、教 Edit；知識庫裡不讀夾的遞迴走訪、相對 Glob、iex 字串、${PWD} 都照擋；Monitor 照 Bash。
 """
 import glob as globlib
 import os
@@ -56,8 +58,17 @@ FILE_TOOLS = READ_TOOLS + WRITE_TOOLS
 GLOB_HITS_MAX = 5000
 
 RESERVED = {HOLD_DIR.casefold(): "Z4", "檔案索引": "Z5", "系統": "Z6", ".system": "Z7", ".claude": "Z7", ".codex": "Z7", ".obsidian": "Z7"}  # 暫存區（原收件匣與 AI 產出，D-324）是 Z4；Z3 不再出現
+# .git（config 的 core.fsmonitor、hooks 會在 willy 自己跑 git 時執行）、.vscode（tasks 會執行）：AI 不准改（資安審查 #3，B-555）
+RESERVED.update({".git": "Z7", ".vscode": "Z7"})
 if os.name != "nt":
     RESERVED[HOLD_DIR] = "Z4"
+# 知識庫根的這幾個檔每個新對話都會自動載入（Claude Code、Codex 的指示與 MCP 設定）：比照 CLAUDE.md 算 willy 的（資安審查 #14，B-566）
+ROOT_WILLY_FILES = ("claude.md", "claude.local.md", "agents.md", "agents.override.md", ".mcp.json")
+# 子資料夾裡的這幾個檔，Claude Code、Codex 讀到那一夾時也會自動載入：一樣算 willy 的（資安二 A10）
+NESTED_WILLY_FILES = ("claude.md", "claude.local.md", "agents.md", "agents.override.md")
+# 哪些檔要同步給同事：客戶可能真的要改，AI 改要她按允許（資安審查 #3，B-555）
+ROOT_ASK_FILES = (".gitignore", ".gitattributes")
+ASK_GIT_SETTINGS = "要改「{}」（決定哪些檔會同步給同事）"
 
 # 區 -> {"name", "read": (decision, reason_code, reason), "write": (...)}。理由全中文、一句、說為什麼與可以怎麼做。
 # 放寬甲：理由寫給 AI（不是使用者看的），每句以 AI_TAIL 結尾；使用者的區（USER_ZONES）指令寫照「使用者區規則」
@@ -83,7 +94,7 @@ BATCH_REASON = ("批次搬檔看不出會不會蓋掉同名檔：mv、cp 加 -n�
                 "或用 kb source-edit move 一次給多個檔。" + AI_TAIL)
 CODE_REASON = ("這段程式會刪檔或覆蓋檔，來不及先留一份：刪檔用 kb source-edit trash，寫或改檔用 Edit／Write，"
                "搬檔改名（os.rename、shutil.move）可以照跑。" + AI_TAIL)
-EXCLUDED_REASON = "「{alias}」使用者說過不讀，不讀也不寫；使用者要重新納入時跑 kb folders include <路徑>。" + AI_TAIL
+EXCLUDED_REASON = "「{alias}」使用者說過不讀，不讀也不寫。" + AI_TAIL  # 不教解開的指令（資安審查 #4）
 EXCLUDED_INSIDE_REASON = "這個範圍底下有使用者說過不讀的夾，縮到不含它的子資料夾再做。" + AI_TAIL
 SEARCH_CODE = "search"  # D-550：知識庫與來源裡整夾找字，改走 kb find／kb lookup
 SEARCH_REASON = ("在知識庫或來源裡整夾找字不准：找資料用 kb find \"<字>\"（卡與綜合卡）或 kb lookup <實體>；"
@@ -618,6 +629,84 @@ def _text_filter(plan, cwd, tool):
     return expect is None and positional <= (1 if grep and not pattern_given else 0)
 
 
+class _PsCtx:
+    """_mv_parse 只看 powershell。"""
+
+    def __init__(self, powershell):
+        self.powershell = powershell
+
+
+def _copy_dest(plan, tool):
+    """mv、cp、ln、Copy-Item、Move-Item 這段的目的地字（字面、沒有變數或萬用字元）；不是這類指令或看不出回 None。"""
+    verb, idx = _eff_verb(plan)
+    if verb not in _MOVE_VERBS | _COPY_VERBS | {"ln"}:
+        return None
+    try:
+        _src, dest, _flags, _force = _mv_parse(plan, _PsCtx(tool == "PowerShell"), idx)
+    except (IndexError, ValueError):
+        return None
+    if not dest or any(c in dest for c in "$%`*?[{(") or dest.startswith("-"):
+        return None
+    return dest
+
+
+_PWD = re.compile(r"(?<![\w$\\])(?:\$\{PWD\}|\$PWD\b|~\+)(?=[/\\\s\"';|&)]|$)", re.IGNORECASE)
+
+
+def _pwd_dot(command):
+    """${PWD}、$PWD、~+ 是效用 cwd：換成 . 再判（資安二 B11）；cd 之後的照 cd 之後的夾接。"""
+    return _PWD.sub(".", command)
+
+
+_GIT_CONFIG_READ_SUBS = ("get", "list")
+_GIT_CONFIG_WRITE_FLAGS = ("-e", "--edit", "--add", "--unset", "--unset-all", "--replace-all", "--rename-section",
+                           "--remove-section")
+_GIT_CONFIG_VALUED = ("-f", "--file", "--blob", "--type", "--default", "--comment", "--value")
+
+
+def git_config_write(words):
+    """這段是改設定的 git config（資安二 A3）：只認得讀的寫法（--get*、--list／-l、--show-*、get、list、只給一個名稱）。"""
+    parts = cmdparse.git_parts(words)
+    if parts is None or parts[1] >= len(words) or words[parts[1]].lower() != "config":
+        return False
+    rest = words[parts[1] + 1:]
+    flags, pos, skip = [], [], False
+    for w in rest:
+        if skip:
+            skip = False
+        elif w.startswith("-") and len(w) > 1:
+            name = w.split("=", 1)[0].lower()
+            flags.append(name)
+            skip = "=" not in w and name in _GIT_CONFIG_VALUED
+        else:
+            pos.append(w)
+    if any(f in _GIT_CONFIG_WRITE_FLAGS for f in flags):
+        return True
+    if any(f.startswith("--get") or f in ("-l", "--list") for f in flags):
+        return False
+    if pos and pos[0].lower() in _GIT_CONFIG_READ_SUBS:
+        return False
+    return len(pos) != 1  # git config <名稱> 是讀；給了值（或 set、unset 這類新寫法）是改
+
+
+def _iex_texts(plan):
+    """PowerShell 的 iex／Invoke-Expression 帶字面字串：回那段要執行的指令（比照 -EncodedCommand 解開再判，資安二 B11）。
+    字串裡有變數、(…) 的看不出，照舊不管。"""
+    words = cmdparse.raw_words(plan["text"], True)
+    vals = [cmdparse._unquote(w, True) for w in words]
+    plain = [v for v, _q, _d in vals]
+    if cmdparse.verb_of(plain) not in ("iex", "invoke-expression"):
+        return []
+    at = next((k for k, w in enumerate(plain) if cmdparse._base(w) in ("iex", "invoke-expression")), None)
+    if at is None:
+        return []
+    for value, quoted, dyn in vals[at + 1:]:
+        if not quoted and value.startswith("-"):
+            continue  # -Command
+        return [] if dyn else [value]
+    return []
+
+
 def body_paths(body):
     """heredoc／here-string 內文裡的絕對路徑（D-186 (d)：內文照舊抽路徑判斷讀），同 cmdparse.code_paths。"""
     return cmdparse.code_paths(body)
@@ -643,7 +732,7 @@ def _analyze(command, cwd, vault_n, tool="Bash", bodies=()):
     base = normalize(cwd, None)
     out = {"read_dirs": [], "implicit_dirs": [], "read_paths": set(), "write_targets": set(), "write_globs": [],
            "globs": [], "cd_dirs": [], "cd_targets": set(), "token": None, "unparsed": False, "has_write": False,
-           "list_only": False, "body_reads": [], "stages": [], "open_exempt": set(), "search_dirs": []}
+           "list_only": False, "body_reads": [], "stages": [], "open_exempt": set(), "search_dirs": [], "walk_dirs": []}
     open_targets, other_paths = set(), set()
     plans = _plan_stages(cleaned, bodies, tool == "PowerShell")
     out["stages"] = plans
@@ -709,6 +798,12 @@ def _analyze(command, cwd, vault_n, tool="Bash", bodies=()):
                        if stage_base is not None or cmdparse._ABS_START.match(raw)]
             except (OSError, ValueError):
                 own = []
+        if stage_write and stage_base is not None:
+            dest = _copy_dest(plan, tool)
+            if dest is not None:
+                p = _norm(dest, stage_base)
+                if p is not None and p not in own:
+                    own.append(p)  # 沒副檔名、還不在的目的地也接效用 cwd 判區（資安二 A4）
         for m in plan["marks"]:
             if m < len(bodies):
                 for raw in body_paths(bodies[m]):
@@ -852,6 +947,10 @@ def _analyze(command, cwd, vault_n, tool="Bash", bodies=()):
             if os.path.isdir(p) and not open_kind:
                 out["read_dirs"].append(p)
         search = any(v in SEARCH_ALWAYS or any(_is_recursive_flag(v, f) for f in flags) for v in verbs)
+        if search:  # 一層層往下走的起點（find、gci -Recurse、ls -R、tree）：知識庫根底下有不讀夾時要擋（資安二 B11）
+            out["walk_dirs"].extend(d for d in stage_reads + own if os.path.isdir(d))
+            if not has_read_path and base is not None:
+                out["walk_dirs"].append(base)
         finding = _content_search(verbs, flags, plan["words"], verb) if not write_verb else None
         if finding:  # D-550：找內容的範圍（點名的夾、萬用字元前綴夾；沒點名時效用 cwd 或管線前段的夾）
             named = [d for d in stage_reads if os.path.isdir(d)] + [_pattern_head(g) for g in stage_globs]
@@ -946,17 +1045,30 @@ ASK_AUTHORIZE = "要讓「{}」這一種的檔都用「{}」這組密碼自動�
 ASK_EXPLICIT = "要用存好的「{}」密碼開「{}」這一份"
 ASK_UNKNOWN = "認不出這個知識庫指令要做什麼，可能是密碼或工具夾相關的動作；請確認再按允許"
 # 網頁手機（#74 第 4 份，D-357、R-09）：誰能從手機登入、換 Cloudflare 權杖，也要她按允許（網頁上就是允許卡）
-WEB_ASK_COMMANDS = ("access", "token")
+WEB_ASK_COMMANDS = ("access", "token", "public")  # public：改對外網址、信任哪個 Access（資安二 B13）
+FOLDERS_ASK_COMMANDS = ("include", "remove", "locate")  # 有 hidden 排除時會解開保護的 folders 子命令（資安二 A1）
 ASK_WEB_ADD = "要讓 {} 可以從手機登入，看得到整個知識庫、能叫 AI"
 ASK_WEB_REMOVE = "要讓 {} 不能再從手機登入"
 ASK_WEB_TOKEN = "要換掉手機登入用的 Cloudflare 權杖"
+ASK_WEB_PUBLIC = "要改手機登入用的對外網址與 Cloudflare Access 設定（{}）"
 ASK_TOOLS_CODE = "程式裡要改工具夾的清單；登記成工具夾之後，在知識庫裡跑那裡的程式不會先檢查、不會先備份"  # 測試第 1 輪裁定 9
 _TOOLS_CODE = re.compile(r"tool_dirs|tools_cli|set_tool_dirs")
 ASK_TOOLS_ADD = "要把「{}」登記成工具夾；把這個夾登記成工具夾之後，在知識庫裡跑那裡的程式不會先檢查、不會先備份"  # D-564
 ASK_PREFIX = "需要客戶按允許才會執行："
+# 資安審查 #4（B-556）：救不回來或會打開保護的，也要她按允許；日常的 turn note、who set 這類不問
+ASK_FORGET = "要忘掉存好的「{}」密碼（刪了就救不回來）"
+ASK_SAVE_OVER = "要用新的值蓋掉存好的「{}」密碼（舊的會救不回來）"
+ASK_INCLUDE = "要讓 AI 讀得到「{}」（之前說過不讀的地方）"
+ASK_REMOVE_HIDDEN = "要拿掉來源「{}」（連同之前說過不讀的地方一起拿掉，之後重新登記就讀得到）"
+ASK_LOCATE_HIDDEN = "要把來源「{}」在這台的位置改成「{}」（之前說過不讀的地方可能對不上，就讀得到）"
 NO_SUCH_FILE = "no_such_file"
 NO_SUCH_FILE_REASON = "找不到這份檔"
 _FILE_ID = re.compile(r"^f-[0-9a-f]{8}$")
+GIT_CONFIG_CODE = "git_config"  # 資安二 A3
+GIT_CONFIG_REASON = ("在知識庫裡不改 git 的設定（core.fsmonitor、hooksPath、filter 這類設定會讓 git 執行程式）；"
+                     "要看設定用 git config --get <名稱> 或 git config --list。" + AI_TAIL)
+GIT_SETTINGS_SHELL = "git_settings"  # 資安二 A7
+GIT_SETTINGS_SHELL_REASON = "「{name}」決定哪些檔會同步給同事，不用指令寫：用 Edit 或 Write 改，會先請使用者按允許。"
 CURLY_REASON = "PowerShell 會把彎引號（“ ” ‘ ’）當成引號拆開指令，這次沒放行：把指令裡的彎引號換成「」或直引號，或改用 Bash 再跑一次"
 ERROR_REASON = "守門出錯，這次沒放行，已記在 hook-errors.log：改跑 kb selftest 看原因，修不好照核心規則請服務人員。"
 
@@ -1047,10 +1159,13 @@ def classify(path, vault, sources):
         first = parts[0]
         if first == ".claude" and len(parts) > 2 and parts[1] == "skills" and in_skills(path, vault):
             return "Z13", None
-        if first in RESERVED:
-            return RESERVED[first], None
+        key = first.casefold()  # Mac 的磁碟不分大小寫：名字一律不分大小寫比（Windows 的 normalize 已經小寫，資安二 A8）
+        if key in RESERVED:
+            return RESERVED[key], None
         if len(parts) == 1:
-            return ("Z7" if first == "claude.md" else "Z8"), None
+            return ("Z7" if key in ROOT_WILLY_FILES else "Z8"), None
+        if parts[-1].casefold() in NESTED_WILLY_FILES:
+            return "Z7", None
         if len(parts) == 2 and os.path.isfile(path):
             return "Z8", None  # 型別夾根直接放的檔
         if len(parts) == 3 and parts[2] == parts[1] + ".md":
@@ -1201,9 +1316,12 @@ def _file_tool(tool, target, cwd, vault, sources, search=True):
         decision, code, reason = "deny", SEARCH_CODE, SEARCH_REASON  # D-550：整夾找字改走 kb find／kb lookup
     if column == "write" and is_willy_file(zone, path, vault_n):
         decision, code, reason = "deny", "willy", willy_reason(zone, path, vault_n, target)
+    if column == "write" and decision == "allow" and zone == "Z8" and path.rsplit("/", 1)[-1].casefold() in ROOT_ASK_FILES \
+            and path.rsplit("/", 1)[0] == vault_n.rstrip("/"):
+        decision, code, reason = "ask", SECRET_ACTION, ASK_PREFIX + ASK_GIT_SETTINGS.format(_display_name(target, path))
     rows = []
-    if decision == "deny":
-        rows = [_row(tool, "deny", zone, code, target)]
+    if decision in ("deny", "ask"):
+        rows = [_row(tool, decision, zone, code, target)]
     elif zone == "Z11" and sources.unresolved:
         rows = _unresolved_rows(tool, sources, target)
     return Decision(decision, zone, code, reason, rows, vault)
@@ -2188,7 +2306,7 @@ def _user_rules(info, ctx, base0, classified_zones, recurse):
 
 def _shell_tool(tool, command, cwd, vault, sources, depth=0):
     powershell = tool == "PowerShell"
-    clean, bodies = cmdparse.split_bodies(command, powershell=powershell)
+    clean, bodies = cmdparse.split_bodies(_pwd_dot(command), powershell=powershell)
     flat = cmdparse.strip_marks(clean)
     vault_n = normalize(vault, None)
     rows, saw_unresolved = [], False
@@ -2233,6 +2351,20 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
                 return _u5_decision(what, ctx, text)
 
     info = _analyze(clean, cwd, vault_n, tool, bodies)
+    for plan in info["stages"]:
+        if git_config_write(plan["args"] or plan["words"]):
+            return deny("Z7", GIT_CONFIG_CODE, GIT_CONFIG_REASON)  # .git/config 不寫路徑也改得到（資安二 A3）
+        for text in (_iex_texts(plan) if powershell else []):
+            if depth >= SUBST_DEPTH_MAX:
+                return unparsed()
+            d = _shell_tool(tool, text, plan.get("base") or cwd, vault, sources, depth + 1)
+            if d.decision == "deny":
+                return deny(d.zone, d.reason_code, d.reason)
+            if d.decision == "ask":
+                ctx.ask = True
+    if getattr(sources, "vault_excludes", None) and vault_n in info["walk_dirs"]:
+        # 從知識庫根一層層往下走（find . -exec cat、gci -Recurse）會走進不讀的夾；根本身列檔名照放（資安二 B11）
+        return deny("Z10b", "excluded_inside", EXCLUDED_INSIDE_REASON)
     # 開檔段開的是程式（D-514）：程式檔在知識庫或來源裡擋 run_file；其餘把程式名加參數那行照直接下那行判（內層 deny 就 deny）
     for plan in info["stages"]:
         opened = plan.get("open")
@@ -2367,6 +2499,9 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
             if _u5_words({"text": command, "code": ""}, ctx) == "delete":
                 return deny(zone, "delete", DELETE_REASON.format(name=_display_name(command, p)))
             return None
+        if zone == "Z8" and p.rsplit("/", 1)[0] == vault_n.rstrip("/") and p.rsplit("/", 1)[-1].casefold() in ROOT_ASK_FILES:
+            # 根的 .gitignore、.gitattributes：指令寫不問就寫了，教用 Edit／Write（會問，資安二 A7）
+            return deny(zone, GIT_SETTINGS_SHELL, GIT_SETTINGS_SHELL_REASON.format(name=_display_name(command, p)))
         if _willy_shell_zone(zone, p, vault_n):  # willy 自己的檔：指令寫一律擋，教 AI 用對應的做法（放寬甲）
             return deny(zone, "willy", willy_reason(zone, p, vault_n, command))
         if zone == "Z11":
@@ -2457,6 +2592,49 @@ def _read_label(vault, cwd, arg):
     return "/".join([alias] + rel.split("/")[-2:])
 
 
+def _saved_exists(vault, name):
+    """這台已經存了同名的密碼嗎（kb unlock save 會蓋掉它）。名稱不合格 kb 會拒絕、不是 Windows 存不了：不問；其他讀不到照問。
+    只讀知識庫編號，沒有編號就是從沒存過（不像 unlock.find 會建 vault.json）；憑證管理員的名字不分大小寫，比的時候也不分（資安二 A9）。"""
+    import unicodedata
+    from kb._lib import unlock, vault as vault_lib
+
+    def fold(text):
+        return unicodedata.normalize("NFKC", str(text)).casefold()
+    try:
+        want = fold(unlock.check_name(name))
+        vid = vault_lib.vault_id(vault)
+        if not vid:
+            return False
+        base = f"{unlock.PREFIX}/{vid}/"
+        for target in unlock._backend().targets(base):
+            kind, _, saved = target[len(base):].partition("/")
+            if kind in unlock.KINDS and saved and fold(saved) == want:
+                return True
+        return False
+    except (unlock.Refused, ValueError):
+        return False
+    except Exception:  # noqa: BLE001  憑證管理員讀不到：看不出會不會蓋掉，照問
+        return True
+
+
+def _has_hidden(vault, alias=None):
+    """登記表裡有「不想讓 AI 看到」（hidden）的排除嗎；有就不分是哪一條，include 一律問（目標的解法跟 kb 的 cwd 有關，猜不準）。
+    alias 給了只看那個來源的（folders remove、locate，資安二 A1；別名照 kb 一樣不分大小寫）。"""
+    from kb._lib import sources as sources_lib
+    try:
+        raw = sources_lib.load_raw(vault)
+        srcs = [src for src in raw.get("sources") or [] if isinstance(src, dict)]
+        if alias is not None:
+            want = str(alias).strip().casefold()
+            srcs = [src for src in srcs if str(src.get("alias", "")).casefold() == want]
+        rows = [ex for src in srcs for ex in src.get("excludes") or []]
+        if alias is None:
+            rows += list(raw.get("vault_excludes") or [])
+        return any(ex.get("kind", "hidden") == "hidden" for ex in rows if isinstance(ex, dict))
+    except Exception:  # noqa: BLE001  讀不到登記表：照問
+        return True
+
+
 def secret_action(command, tool, vault, cwd=None):
     """D-212：單一 kb 呼叫是不是要客戶按允許的開新口子動作：四種密碼動作（kb unlock get、kb ruling add --kind 可以讀、kb unlock authorize、
     kb convert --saved … --explicit）、網頁手機的 kb web access add／remove、kb web token set／forget（D-357）、
@@ -2471,6 +2649,11 @@ def secret_action(command, tool, vault, cwd=None):
     return None
 
 
+def _ps_quote_trick(parsed):
+    """PowerShell 5.1 傳參數給 python 不跳脫裡面的 "：參數有 " 又有空白或反斜線，python 拆出來的跟守門認的不一樣（資安審查 #5）。"""
+    return any('"' in a and (any(c.isspace() for c in a) or "\\" in a) for a, _u in parsed)
+
+
 def _secret_action_one(command, tool, vault, cwd=None):
     parsed = cmdparse.kb_argv(command, tool)
     if parsed is None:
@@ -2483,11 +2666,20 @@ def _secret_action_one(command, tool, vault, cwd=None):
                   for a, u in parsed[:first or 0])
     if first is not None and lead_ok and parsed[first][0] in cli.COMMANDS and parsed[first][0] not in SECRET_COMMANDS:
         nxt = parsed[first + 1] if first + 1 < len(parsed) else None
-        if parsed[first][0] != "web" or nxt is None or (not nxt[1] and nxt[0] not in WEB_ASK_COMMANDS):
-            return None  # 認得、又不是這三個子命令（web 也不是 access／token）：照常放行，不用載入整個 argparse
+        word = parsed[first][0]
+        if word in ("folders", "web") and tool != "Bash" and _ps_quote_trick(parsed[first + 1:]):
+            return ASK_UNKNOWN  # 引號花招能把子子命令換掉（folders 'include" x" '）：先於下面的放行（資安二 A2）
+        if word == "folders":  # 只有 include、remove、locate 要看（資安審查 #4、資安二 A1）；其他 folders 子命令照常放行
+            if nxt is None or (not nxt[1] and nxt[0] not in FOLDERS_ASK_COMMANDS):
+                return None
+        elif word != "web" or nxt is None or (not nxt[1] and nxt[0] not in WEB_ASK_COMMANDS):
+            return None  # 認得、又不是這三個子命令（web 也不是 access／token／public）：照常放行，不用載入整個 argparse
     if any(u for _a, u in parsed):
         return ASK_UNKNOWN
     argv = [a for a, _u in parsed]
+    if tool != "Bash" and _ps_quote_trick(parsed):
+        # Windows PowerShell 5.1 傳給 python 時不跳脫參數裡的 "：python 拆出來的跟這裡認的不一樣（資安審查 #5，B-557）
+        return ASK_UNKNOWN
     import contextlib
     import io
     sink = io.StringIO()
@@ -2495,13 +2687,26 @@ def _secret_action_one(command, tool, vault, cwd=None):
         with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
             args = cli.build_parser().parse_args(argv)
     except SystemExit:
-        return None  # --help 只印說明；拆不過的 kb 也拆不過，什麼都不做
+        if tool == "Bash" or any(a in ("-h", "--help") for a in argv):
+            return None  # --help 只印說明；Bash 傳參數跟這裡拆的一樣，拆不過的 kb 也拆不過，什麼都不做
+        return ASK_UNKNOWN  # PowerShell（或不知道哪個殼）：傳給 kb 的可能跟這裡拆的不一樣，照問（資安審查 #5，B-557）
     command_name = getattr(args, "command", None)
 
     def m(word):  # 只對代入的名稱遮值；固定句不過遮值，「可能」這類字才不會被當成值遮掉（B-424 (1)）
         return credentials.mask_secrets(str(word), credentials.known_names(vault))
     if command_name == "unlock" and getattr(args, "unlock_command", None) == "get":
         return ASK_GET.format(m(args.name))
+    if command_name == "unlock" and getattr(args, "unlock_command", None) == "forget":
+        return ASK_FORGET.format(m(args.name))
+    if command_name == "unlock" and getattr(args, "unlock_command", None) == "save" and _saved_exists(vault, args.name):
+        return ASK_SAVE_OVER.format(m(args.name))
+    if command_name == "folders" and getattr(args, "folders_command", None) == "include" and _has_hidden(vault):
+        return ASK_INCLUDE.format(m(args.path))
+    if command_name == "folders" and getattr(args, "folders_command", None) == "remove" and _has_hidden(vault, args.alias):
+        return ASK_REMOVE_HIDDEN.format(m(args.alias))  # 拿掉再加回來，hidden 那條就沒了（資安二 A1）
+    if (command_name == "folders" and getattr(args, "folders_command", None) == "locate" and args.path
+            and not args.clear and _has_hidden(vault, args.alias)):
+        return ASK_LOCATE_HIDDEN.format(m(args.alias), m(args.path))  # 這台的位置不檢查排除對不對得上（資安二 A1）
     if command_name == "unlock" and getattr(args, "unlock_command", None) == "authorize":
         return ASK_AUTHORIZE.format(m(args.label), m(args.name))
     if command_name == "ruling" and getattr(args, "ruling_command", None) == "add":
@@ -2529,6 +2734,8 @@ def _secret_action_one(command, tool, vault, cwd=None):
             return (ASK_WEB_ADD if args.access_command == "add" else ASK_WEB_REMOVE).format(m(args.email))
     if command_name == "web" and getattr(args, "web_command", None) == "token":
         return ASK_WEB_TOKEN
+    if command_name == "web" and getattr(args, "web_command", None) == "public":
+        return ASK_WEB_PUBLIC.format(m(args.host) or "關掉對外")
     if command_name == "tools" and getattr(args, "tools_command", None) == "add":
         return ASK_TOOLS_ADD.format(m(args.folder))
     return None
@@ -2549,7 +2756,8 @@ def secret_in(command, tool, vault, cwd, root):
 
     def has_word(text):  # web 要跟 access 或 token 一起出現才算（kb web status 這類不問）
         found = set(re.findall(r"[a-z]+", plain(text)))
-        return bool(words & found) or ("web" in found and bool(set(WEB_ASK_COMMANDS) & found))
+        return (bool(words & found) or ("web" in found and bool(set(WEB_ASK_COMMANDS) & found))
+                or ("folders" in found and bool(set(FOLDERS_ASK_COMMANDS) & found)))  # 資安審查 #4：包起來的 folders include 也問
 
     def unclear_sub(seg):  # 每個 kb.py 後面的第一個字：- 開頭（全域選項會吃值，猜不準子命令）、或不是認得的非密碼子命令，算認不出
         text = plain(seg)
@@ -2618,6 +2826,10 @@ def _decide(payload):
     ti = payload.get("tool_input") or {}
     cwd = payload.get("cwd") or os.getcwd()
     vault = find_vault(cwd)
+    if tool == "Monitor":  # Monitor 跑的是殼的指令：照 Bash 判（資安二 B12）；只開 WebSocket 的沒有指令，不表態
+        if not ti.get("command"):
+            return Decision("pass", "", "", "", [], vault)
+        tool = "Bash"
 
     if tool in SHELL_TOOLS:
         command = ti.get("command") or ""
@@ -2681,12 +2893,18 @@ def _decide(payload):
                     if d.decision == "deny":
                         return d
             # pattern／glob 帶絕對路徑或 .. 時，它的固定前綴也是讀的目標（審閱補）
+            # 相對的也算（Glob pattern "客戶/薪資/*"、path 是知識庫根，資安二 B11）
             pattern = str(ti.get("pattern") or ti.get("glob") or "").replace("\\", "/")
-            if pattern and (re.match(r"^([a-zA-Z]:/|/)", pattern) or ".." in pattern.split("/")):
+            if pattern and "/" in pattern.rstrip("/"):
                 head = normalize(_pattern_head(pattern), target_n)
                 d = _file_tool(tool, head, cwd, vault, sources, search=False)
                 if d.decision == "deny":
                     return d
+            if (tool == "Glob" and "**" in pattern and sources.vault_excludes
+                    and target_n == normalize(vault, None) and not cmdparse.is_wildcard(str(target))):
+                # 從知識庫根往下找每一層：會列出不讀的夾裡的檔名（資安二 B11）；根本身照 Z8
+                return Decision("deny", "Z10b", "excluded_inside", EXCLUDED_INSIDE_REASON,
+                                [_row(tool, "deny", "Z10b", "excluded_inside", target)], vault)
             # B-425 (a)（T-7 後）：Glob 樣式是單一檔名、而且 path 底下的排除夾全是 unused 時，不判 Z10b，
             # 改判「path／檔名」這個檔（像密碼的檔名照走憑證那道、檔名剛好是不讀夾的名字照 Z10）；path 本身在不讀夾裡照 Z10。
             # Glob 的單一檔名實測也會往下找、列出不讀夾裡同名檔的路徑：unused 可以接受，hidden 連檔名都算要清的（D-174），照舊擋 Z10b

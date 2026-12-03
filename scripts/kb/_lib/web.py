@@ -1,17 +1,22 @@
 """網頁小伺服器（#74，D-350、D-356、D-359）：客戶電腦上一直跑著的小伺服器，打開網址看得到一頁。只用標準函式庫。
 
 開關與連接埠記在這台自己的 .system/local/web.json（不進 git）：{"on": true, "port": 47831}；手機從外面連（第 4 份，D-357）
-多 public_host、access_team、access_aud 與加減名單用的 cf_account、cf_app、cf_policy（kb web public 寫，write_switch 不動它們）。
+多 public_host、access_team、access_aud 與加減名單用的 cf_account、cf_app、cf_policy（kb web public 寫，write_switch 不動它們）；
+能登入的名單 access_emails、access_domains 與移除時間 access_revoked（{信箱: 秒}）由 kb web access 每次讀到或改完 Cloudflare 時寫（B-558）。
 只綁 127.0.0.1；鎖＝佔住連接埠（allow_reuse_address = False，Windows 在 bind 前設 SO_EXCLUSIVEADDRUSE）。
 綁不上：那個埠回的 /api/status 是這個知識庫 → 已有一個在跑，安靜退出；不是或連不上 → 記待處理（check web）再退出，都回 0。
 每個請求先看 Host 標頭只收自己的網址（擋 DNS rebinding）；Host 是 public_host 的（經 Cloudflare 通道來的）一律驗 Access 的
-簽章（web_access.verify），沒標頭、驗不過、公鑰拿不到 → 403 一頁「請重新登入」；127.0.0.1／localhost 不驗（她在主機前）。GET /api/status、GET / 與 web/ 夾的靜態檔，其他方法 405。
+簽章（web_access.verify），沒標頭、驗不過、公鑰拿不到、email 不在這台記的名單或是移除前的登入 → 403 一頁「請重新登入」；
+127.0.0.1／localhost 不驗（她在主機前；假設這台電腦一個 Windows 帳號一個人用）。
+這台還沒記名單（這版之前設好的）：照 Cloudflare 的放行、記一行 hook-errors，每 60 秒的檢查去 Cloudflare 讀一次名單記下來（失敗隔 30 分再試）。
+GET /api/status、GET / 與 web/ 夾的靜態檔，其他方法 405。每個回應帶 X-Frame-Options: DENY 與 CSP（不准被別的網站框住）。
+/api/*（GET 也算）的 Sec-Fetch-Site 是 cross-site／same-site、或 Origin 不是自己的網址 → 403（B-564）。
 首頁與看卡的 API（GET、POST /api/…）交給 web_pages.route（#74 第 3 份）。
 對話（第 2 份，D-351～D-353，本體在 web_chat）：起來時建一個 Chat；GET /api/chat?after=、GET /api/events（SSE，每 20 秒 ping）、
 POST /api/chat/send、POST /api/chat/answer（409＝別台回過了）。POST 一律要 X-Willy: 1、Origin 有給就要是自己的網址
 （http://127.0.0.1:<port>、http://localhost:<port>、有 public_host 時 https://<public_host>）、
 body 最多 64 KB 的 JSON 物件，不符 403／413／400。
-背景執行緒每 60 秒查一次：先讓對話檢查閒置（web_chat.Chat.tick），再看知識庫不見（照 --task 刪自己的排程）、開關 off 或檔不見、
+背景執行緒每 60 秒查一次：先讓對話檢查閒置（web_chat.Chat.tick）、補記登入名單，再看知識庫不見（照 --task 刪自己的排程）、開關 off 或檔不見、
 連接埠改了、plugin 換了版而且空閒（沒 AI 在回、沒背景助手、沒卡片在等；跑新版的 kb.py web ensure 把排程指到新版，成功才退出），
 任一條成立就關掉伺服器（先關對話的 claude）、回 0。
 """
@@ -38,6 +43,12 @@ CHECK_SECONDS = 60
 PROBE_SECONDS = 2
 ENSURE_SECONDS = 30
 PUBLIC_KEYS = ("public_host", "access_team", "access_aud", "cf_account", "cf_app", "cf_policy")
+ALLOW_KEYS = ("access_emails", "access_domains", "access_revoked")
+ALLOW_RETRY = 30 * 60  # 秒：還沒記名單、去 Cloudflare 讀失敗後隔這麼久再試
+NO_ALLOW_LOG = "手機登入的名單這台還沒記（這版之前設好的），先照 Cloudflare 的放行；跑 kb web access list 就會記下"
+CSP = "frame-ancestors 'none'; default-src 'self'; object-src 'none'; base-uri 'none'"
+LOGIN_CSP = CSP + "; style-src 'unsafe-inline'"  # 請重新登入那頁只有一個 style 屬性
+SITE_FOREIGN = ("cross-site", "same-site")
 LOGIN_AGAIN = ("<!doctype html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\">"
                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>willy</title></head>"
                "<body style=\"font-family:system-ui,sans-serif;padding:24px;line-height:1.6\"><h1>請重新登入</h1>"
@@ -86,10 +97,10 @@ def _raw_switch(vault):
 
 
 def write_switch(vault, on, port):
-    """寫 on、port；web.json 裡其他欄位（對外網址、Access）原樣留著。"""
+    """寫 on、port；web.json 裡其他欄位（對外網址、Access、登入名單）原樣留著。"""
     p = switch_path(vault)
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = {k: v for k, v in _raw_switch(vault).items() if k in PUBLIC_KEYS}
+    data = {k: v for k, v in _raw_switch(vault).items() if k in PUBLIC_KEYS + ALLOW_KEYS}
     write_json_atomic(p, dict({"on": bool(on), "port": int(port)}, **data))
 
 
@@ -117,6 +128,56 @@ def write_public(vault, fields):
         else:
             data.pop(k, None)
     write_json_atomic(p, data)
+
+
+def read_allow(vault, data=None):
+    """這台記的登入名單 {"emails": set, "domains": set, "revoked": {信箱: 秒}}；還沒記過（沒有 access_emails）回 None。"""
+    data = _raw_switch(vault) if data is None else data
+    found = data.get("access_emails")
+    if not isinstance(found, list):
+        return None
+    domains = data.get("access_domains") if isinstance(data.get("access_domains"), list) else []
+    revoked = data.get("access_revoked") if isinstance(data.get("access_revoked"), dict) else {}
+    return {"emails": {e.casefold() for e in found if isinstance(e, str)},
+            "domains": {d.casefold() for d in domains if isinstance(d, str)},
+            "revoked": {k.casefold(): v for k, v in revoked.items()
+                        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}}
+
+
+def save_allow(vault, allow, revoke=None, now=None):
+    """記下名單（web_access.allow_of 的結果）；revoke 給了信箱就記它的移除時間（之前發的登入一律不收）。"""
+    import time
+    p = switch_path(vault)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = _raw_switch(vault)
+    data.setdefault("on", False)
+    data.setdefault("port", DEFAULT_PORT)
+    data["access_emails"] = list(allow["emails"])
+    data["access_domains"] = list(allow["domains"])
+    revoked = data.get("access_revoked") if isinstance(data.get("access_revoked"), dict) else {}
+    if revoke:
+        revoked[revoke.strip().casefold()] = int(time.time() if now is None else now)
+    if revoked:
+        data["access_revoked"] = revoked
+    write_json_atomic(p, data)
+
+
+def forget_allow(vault):
+    """換了 Access 應用或 policy：拿掉記的名單（移除時間留著），伺服器下一輪去 Cloudflare 重讀。"""
+    data = _raw_switch(vault)
+    if "access_emails" in data or "access_domains" in data:
+        data.pop("access_emails", None)
+        data.pop("access_domains", None)
+        write_json_atomic(switch_path(vault), data)
+
+
+def sync_allow(vault):
+    """去 Cloudflare 讀一次 policy、記下名單；沒設對外網址回 False，讀不到丟 web_access.Refused。"""
+    cfg = read_public(vault)
+    if not cfg["public_host"]:
+        return False
+    save_allow(vault, web_access.allow_of(web_access.read_policy(vault, cfg)["include"]))
+    return True
 
 
 def valid_port(port):
@@ -219,6 +280,8 @@ class _Handler(BaseHTTPRequestHandler):
     def end_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")  # 別的網站不能把這頁藏在 iframe 裡騙她按（資安審查 #12）
+        self.send_header("Content-Security-Policy", self.__dict__.pop("csp", CSP))  # 只用在這一個回應
         super().end_headers()
 
     def __getattr__(self, name):
@@ -236,11 +299,14 @@ class _Handler(BaseHTTPRequestHandler):
             try:  # 經通道來的：驗 Access 的簽章（第 4 份第 1 點）
                 claims = web_access.verify(self.headers.get(web_access.HEADER), cfg["access_team"], cfg["access_aud"])
             except web_access.Denied:
-                if self.command == "POST":
-                    web_pages._drain(self)
-                self.close_connection = True
-                self._send(403, "text/html; charset=utf-8", LOGIN_AGAIN.encode("utf-8"), "no-store")
-                return False
+                return self._login_again()
+            allow = read_allow(self.server.vault)
+            if allow is None:  # 這版之前設好的：還沒記名單，先照 Cloudflare 的放行（_watch 會去補記）
+                if not getattr(self.server, "warned_allow", False):
+                    self.server.warned_allow = True
+                    _log(self.server.vault, NO_ALLOW_LOG)
+            elif not web_access.allowed(claims, allow):  # 不在名單上、或移除之前的登入（B-558）
+                return self._login_again()
             email = claims.get("email")
             self.access_email = email if isinstance(email, str) else None  # 之後多人用（B-548）；本份不拿來分人
             return True
@@ -248,6 +314,27 @@ class _Handler(BaseHTTPRequestHandler):
             web_pages._drain(self)  # 同 405：讀掉本文再回，用戶端才拿得到 403
         self.send_error(403)
         return False
+
+    def _login_again(self):
+        if self.command == "POST":
+            web_pages._drain(self)
+        self.close_connection = True
+        self.csp = LOGIN_CSP
+        self._send(403, "text/html; charset=utf-8", LOGIN_AGAIN.encode("utf-8"), "no-store")
+        return False
+
+    def _foreign(self, path):
+        """/api/* 是別的網站叫的（Sec-Fetch-Site 是 cross-site／same-site、或 Origin 不是自己的網址）：送 403 回 True。"""
+        if not path.startswith("/api/"):
+            return False
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        origin = self.headers.get("Origin")
+        if site not in SITE_FOREIGN and (origin is None or origin.strip().lower() in own_origins(self)):
+            return False
+        if self.command == "POST":
+            web_pages._drain(self)
+        web_pages._error(self, 403)
+        return True
 
     def _not_allowed(self):
         if self._host_ok():
@@ -261,6 +348,8 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._host_ok():
                 return
             url = urlsplit(self.path)
+            if self._foreign(url.path):
+                return
             if web_pages.route(self, "GET", url.path, url.query):
                 return
             if url.path == "/api/status":
@@ -280,6 +369,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             url = urlsplit(self.path)
             path = url.path
+            if self._foreign(path):
+                return
             if path not in POST_ROUTES:
                 if not web_pages.route(self, "POST", path, url.query):  # 首頁與看卡的 POST（第 3 份）
                     web_pages._drain(self)  # 先讀掉本文再 405：沒讀的本文留在連線上，Windows 關連線送 RST，用戶端讀不到 405
@@ -544,12 +635,32 @@ def _check(state):
     return None
 
 
+def _fill_allow(state, now=None):
+    """有對外網址、這台還沒記登入名單（這版之前設好的）：去 Cloudflare 讀一次記下來；失敗隔 ALLOW_RETRY 再試。"""
+    import time
+    vault = state["vault"]
+    now = time.time() if now is None else now
+    if read_allow(vault) is not None or not read_public(vault)["public_host"]:
+        return
+    if now - state.get("allow_tried", -ALLOW_RETRY) < ALLOW_RETRY:
+        return
+    state["allow_tried"] = now
+    try:
+        sync_allow(vault)
+    except web_access.Refused as e:
+        _log(vault, f"手機登入的名單讀不到，先照 Cloudflare 的放行，{ALLOW_RETRY // 60} 分鐘後再試：{e}")
+
+
 def _watch(srv, state, interval, stop):
     while not stop.wait(interval):
         try:
             srv.chat.tick()  # 閒置太久就關 claude、每天清一次舊的對話紀錄
         except Exception as e:  # noqa: BLE001
             _log(state["vault"], f"網頁對話的定時檢查出錯：{type(e).__name__}: {str(e)[:150]}")
+        try:
+            _fill_allow(state)
+        except Exception as e:  # noqa: BLE001
+            _log(state["vault"], f"補記手機登入名單出錯：{type(e).__name__}: {str(e)[:150]}")
         try:
             reason = _check(state)
         except Exception as e:  # noqa: BLE001  檢查出錯不讓伺服器掛掉，下一輪再查

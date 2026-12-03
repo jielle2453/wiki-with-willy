@@ -50,6 +50,7 @@ NO_NODE = "新做 Word 或簡報要 Node.js；這台沒有，可以改做成線�
 NO_PDFIUM = "看版面要 PDF 元件；跑 kb office setup 會裝"
 NO_NODE_PACKAGES = "新做 Word 或簡報的工具還沒裝；跑 kb office setup 會裝"
 NO_PY_PACKAGES = "這支腳本要的 python 套件還沒裝；跑 kb office setup 會裝"
+TOO_BIG = "這個檔解開後太大（超過 {mb} MB 或 {n} 個部件），不解開"  # B-567 解壓炸彈
 
 
 class Unavailable(Exception):
@@ -58,6 +59,27 @@ class Unavailable(Exception):
 
 class Refused(Exception):
     """參數或位置不對：args[0] 是給人看的句子。exit 3。"""
+
+
+class TooBig(zipfile.BadZipFile):
+    """formula_report 讀不了（解開後太大、工作表 XML 壞了）：當「不是 zip」那類讀不到的檔，呼叫端照舊不驗（B-567）。"""
+
+
+def _zip_limits(vault):
+    """(解開後加總最多幾位元組, 最多幾個部件)；沒有知識庫（output 的 formula_report）用預設。"""
+    if vault is None:
+        base = config.defaults()
+        return base["office_unzip_max_bytes"], base["office_unzip_max_members"]
+    return config.get(vault, "office_unzip_max_bytes"), config.get(vault, "office_unzip_max_members")
+
+
+def _too_big(z, vault, infos=None):
+    """先加總 file_size 與成員數（zipfile 讀出來不會超過 file_size）；超過回給人看的句子，沒超過回 None。"""
+    cap, most = _zip_limits(vault)
+    infos = z.infolist() if infos is None else infos
+    if len(infos) > most or sum(i.file_size for i in infos) > cap:
+        return TOO_BIG.format(mb=cap // (1024 * 1024), n=most)
+    return None
 
 
 # ---------- 呼叫層（測試換掉） ----------
@@ -490,6 +512,9 @@ def unpack(vault, src, dest=None):
                 name = info.filename
                 if name.startswith(("/", "\\")) or ".." in re.split(r"[\\/]", name) or re.match(r"^[A-Za-z]:", name):
                     raise Refused(f"檔裡有不安全的路徑，不解開：{name}")
+            big = _too_big(z, vault)
+            if big:
+                raise Refused(big)
             dest.mkdir(parents=True, exist_ok=True)
             z.extractall(dest)
     except zipfile.BadZipFile:
@@ -568,9 +593,13 @@ def edit_meta(vault, folder):
     return meta if isinstance(meta, dict) and meta.get("like") and meta.get("name") else None
 
 
-def _members(path):
+def _members(vault, path):
+    """{成員: (大小, CRC)}；先加總大小與數量，超過丟 Refused（B-567：不整份讀進記憶體，只讀改過的 XML）。"""
     with zipfile.ZipFile(path) as z:
-        return {i.filename: z.read(i.filename) for i in z.infolist()}
+        big = _too_big(z, vault)
+        if big:
+            raise Refused(big)
+        return {i.filename: (i.file_size, i.CRC) for i in z.infolist()}
 
 
 def check_excel(vault, path):
@@ -579,7 +608,7 @@ def check_excel(vault, path):
     info = {"recalc": None, "recalc_note": None}
     low = Path(path).suffix.lower()
     try:
-        if low not in (".xlsx", ".xlsm") or not formula_report(path)[0]:
+        if low not in (".xlsx", ".xlsm") or not formula_report(path, vault)[0]:
             return info
     except (zipfile.BadZipFile, OSError):  # 不是 zip（舊格式、壞檔）：不驗，照舊放
         return info
@@ -614,14 +643,15 @@ def pack_checked(vault, folder, meta):
         n += 1
     pack(vault, folder, out, like)
     try:
-        old, new = _members(like), _members(out)
+        old, new = _members(vault, like), _members(vault, out)
         changed = sorted(k for k, v in new.items() if old.get(k) != v)
-        for name in changed:
-            if name.lower().endswith((".xml", ".rels")):
-                try:
-                    ET.fromstring(new[name])
-                except ET.ParseError as e:
-                    raise Refused(BAD_XML.format(name=name, why=e)) from None
+        with zipfile.ZipFile(out) as z:
+            for name in changed:
+                if name.lower().endswith((".xml", ".rels")):
+                    try:
+                        ET.fromstring(z.read(name))
+                    except ET.ParseError as e:
+                        raise Refused(BAD_XML.format(name=name, why=e)) from None
         info = dict(check_excel(vault, out), changed=changed)
     except BaseException:
         try:
@@ -635,16 +665,21 @@ def pack_checked(vault, folder, meta):
 # ---------- 轉 PDF、重算、轉圖 ----------
 
 # AutomationSecurity=3（強制關巨集）：客戶的檔或 AI 寫的檔用 COM 打開時不跑裡面的 VBA（收尾 security-review）
+# 外部連結不更新（B-568）：連到別人的 UNC 網路路徑會送出 Windows 密碼雜湊。Excel 開檔傳 UpdateLinks=0、AskToUpdateLinks 關；
+# Word 唯讀開、UpdateLinksAtOpen 關。這兩個是 Office 會記住的使用者選項，先記下、做完放回去。
 _PS_PDF = {
-    "word": "$a=New-Object -ComObject Word.Application;$a.AutomationSecurity=3;$a.Visible=$false;$d=$a.Documents.Open($env:KB_IN,$false,$true);"
-            "$d.ExportAsFixedFormat($env:KB_OUT,17);$d.Close($false);$a.Quit()",
-    "excel": "$a=New-Object -ComObject Excel.Application;$a.AutomationSecurity=3;$a.DisplayAlerts=$false;$b=$a.Workbooks.Open($env:KB_IN,0,$true);"
-             "$b.ExportAsFixedFormat(0,$env:KB_OUT);$b.Close($false);$a.Quit()",
+    "word": "$a=New-Object -ComObject Word.Application;$a.AutomationSecurity=3;$a.Visible=$false;"
+            "$o=$a.Options.UpdateLinksAtOpen;$a.Options.UpdateLinksAtOpen=$false;$d=$a.Documents.Open($env:KB_IN,$false,$true);"
+            "$d.ExportAsFixedFormat($env:KB_OUT,17);$d.Close($false);$a.Options.UpdateLinksAtOpen=$o;$a.Quit()",
+    "excel": "$a=New-Object -ComObject Excel.Application;$a.AutomationSecurity=3;$a.DisplayAlerts=$false;"
+             "$k=$a.AskToUpdateLinks;$a.AskToUpdateLinks=$false;$b=$a.Workbooks.Open($env:KB_IN,0,$true);"
+             "$b.ExportAsFixedFormat(0,$env:KB_OUT);$b.Close($false);$a.AskToUpdateLinks=$k;$a.Quit()",
     "powerpoint": "$a=New-Object -ComObject PowerPoint.Application;$a.AutomationSecurity=3;$p=$a.Presentations.Open($env:KB_IN,$true,$false,$false);"
                   "$p.SaveAs($env:KB_OUT,32);$p.Close();$a.Quit()",
 }
-_PS_RECALC = ("$a=New-Object -ComObject Excel.Application;$a.AutomationSecurity=3;$a.DisplayAlerts=$false;$b=$a.Workbooks.Open($env:KB_IN);"
-              "$a.CalculateFull();$b.Save();$b.Close($true);$a.Quit()")
+_PS_RECALC = ("$a=New-Object -ComObject Excel.Application;$a.AutomationSecurity=3;$a.DisplayAlerts=$false;"
+              "$k=$a.AskToUpdateLinks;$a.AskToUpdateLinks=$false;$b=$a.Workbooks.Open($env:KB_IN,0);"
+              "$a.CalculateFull();$b.Save();$b.Close($true);$a.AskToUpdateLinks=$k;$a.Quit()")
 RECALC_MACRO = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE script:module PUBLIC "-//OpenOffice.org//DTD OfficeDocument 1.0//EN" "module.dtd">
 <script:module xmlns:script="http://openoffice.org/2000/script" script:name="Module1" script:language="StarBasic">
@@ -751,28 +786,46 @@ def recalc(vault, src, env=None):
         raise Unavailable(NO_CONVERTER + "\n" + NO_RECALC_TAIL) from None
     if code != 0 or (os.stat(src).st_mtime_ns, os.stat(src).st_size) == before:
         raise Unavailable(f"沒有重算成（{used}）：{_why(code, text)}\n{NO_RECALC_TAIL}")
-    formulas, errors = formula_report(src)
+    try:
+        formulas, errors = formula_report(src, vault)
+    except TooBig:
+        raise Unavailable(f"重算後的檔讀不了，沒驗錯誤值\n{NO_RECALC_TAIL}") from None
     return {"used": used, "formulas": formulas, "errors": errors}
 
 
-_CELL = re.compile(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', re.S)  # 先認自閉合格（<c r="A1" s="1"/>），測試後修正裁定 15
-_REF = re.compile(r'\br="([A-Z]+[0-9]+)"')
+def _local(tag):
+    return tag.rsplit("}", 1)[-1]
 
 
-def formula_report(path):
-    """數 xlsx 的公式格與錯誤值格（t="e"）：回 (公式數, [(工作表檔名, 儲存格, 錯誤)])。只用標準函式庫讀 XML 字串。"""
+def formula_report(path, vault=None):
+    """數 xlsx 的公式格與錯誤值格（t="e"）：回 (公式數, [(工作表檔名, 儲存格, 錯誤)])。
+    iterparse 邊讀邊丟（B-567：原本的 regex 對 '<c>'*20000 是二次方時間）；自閉合格（<c r="A1" s="1"/>）沒有公式（裁定 15）。
+    工作表加總太大或 XML 壞了丟 TooBig（是 BadZipFile，呼叫端當讀不到的檔）。"""
+    import xml.etree.ElementTree as ET
     formulas, errors = 0, []
     with zipfile.ZipFile(path) as z:
-        for name in sorted(n for n in z.namelist() if re.match(r"xl/worksheets/sheet\d+\.xml$", n)):
-            text = z.read(name).decode("utf-8", errors="replace")
-            for attrs, body in _CELL.findall(text):
-                if "<f" in body:
-                    formulas += 1
-                if 't="e"' in attrs:
-                    ref = _REF.search(attrs)
-                    value = re.search(r"<v>(.*?)</v>", body, re.S)
-                    errors.append((name.rsplit("/", 1)[-1][:-4], ref.group(1) if ref else "?",
-                                   value.group(1) if value else "#?"))
+        sheets = [i for i in z.infolist() if re.match(r"xl/worksheets/sheet\d+\.xml$", i.filename)]
+        big = _too_big(z, vault, sheets)
+        if big:
+            raise TooBig(big)
+        for name in sorted(i.filename for i in sheets):
+            try:
+                with z.open(name) as f:
+                    for _event, elem in ET.iterparse(f):
+                        tag = _local(elem.tag)
+                        if tag == "c":
+                            kids = {_local(k.tag): k for k in elem}
+                            if "f" in kids:
+                                formulas += 1
+                            if elem.get("t") == "e":
+                                v = kids.get("v")
+                                errors.append((name.rsplit("/", 1)[-1][:-4], elem.get("r") or "?",
+                                               (v.text or "") if v is not None else "#?"))
+                            elem.clear()
+                        elif tag == "row":
+                            elem.clear()
+            except ET.ParseError as e:
+                raise TooBig(f"{name} 格式壞了（{e}）") from None
     return formulas, errors
 
 

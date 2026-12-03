@@ -15,6 +15,10 @@ exported_at 以外都一樣就不寫）；失敗不擋日程，寫 hook-errors.l
 重複（D-501）：repeat {every year|month|week, from 錨點}，一條永遠代表「下一次」。會議、提醒過了就移到下一次（load 在記憶體移，
 _mutate 寫回並記歷程）；到期、期間要 done 才移、狀態維持 open。改日期錨點跟著換。
 #65 拿掉記帳：日程頁不再列帳的到期件，日程不記錢。實體名字寫成連到卡實際位置的連結（linker）。
+前後關係（#88 第 3 段）：links（after 等別件、relates 相關，只存在一頭）、duplicate_of（被併掉的那件）；relations 讀的時候算反方向與「會來不及」，只講不改日期。
+單件新欄（#88 第 2 段，D-566、D-569）：priority（high｜low，一般＝沒有）、docs（清冊編號或網址，掛的相關文件）、
+comments（進度留言，拿掉的帶 del 留著）、refs（外部單號 {sys, key, url, label}）、track（skip＝不開單）；都選填、不進指紋、
+不算改內容（推測的照樣是推測）、日程頁不顯示。歷程每筆多記 at（ISO 秒）；匯出 rev 3 多這五樣與 created_at、updated_at。
 """
 import calendar
 import copy
@@ -76,6 +80,36 @@ COMMENT_MAX = 500
 COMMENT_COUNT = 200  # 一個子項最多幾則留言
 COMMENT_EMPTY = "留言要有內容"
 COMMENT_LONG = f"留言最多 {COMMENT_MAX} 字"
+PRIORITY_IN = {"高": "high", "high": "high", "一般": None, "normal": None, "低": "low", "low": "low"}  # #88（D-566）
+PRIORITY_TEXT = {"high": "高", None: "一般", "low": "低"}
+PRIORITY_RANK = {"high": 0, "low": 2}  # 同一天裡的順序；沒有是 1
+PRIORITY_MSG = "優先順序要是 高、一般、低 之一"
+PRIORITY_SAID = {"high": "記成最優先了", None: "改回一般了", "low": "記成不急了"}
+TRACK_IN = {"不開單": "skip", "skip": "skip", "清掉": None, "clear": None}
+TRACK_MSG = "開單要是 不開單、清掉 之一"
+DOC_MAX = 20
+DOC_MANY = f"一件最多掛 {DOC_MAX} 份文件"
+DOC_NOT_HERE = "那份我這裡沒有：{text}；放進來整理過才能掛"
+DOC_EXCLUDED = "那份設成不讀了，不能掛"  # 不帶標題（#88 裁定 3；D-569、D-184）
+DOC_URL_BAD = "網址不對，不能掛：裡面有反斜線"
+DOC_EXCLUDED_NAME = "一份設成不讀的檔"
+DOC_BOTH = "同一份不能同時掛又拿掉"
+DOC_NOT_ON = "這件沒有掛那份：{text}"
+ITEM_COMMENT_COUNT = 200  # 一件最多幾則進度留言（同子項留言）
+REF_MAX = 10
+REF_LEN = 40
+REF_LABEL_LEN = 20
+REF_MANY = f"一件最多記 {REF_MAX} 個單號"
+REF_BAD = "系統、單號要有字、最多 {n} 字、不能有控制字元"
+REF_URL = "單號的網址要是 http:// 或 https:// 開頭"
+REF_URL_CRED = "單號的網址不能帶帳號密碼"
+REF_LABEL_LONG = f"單號的標示最多 {REF_LABEL_LEN} 字"
+URL_MAX = 2048  # 同 streams.TEXT_MAX 的 doc、url：超過的那行別台會整行略過
+URL_LONG = f"網址最多 {URL_MAX} 字"
+REF_SYS_COLON = "系統名不能有冒號"
+_HTTP = re.compile(r"^https?://", re.I)
+_CRED = re.compile(r"^(https?://)[^/?#]*@", re.I)
+_FID = re.compile(r"^(f|out)-[0-9a-f]+$")
 HAND_BY = "hand"  # 她直接改日程.md、程式照做的歷程（D-263）
 HEADER = ("# 日程\n"
           "這是什麼：要做的事與日期，程式從 .system/agenda.json 整理出來；〔推測〕是我從檔案讀到的，不對就跟我說。\n"
@@ -272,7 +306,7 @@ def _new_id(data):
 
 
 def _log(it, change, by, turn_id):
-    it.setdefault("history", []).append({"date": _today(), "change": change, "by": by, "turn": turn_id})
+    it.setdefault("history", []).append({"date": _today(), "at": _now(), "change": change, "by": by, "turn": turn_id})
 
 
 def _names(vault, names):
@@ -395,7 +429,7 @@ def _text(value):
 
 
 def add(vault, kind, date, text, entities, turn_id, start=None, time=None, card=None, source=None, lead_days=None, repeat=None,
-        whose=None, owner=None, tags=None, note=None):
+        whose=None, owner=None, tags=None, note=None, priority=None, docs=None):
     """回 (條目, 新建了嗎)。驗完才寫；card 有給 → 來源 inferred、origin 記那張卡與它現在的 fp，
     同一張卡已有同種類、同日期、同文字的 open 條目就不重複、回既有。"""
     kind = kind_of(kind)
@@ -417,6 +451,10 @@ def add(vault, kind, date, text, entities, turn_id, start=None, time=None, card=
         raise AgendaRefused(OWNER_CARD_EMPTY)
     tags = _tags_of(tags) if tags else None
     note = _note(note) if note is not None else None
+    rank = _priority(priority) if priority is not None else None
+    docs = resolve_docs(vault, docs) if docs else []
+    if len(docs) > DOC_MAX:
+        raise AgendaRefused(DOC_MANY)
     source = source or "confirmed"
     if source not in SOURCES:
         raise AgendaRefused(f"來源要是 {'、'.join(SOURCES)} 之一")
@@ -448,6 +486,11 @@ def add(vault, kind, date, text, entities, turn_id, start=None, time=None, card=
             it["tags"] = tags
         if note:
             it["note"] = note
+        if rank:
+            it["priority"] = rank
+        mine = [d for d in docs if d != card]  # 來源卡不放 docs（照舊在 origin）
+        if mine:
+            it["docs"] = mine
         data["items"].append(it)
         return (it, True), True
     return _mutate(vault, turn_id, fn)
@@ -613,15 +656,18 @@ def _edit_fn(vault, aid, turn_id, by, card, new):
                     it["note"] = want["_note"]
                 changes.append("註記 改了")
             if _note_clash(vault, aid):
-                it["_force"], forced = ["note"], True
-        if changes and all(c.startswith(("owner ", "標籤 ", "註記 ")) for c in changes):
+                it.setdefault("_force", []).append("note")
+                forced = True
+        forced = _edit_fields(vault, aid, it, want, changes) or forced
+        if changes and all(c.startswith(("owner ", "標籤 ", "註記 ", "優先 ", "文件 ", "開單 ")) for c in changes):
             owner_only = True  # 只改負責人、標籤、註記不算改內容：推測的照樣是推測（D-549 第 5 點、D-553）
         dirty = bool(changes) or "proposal" in it or origin_moved or forced
         if changes:
             if it.get("source") == "inferred" and not card and not owner_only:
                 it["source"] = "corrected"
             _log(it, "；".join(changes), by, turn_id)
-        elif it.get("source") == "inferred" and not card and (not new or set(new) - {"owner", "_tags", "_note"}):
+        elif it.get("source") == "inferred" and not card and (not new or set(new) - {"owner", "_tags", "_note", "_priority", "_docs",
+                                                                                         "_track"}):
             it["source"] = "confirmed"
             _log(it, CONFIRM_CHANGE, by, turn_id)
             dirty = True
@@ -633,12 +679,53 @@ def _edit_fn(vault, aid, turn_id, by, card, new):
     return fn
 
 
-def _note_clash(vault, aid):
+def _note_clash(vault, aid, field="note"):
     from kb._lib import streams
-    return any(c.get("id") == aid and c.get("field") == "note" for c in streams.conflicts_of(vault, "agenda"))
+    return any(c.get("id") == aid and c.get("field") == field for c in streams.conflicts_of(vault, "agenda"))
 
 
-def edit(vault, aid, turn_id, by="ai", card=None, tags_add=None, tags_remove=None, tags_clear=False, note=None, **fields):
+def _edit_fields(vault, aid, it, want, changes):
+    """#88 的優先、文件、不開單（_edit_fn 裡、鎖裡）：改了記進 changes；優先、不開單撞到時值一樣也寫一行定下來。回有沒有 _force。"""
+    forced = False
+    for key, field, label, text in (("_priority", "priority", "優先", lambda v: PRIORITY_TEXT[v]),
+                                    ("_track", "track", "開單", lambda v: "不開" if v else "沒決定")):
+        if key not in want:
+            continue
+        if want[key] != it.get(field):
+            changes.append(f"{label} {text(it.get(field))} → {text(want[key])}" if field == "priority" else f"{label} {text(want[key])}")
+            if want[key] is None:
+                it.pop(field, None)
+            else:
+                it[field] = want[key]
+        if _note_clash(vault, aid, field):
+            it.setdefault("_force", []).append(field)
+            forced = True
+    ops = want.get("_docs")
+    if ops:
+        cur, src = list(it.get("docs") or []), (it.get("origin") or {}).get("card")
+        plus, minus = [], []
+        for d in ops["remove"]:
+            if d in cur:
+                cur.remove(d)
+                minus.append(d)
+        for d in ops["add"]:
+            if d != src and d not in cur:
+                cur.append(d)
+                plus.append(d)
+        if len(cur) > DOC_MAX:
+            raise AgendaRefused(DOC_MANY)
+        if plus or minus:
+            if cur:
+                it["docs"] = cur
+            else:
+                it.pop("docs", None)
+            titles = doc_titles(vault, plus + minus)
+            changes.append("文件 " + " ".join([f"+{titles[d]}" for d in plus] + [f"-{titles[d]}" for d in minus]))
+    return forced
+
+
+def edit(vault, aid, turn_id, by="ai", card=None, tags_add=None, tags_remove=None, tags_clear=False, note=None, priority=None,
+         docs_add=None, docs_remove=None, track=None, **fields):
     """改 date、start、time、text、entities、lead_days、repeat（None 當沒給；repeat「不重複」是拿掉；改日期錨點跟著換）。來源是 inferred 而這次不是帶 card 的重對 → corrected；
     card 給了（只能是出處那張卡）= 照新版重對：來源不變、origin.fp 更新。有 proposal 一律清掉。回條目。
     來源是 inferred、沒有改任何欄（她說推測的那條是對的）→ 記成 confirmed、歷程記一筆（lint 桌面版確認後）。"""
@@ -658,6 +745,8 @@ def edit(vault, aid, turn_id, by="ai", card=None, tags_add=None, tags_remove=Non
         new["lead_days"] = _lead(new["lead_days"])
     if "repeat" in new:
         new["repeat"] = _every(new["repeat"])
+        if new["repeat"] and _has_after(load(vault), aid):  # #88 第 3 段：重複的不能排前後
+            raise AgendaRefused(LINK_REPEAT)
     if "entities" in new:
         new["entities"] = _names(vault, new["entities"])
         if not new["entities"]:
@@ -674,8 +763,253 @@ def edit(vault, aid, turn_id, by="ai", card=None, tags_add=None, tags_remove=Non
         new["_tags"] = {"add": plus, "remove": minus, "clear": bool(tags_clear)}
     if note is not None:
         new["_note"] = _note(note)
+    if priority is not None:
+        new["_priority"] = _priority(priority)
+    if track is not None:
+        new["_track"] = _track(track)
+    if docs_add or docs_remove:  # #88：掛、拿掉相關文件
+        plus = resolve_docs(vault, docs_add or [])
+        minus = resolve_docs(vault, docs_remove or [], removing=True)
+        if set(plus) & set(minus):
+            raise AgendaRefused(DOC_BOTH)
+        new["_docs"] = {"add": plus, "remove": minus}
 
     return _mutate(vault, turn_id, _edit_fn(vault, aid, turn_id, by, card, new))
+
+
+# ---------- #88 單件新欄（D-566、D-569） ----------
+
+def _priority(value):
+    key = str(value).strip()
+    if key.casefold() in ("high", "normal", "low"):
+        key = key.casefold()
+    if key not in PRIORITY_IN:
+        raise AgendaRefused(PRIORITY_MSG)
+    return PRIORITY_IN[key]
+
+
+def _track(value):
+    key = str(value).strip()
+    if key.casefold() in ("skip", "clear"):
+        key = key.casefold()
+    if key not in TRACK_IN:
+        raise AgendaRefused(TRACK_MSG)
+    return TRACK_IN[key]
+
+
+def _entry_title(entry):
+    """清冊那筆的名字：清冊記的標題，沒有用第一個位置的檔名。"""
+    title = entry.get("title") if isinstance(entry.get("title"), str) and entry["title"].strip() else None
+    locs = entry.get("locations") if isinstance(entry.get("locations"), list) else []
+    uri = locs[0].get("uri") if locs and isinstance(locs[0], dict) else None
+    return title or (str(uri).rstrip("/").rsplit("/", 1)[-1] if uri else entry.get("id"))
+
+
+def _doc_entry(vault, text, entries, groups):
+    """給的字 → 清冊那一筆；認不出回 None。清冊編號、卡的路徑（檔案索引底下的 .md）、file:// 位置、知識庫或來源裡的路徑。"""
+    from kb._lib import inventory
+    by_id = {e.get("id"): e for e in entries}
+    if _FID.match(text):
+        return by_id.get(text)
+    rel = text.replace("\\", "/").removeprefix("./")
+    for cid, group in groups.items():  # 卡的路徑：卡檔頭的編號就是清冊編號
+        if any(str(c["path"]).replace("\\", "/") == rel for c in group):
+            return by_id.get(cid)
+    try:
+        from kb import convert
+        from kb._lib import sources as sources_lib
+        entry, _path, _uri = convert.resolve(vault, sources_lib.load(vault), text, vault)
+    except Exception:  # noqa: BLE001  認不出就是沒有
+        entry = inventory.entry_for(vault, text, entries) if text.startswith("file://") else None
+    return entry
+
+
+def resolve_docs(vault, values, removing=False):
+    """--doc／--undoc 給的字 → 要存的值（清冊編號或拿掉帳密的網址），去重、照給的順序。認不出、不讀的拒絕（拿掉時不讀的照拿，
+    給的是已存的字也照拿）。D-569 (a)：不讀最優先。"""
+    out, entries, groups = [], None, None
+    for raw in values or []:
+        text = str(raw).strip()
+        if not text:
+            raise AgendaRefused(DOC_NOT_HERE.format(text=text))
+        if _HTTP.match(text):
+            if "\\" in text and not removing:  # 裁定 3：反斜線在 @ 前會被當成帳密拿掉、換了主機
+                raise AgendaRefused(DOC_URL_BAD)
+            got = _CRED.sub(r"\1", text)
+            if len(got) > URL_MAX:
+                raise AgendaRefused(URL_LONG)
+        else:
+            if entries is None:
+                from kb._lib import cards, inventory
+                entries = inventory.load(vault)["entries"]
+                groups = cards._scan_groups(vault)[0]
+            entry = _doc_entry(vault, text, entries, groups)
+            if entry is None:
+                if removing:
+                    got = text
+                else:
+                    raise AgendaRefused(DOC_NOT_HERE.format(text=text))
+            else:
+                if entry.get("status") == "excluded" and not removing:
+                    raise AgendaRefused(DOC_EXCLUDED)
+                got = entry["id"]
+        if got not in out:
+            out.append(got)
+    return out
+
+
+def doc_titles(vault, values):
+    """{存的值: 給人看的名字}：清冊編號用卡標題、清冊標題或檔名；網址照網址。讀不到清冊就用編號。"""
+    out = {v: v for v in values}
+    ids = [v for v in values if _FID.match(v)]
+    if not ids:
+        return out
+    try:
+        from kb._lib import cards, inventory
+        by_id = {e.get("id"): e for e in inventory.load(vault)["entries"]}
+        groups = cards._scan_groups(vault)[0]
+    except Exception:  # noqa: BLE001
+        return out
+    for v in ids:
+        group = groups.get(v) or []
+        title = group[0]["front"].get("標題") if group else None
+        if v in by_id and by_id[v].get("status") == "excluded":  # 裁定 2：不讀的不出現標題
+            out[v] = DOC_EXCLUDED_NAME
+            continue
+        out[v] = title if isinstance(title, str) and title.strip() else (_entry_title(by_id[v]) if v in by_id else v)
+    return out
+
+
+def _live_comments(it):
+    cs = it.get("comments")
+    return sorted((c for c in cs if isinstance(c, dict) and not c.get("del")), key=lambda c: (str(c.get("at") or ""), str(c.get("id")))) \
+        if isinstance(cs, list) else []
+
+
+def comment(vault, aid, text, turn_id, by="ai", who=None):
+    """一件加一則進度留言（m-…；誰、何時、內容；單人不記誰）。歷程只記「留言 +1」。回 {"item","comment","count"}。"""
+    text = _short(text, COMMENT_EMPTY, COMMENT_MAX, COMMENT_LONG)
+    name = _who(vault, who)
+
+    def fn(data):
+        it = _find(data, aid)
+        if len(_live_comments(it)) >= ITEM_COMMENT_COUNT:
+            raise AgendaRefused(f"這件的進度已經 {ITEM_COMMENT_COUNT} 則，先拿掉一些舊的")
+        notes = it["comments"] if isinstance(it.get("comments"), list) else []
+        note = {"id": _new_ref(notes, "m")}
+        if name:
+            note["by"] = name
+        note.update(at=_now(), text=text)
+        it["comments"] = notes + [note]
+        _log(it, "留言 +1", by, turn_id)
+        return {"item": it, "comment": note, "count": len(_live_comments(it))}, True
+    return _mutate(vault, turn_id, fn)
+
+
+def uncomment(vault, aid, mid, turn_id, by="ai"):
+    """拿掉一則進度（標 del）：收完整編號、前幾碼（只對得到一則）或數字 N（目前第 N 則）。已經拿掉不改。"""
+    ref = str(mid).strip()
+
+    def fn(data):
+        it = _find(data, aid)
+        live = _live_comments(it)
+        if ref.isdigit():
+            hits = [live[int(ref) - 1]] if 1 <= int(ref) <= len(live) else []
+        else:
+            every = [c for c in it.get("comments") or [] if isinstance(c, dict)]
+            hits = [c for c in every if c.get("id") == ref] or [c for c in every if str(c.get("id", "")).startswith(ref)]
+        if len(hits) != 1:
+            raise AgendaRefused(f"這件沒有進度 {ref}" if not hits else f"進度 {ref} 對到不只一則，給完整編號")
+        note = hits[0]
+        if note.get("del"):
+            return {"item": it, "comment": note, "count": len(live), "changed": False}, False
+        note["del"] = True
+        _log(it, "留言 -1", by, turn_id)
+        return {"item": it, "comment": note, "count": len(_live_comments(it)), "changed": True}, True
+    return _mutate(vault, turn_id, fn)
+
+
+def _ref_word(value, limit):
+    from kb._lib import streams
+    text = str(value or "").strip()
+    if not text or len(text) > limit or streams.clean_text(text) != text:
+        raise AgendaRefused(REF_BAD.format(n=REF_LEN))
+    return text
+
+
+def _ref_url(url):
+    if url is None:
+        return None
+    url = str(url).strip()
+    if not _HTTP.match(url):
+        raise AgendaRefused(REF_URL)
+    if len(url) > URL_MAX:
+        raise AgendaRefused(URL_LONG)
+    if _CRED.match(url):
+        raise AgendaRefused(REF_URL_CRED)
+    return url
+
+
+def _same_ref(r, sys_, key):
+    return isinstance(r, dict) and str(r.get("sys", "")).casefold() == sys_.casefold() and str(r.get("key", "")).casefold() == key.casefold()
+
+
+def ref_set(vault, aid, sys_, key, turn_id, url=None, label=None, by="ai"):
+    """記一個外部單號；同 sys＋key（不分大小寫）已有就更新 url、label（沒給的不動）。回 {"item","ref","changed"}。"""
+    sys_, key = _ref_word(sys_, REF_LEN).casefold(), _ref_word(key, REF_LEN)
+    if ":" in sys_:  # 合併的鍵是 <sys>:<key>
+        raise AgendaRefused(REF_SYS_COLON)
+    url = _ref_url(url)
+    if label is not None:
+        label = str(label).strip()
+        if len(label) > REF_LABEL_LEN:
+            raise AgendaRefused(REF_LABEL_LONG)
+
+    def fn(data):
+        it = _find(data, aid)
+        refs = [dict(r) for r in it.get("refs") or [] if isinstance(r, dict)]
+        got = next((r for r in refs if _same_ref(r, sys_, key)), None)
+        if got is None:
+            if len(refs) >= REF_MAX:
+                raise AgendaRefused(REF_MANY)
+            got = {"sys": sys_, "key": key}
+            refs.append(got)
+            change = f"單號 +{sys_} {key}"
+        else:
+            change = f"單號 改 {got['sys']} {got['key']}"
+        before = dict(got)
+        for f, v in (("url", url), ("label", label)):
+            if v is not None:
+                if v:
+                    got[f] = v
+                else:
+                    got.pop(f, None)
+        if before == got and change.startswith("單號 改"):
+            return {"item": it, "ref": got, "changed": False}, False
+        it["refs"] = refs
+        _log(it, change, by, turn_id)
+        return {"item": it, "ref": got, "changed": True}, True
+    return _mutate(vault, turn_id, fn)
+
+
+def ref_drop(vault, aid, sys_, key, turn_id, by="ai"):
+    """拿掉一個外部單號；沒有拒絕。回 {"item","ref"}。"""
+    sys_, key = str(sys_ or "").strip(), str(key or "").strip()
+
+    def fn(data):
+        it = _find(data, aid)
+        refs = [r for r in it.get("refs") or [] if isinstance(r, dict)]
+        got = next((r for r in refs if _same_ref(r, sys_, key)), None)
+        if got is None:
+            raise AgendaRefused(f"這件沒有單號：{sys_.casefold()} {key}")
+        rest = [r for r in refs if r is not got]
+        if rest:
+            it["refs"] = rest
+        else:
+            it.pop("refs", None)
+        _log(it, f"單號 -{got['sys']} {got['key']}", by, turn_id)
+        return {"item": it, "ref": got}, True
+    return _mutate(vault, turn_id, fn)
 
 
 def _status_fn(aid, status, turn_id, by):
@@ -692,6 +1026,8 @@ def _status_fn(aid, status, turn_id, by):
             return it, True
         it["status"] = status
         change = f"status {old} → {status}"
+        if status != "cancelled" and it.pop("duplicate_of", None):  # #88 第 3 段：只在取消的條目上
+            change += "；不再算重複"
         if it.get("kind") == "period":
             if status == "open":
                 it["ended"] = None
@@ -763,6 +1099,7 @@ def removed_checklist(it):
 def public(it):
     """對外的條目：checklist 換成對外的形狀（沒有子項就不帶），有拿掉的多 checklist_removed，不帶 round。"""
     out = {k: v for k, v in it.items() if k not in ("checklist", "round", "_force")}
+    out.update(public_fields(it))
     subs = public_checklist(it, restored=True)
     if subs:
         out["checklist"] = subs
@@ -770,6 +1107,413 @@ def public(it):
     if gone:
         out["checklist_removed"] = gone
     return out
+
+
+# ---------- #88 第 3 段：前後關係（D-566、D-569）。只記、只講，不改任何條目的日期 ----------
+
+LINK_MAX = 20
+LINK_KINDS = ("after", "relates")
+LINK_WORD = {"after": "等", "relates": "相關"}
+LINK_SELF = "不能跟自己排前後或相關"
+LINK_NONE = "日程沒有 {aid}"
+LINK_MANY = f"一件最多記 {LINK_MAX} 條前後關係"
+LINK_REPEAT = "重複發生的日程不能排前後；要排的話先記成單獨一件"
+LINK_CANCELLED = "「{text}」已經取消了，不能等它"
+LINK_CYCLE = "這樣會繞一圈：「{a}」已經在等「{b}」"
+LINK_MISSING = "這兩件沒有記這個關係"
+GAP_BAD = "間隔要是整數天（可以是負的）"
+
+
+def _has_after(data, aid):
+    """aid 有在等別件、或有別件在等它（重複的日程不能這樣，D-107）。"""
+    return any(e["type"] == "after" and (i.get("id") == aid or e["to"] == aid)
+               for i in data.get("items") or [] if isinstance(i, dict) for e in _links_of(i))
+
+
+def _raw_links(it):
+    """整份 links 裡的物件（認不得的種類也留著，重寫時不丟以後版本的）。"""
+    got = it.get("links") if isinstance(it, dict) else None
+    return [dict(e) for e in got if isinstance(e, dict)] if isinstance(got, list) else []
+
+
+def _links_of(it):
+    got = it.get("links") if isinstance(it, dict) else None
+    return [e for e in got if isinstance(e, dict) and e.get("type") in LINK_KINDS and isinstance(e.get("to"), str)] \
+        if isinstance(got, list) else []
+
+
+def _gap(e):
+    g = e.get("gap")
+    return g if isinstance(g, int) and not isinstance(g, bool) else 0
+
+
+def _index(data):
+    return {i.get("id"): i for i in data.get("items") or [] if isinstance(i, dict)}
+
+
+def _late_pair(before, after_it, gap):
+    """前一件 before 的日期加 gap 天，晚於後一件的日期：兩件都 open 才算（D-569 (a)）。"""
+    if before.get("status") != "open" or after_it.get("status") != "open":
+        return False
+    a, b = _day(before), _day(after_it)
+    if a is None or b is None:
+        return False
+    try:
+        return a + dt.timedelta(days=gap) > b
+    except OverflowError:  # 裁定 3：加出日期範圍（9999 年底、0001 年初）算不出來，當成不會來不及
+        return False
+
+
+def _after_path(by_id, start, target):
+    """從 start 沿著「在等」往前走，走得到 target 回路上的編號（含頭尾），走不到回 None；走過的不再走（合起來的圈不會轉不停）。"""
+    seen, stack = {start}, [(start, [start])]
+    while stack:
+        cur, path = stack.pop()
+        for e in _links_of(by_id.get(cur)):
+            if e["type"] != "after" or e["to"] not in by_id:
+                continue
+            if e["to"] == target:
+                return path + [target]
+            if e["to"] not in seen:
+                seen.add(e["to"])
+                stack.append((e["to"], path + [e["to"]]))
+    return None
+
+
+def _brief(o):
+    return {"id": o.get("id"), "text": o.get("text"), "date": o.get("date"), "status": o.get("status")}
+
+
+def relations(data, it, allowed=None):
+    """{"waits_for","blocks","relates","duplicate_of","late"}：讀的時候算，不存。指到不存在的、allowed（看得到的編號）以外的略過。"""
+    by_id = _index(data)
+    ok = (lambda i: i in by_id and i != it.get("id") and (allowed is None or i in allowed))
+    waits, rel, seen_rel = [], [], set()
+    for e in _links_of(it):
+        if not ok(e["to"]):
+            continue
+        o = by_id[e["to"]]
+        if e["type"] == "after":
+            waits.append(dict(_brief(o), gap=_gap(e), late=_late_pair(o, it, _gap(e))))
+        elif e["to"] not in seen_rel:
+            seen_rel.add(e["to"])
+            rel.append(_brief(o))
+    blocks = []
+    for o in data.get("items") or []:
+        if not isinstance(o, dict) or not ok(o.get("id")):
+            continue
+        for e in _links_of(o):
+            if e["to"] != it.get("id"):
+                continue
+            if e["type"] == "after":
+                blocks.append(dict(_brief(o), gap=_gap(e)))
+            elif o["id"] not in seen_rel:
+                seen_rel.add(o["id"])
+                rel.append(_brief(o))
+    dup = it.get("duplicate_of") if isinstance(it.get("duplicate_of"), str) else None
+    return {"waits_for": waits, "blocks": blocks, "relates": rel, "duplicate_of": dup, "late": any(w["late"] for w in waits)}
+
+
+def late_items(data, allowed=None):
+    """現在算「會來不及」的後一件（open），照日期排。"""
+    rows = [i for i in data.get("items") or [] if isinstance(i, dict) and i.get("status") == "open"
+            and (allowed is None or i.get("id") in allowed) and relations(data, i, allowed)["late"]]
+    return sorted(rows, key=lambda i: (i.get("date") or "", i.get("id") or ""))
+
+
+LATE_SHOWN = 3
+
+
+def shown_ids(vault, data):
+    return {i.get("id") for i in visible(vault, data["items"])}
+
+
+def late_line(vault):
+    """開場那段多的一句（#88 第 3 段裁定 1）：有會來不及的才回句子，沒有回 None。"""
+    data = load(vault)
+    shown = {i.get("id") for i in visible(vault, data["items"])}
+    rows = late_items(data, shown)
+    if not rows:
+        return None
+    names = "、".join(f"「{i['text']}」" for i in rows[:LATE_SHOWN]) + ("…" if len(rows) > LATE_SHOWN else "")
+    return f"日程：{len(rows)} 件會來不及（前一件比它晚）：{names}"
+
+
+def _late_text(rows):
+    return "、".join(f"「{o['text']}」是 {md_of(o['date'])}" for o in rows)
+
+
+def date_notes(data, it, allowed=None):
+    """改了 it 的日期之後多講的（只講、不改）：等它的變成來不及、它自己變成來不及。allowed：看得到的編號。"""
+    rel, out = relations(data, it, allowed), []
+    late_blocks = [o for o in rel["blocks"] if _late_pair(it, o, o["gap"])]
+    if late_blocks:
+        out.append(f"等它的{_late_text(late_blocks)}，會來不及")
+    late_own = [w for w in rel["waits_for"] if w["late"]]
+    if late_own:
+        out.append(f"它在等的{_late_text(late_own)}，會來不及")
+    return out
+
+
+def status_notes(data, it, allowed=None):
+    """改了狀態之後多講的：完成了但它在等的還沒完成；取消了、有等它的（不用等了）。"""
+    rel, out = relations(data, it, allowed), []
+    if it.get("status") == "done":
+        open_ = [w for w in rel["waits_for"] if w["status"] == "open"]
+        if open_:
+            out.append("它在等的" + "、".join(f"「{w['text']}」" for w in open_) + "還沒完成")
+    if it.get("status") == "cancelled":
+        waiting = [o for o in rel["blocks"] if o["status"] == "open"]
+        if waiting:
+            out.append("等它的" + "、".join(f"「{o['text']}」" for o in waiting) + "不用等了")
+    return out
+
+
+def parse_gap(value):
+    if value is None:
+        return 0
+    text = str(value).strip()
+    if not re.fullmatch(r"[+-]?\d{1,4}", text):
+        raise AgendaRefused(GAP_BAD)
+    return int(text)
+
+
+def _set_links(it, links):
+    if links:
+        it["links"] = links
+    else:
+        it.pop("links", None)
+
+
+def _check_after(by_id, it, other):
+    if it.get("repeat") or other.get("repeat"):
+        raise AgendaRefused(LINK_REPEAT)
+    if other.get("status") == "cancelled":
+        raise AgendaRefused(LINK_CANCELLED.format(text=other.get("text")))
+    path = _after_path(by_id, other["id"], it["id"])
+    if path:
+        raise AgendaRefused(LINK_CYCLE.format(a=by_id[path[0]].get("text"), b=by_id[path[1]].get("text")))
+
+
+def _add_link(data, it, kind, to, gap):
+    """鎖裡加一條：回 (改了沒有, 歷程字)。驗不過丟 AgendaRefused。"""
+    by_id = _index(data)
+    if to == it.get("id"):
+        raise AgendaRefused(LINK_SELF)
+    other = by_id.get(to)
+    if other is None:
+        raise AgendaRefused(LINK_NONE.format(aid=to))
+    if kind == "after":
+        _check_after(by_id, it, other)
+    elif any(e["type"] == "relates" and e["to"] == it["id"] for e in _links_of(other)):
+        return False, None  # 另一頭已經記了相關
+    links = _raw_links(it)
+    have = next((e for e in links if e.get("type") == kind and e.get("to") == to), None)
+    gap_text = f"（隔 {gap} 天）" if kind == "after" and gap else ""
+    if have is not None:
+        if kind != "after" or _gap(have) == gap:
+            return False, None
+        if gap:
+            have["gap"] = gap
+        else:
+            have.pop("gap", None)
+        _set_links(it, links)
+        return True, f"關係 改等「{other.get('text')}」{gap_text or '（不隔）'}"
+    if len(_links_of(it)) >= LINK_MAX:
+        raise AgendaRefused(LINK_MANY)
+    e = {"type": kind, "to": to}
+    if kind == "after" and gap:
+        e["gap"] = gap
+    _set_links(it, links + [e])
+    return True, f"關係 +{LINK_WORD[kind]}「{other.get('text')}」{gap_text}"
+
+
+def link(vault, aid, kind, to, turn_id, gap=0, by="ai"):
+    """aid 等 to（after，存在 aid 上）或兩件相關（relates，存在 aid 上）。同一對再給是改間隔。回 {"item","notes","changed"}。"""
+    if kind not in LINK_KINDS:
+        raise ValueError(f"關係要是 {'、'.join(LINK_KINDS)} 之一：{kind!r}")
+    gap = parse_gap(gap) if kind == "after" else 0
+
+    def fn(data):
+        it = _find(data, aid)
+        changed, change = _add_link(data, it, kind, str(to).strip(), gap)
+        if changed:
+            _log(it, change, by, turn_id)
+        notes = [f"它在等的{_late_text([w])}，會來不及" for w in relations(data, it, shown_ids(vault, data))["waits_for"]
+                 if w["id"] == to and w["late"]] if kind == "after" else []
+        return {"item": it, "notes": notes, "changed": changed}, changed
+    return _mutate(vault, turn_id, fn)
+
+
+def _drop_link(data, it, kind, to, by, turn_id):
+    """鎖裡拿掉一條：after 只在 it 上找；relates 兩頭都找；對方不在了（別台清掉）after 也拿得掉。沒有丟 AgendaRefused。回對方。"""
+    aid = it["id"]
+    other = _index(data).get(to)
+    if other is None and kind == "relates":
+        other = _find(data, to)
+    peer = {"id": to, "text": to, "date": None} if other is None else other
+    done = False
+    for holder, target in ((it, to), (other, aid)) if kind == "relates" else ((it, to),):
+        links = _raw_links(holder)
+        rest = [e for e in links if not (e.get("type") == kind and e.get("to") == target)]
+        if len(rest) != len(links):
+            _set_links(holder, rest)
+            _log(holder, f"關係 -{LINK_WORD[kind]}「{(peer if holder is it else it).get('text')}」", by, turn_id)
+            done = True
+    if not done:
+        raise AgendaRefused(LINK_MISSING)
+    return peer
+
+
+def link_batch(vault, aid, ops, turn_id, by="ai"):
+    """一句裡的幾條關係（裁定 2）：ops 是 [(add｜remove, after｜relates, to, gap)]，全部在同一個鎖裡做，
+    任何一條不行就整句拒絕、什麼都不寫。回 {"item","done":[{action,kind,other,changed,gap}],"notes"}。"""
+    plan = [(action, kind, str(to).strip(), parse_gap(gap) if action == "add" and kind == "after" else 0)
+            for action, kind, to, gap in ops]
+
+    def fn(data):
+        it = _find(data, aid)
+        done, changed = [], False
+        for action, kind, to, gap in plan:
+            if action == "add":
+                ok, change = _add_link(data, it, kind, to, gap)
+                if ok:
+                    _log(it, change, by, turn_id)
+                done.append({"action": action, "kind": kind, "other": _index(data)[to], "changed": ok, "gap": gap})
+                changed = changed or ok
+            else:
+                done.append({"action": action, "kind": kind, "other": _drop_link(data, it, kind, to, by, turn_id), "changed": True,
+                             "gap": 0})
+                changed = True
+        added = {d["other"]["id"] for d in done if d["action"] == "add" and d["kind"] == "after"}
+        notes = [f"它在等的{_late_text([w])}，會來不及" for w in relations(data, it, shown_ids(vault, data))["waits_for"]
+                 if w["id"] in added and w["late"]]
+        return {"item": it, "done": done, "notes": notes}, changed
+    return _mutate(vault, turn_id, fn)
+
+
+def unlink(vault, aid, kind, to, turn_id, by="ai"):
+    """拿掉一條：after 只在 aid 上找；relates 兩頭都找。沒有拒絕。回 {"item","other"}。"""
+    to = str(to).strip()
+
+    def fn(data):
+        it = _find(data, aid)
+        return {"item": it, "other": _drop_link(data, it, kind, to, by, turn_id)}, True
+    return _mutate(vault, turn_id, fn)
+
+
+def merge_dup(vault, keep, drop, turn_id, by="ai"):
+    """drop 是 keep 的重複：drop 取消、記 duplicate_of；它的關係改接到 keep（重複的不加、會繞圈的丟掉列出來）；
+    子項、留言、文件、單號不搬，回傳各有幾個（D-569 (c)）。回 {"keep","drop","dropped","unmoved"}。"""
+    if keep == drop:
+        raise AgendaRefused("兩件是同一件，不用併")
+
+    def fn(data):
+        k, d = _find(data, keep), _find(data, drop)
+        if d.get("status") != "open":
+            raise AgendaRefused(f"「{d.get('text')}」已經{STATUS_TEXT.get(d.get('status'), d.get('status'))}了，不能再併")
+        if k.get("status") == "cancelled":
+            raise AgendaRefused(f"「{k.get('text')}」已經取消了，不能留它")
+        if k.get("repeat") or d.get("repeat"):
+            raise AgendaRefused("重複發生的日程不能併成一件")
+        dropped, by_id = [], _index(data)
+        own = _links_of(d)
+        _set_links(d, [e for e in _raw_links(d) if e.get("type") not in LINK_KINDS])
+
+        def move(holder, kind, to, gap):
+            """holder 接一條到 to：已有同一對（含另一頭的相關）跳過；接不上的記原因。回接上了沒有。"""
+            if to == holder.get("id") or to not in by_id:
+                return False
+            if any(e["type"] == kind and e["to"] == to for e in _links_of(holder)):
+                return False
+            try:
+                changed, change = _add_link(data, holder, kind, to, gap)
+            except AgendaRefused as e:
+                dropped.append(f"「{holder.get('text')}」{LINK_WORD[kind]}「{by_id[to].get('text')}」：{e}")
+                return False
+            if changed:
+                _log(holder, change, by, turn_id)
+            return changed
+
+        for e in own:  # d 自己等的、相關的 → 接到 k
+            move(k, e["type"], e["to"], _gap(e))
+        for o in data["items"]:  # 等 d 的、跟 d 相關的 → 改指 k
+            if not isinstance(o, dict) or o is d:
+                continue
+            mine = [e for e in _links_of(o) if e["to"] == drop]
+            if not mine:
+                continue
+            _set_links(o, [e for e in _raw_links(o) if e.get("to") != drop])
+            for e in mine:
+                if o is not k:
+                    move(o, e["type"], keep, _gap(e))
+        d["status"] = "cancelled"
+        d["duplicate_of"] = keep
+        _log(d, f"併到「{k.get('text')}」", by, turn_id)
+        _log(k, f"併進「{d.get('text')}」", by, turn_id)
+        unmoved = {"checklist": len(_live(d)), "comments": len(_live_comments(d)),
+                   "docs": len([x for x in d.get("docs") or [] if isinstance(x, str)]),
+                   "refs": len([x for x in d.get("refs") or [] if isinstance(x, dict)])}
+        return {"keep": k, "drop": d, "dropped": dropped, "unmoved": unmoved}, True
+    return _mutate(vault, turn_id, fn)
+
+
+def drop_links_to(data, gone, turn_id=None):
+    """條目被清掉（purge）：指向它的關係與 duplicate_of 拿掉，有 turn_id 各記一筆程式的歷程。回改了沒有。"""
+    changed = False
+    for it in data.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        links = _links_of(it)
+        rest = [e for e in links if e["to"] not in gone]
+        if len(rest) != len(links):
+            _set_links(it, [dict(e) for e in rest])
+            if turn_id is not None:
+                _log(it, "關係 -" + "、".join(sorted({e["to"] for e in links if e["to"] in gone})) + "（那件清掉了）", "program", turn_id)
+            changed = True
+        if it.get("duplicate_of") in gone:
+            it.pop("duplicate_of", None)
+            if turn_id is not None:
+                _log(it, "併到的那件清掉了", "program", turn_id)
+            changed = True
+    return changed
+
+
+def link_cycles(data):
+    """「在等」繞成一圈的（兩台各加一半才會有）：每圈一份編號清單（照圈的順序，從最小的編號起）。"""
+    by_id, out, seen = _index(data), [], set()
+    for aid in sorted(i for i in by_id if isinstance(i, str)):
+        for e in _links_of(by_id[aid]):
+            if e["type"] != "after" or e["to"] not in by_id or e["to"] == aid:
+                continue
+            path = _after_path(by_id, e["to"], aid)
+            if path:
+                ring = [aid] + path[:-1]
+                start = ring.index(min(ring))
+                ring = ring[start:] + ring[:start]
+                if tuple(ring) not in seen:
+                    seen.add(tuple(ring))
+                    out.append(ring)
+    return out
+
+
+def public_links(rel):
+    """匯出、--json 的 links 形狀：waits_for 帶 gap 與 late，blocks 帶 gap，relates 只有對方。"""
+    pick = ("id", "gap", "text", "date", "status")
+    return {"waits_for": [{k: w[k] for k in pick + ("late",)} for w in rel["waits_for"]],
+            "blocks": [{k: o[k] for k in pick} for o in rel["blocks"]],
+            "relates": [{k: o[k] for k in ("id", "text", "date", "status")} for o in rel["relates"]],
+            "duplicate_of": rel["duplicate_of"], "late": rel["late"]}
+
+
+def public_fields(it):
+    """#88 的五欄對外的樣子：優先、不開單沒有是 null；文件、單號一律清單；留言不列拿掉的。"""
+    return {"priority": it.get("priority") if it.get("priority") in PRIORITY_RANK else None,
+            "docs": [d for d in it.get("docs") or [] if isinstance(d, str)] if isinstance(it.get("docs"), list) else [],
+            "comments": [{"id": c.get("id"), "at": c.get("at"), "by": c.get("by"), "text": c.get("text")} for c in _live_comments(it)],
+            "refs": [{f: r.get(f) for f in ("sys", "key", "url", "label")} for r in it.get("refs") or [] if isinstance(r, dict)]
+            if isinstance(it.get("refs"), list) else [],
+            "track": it.get("track") if it.get("track") == "skip" else None}
 
 
 def progress(it):
@@ -1306,8 +2050,13 @@ def _line(it, link=None):
             f"{repeat_suffix(it)}{mark}")
 
 
+def priority_rank(it):
+    """同一天裡的順序（#88）：高 0、沒設 1、低 2。"""
+    return PRIORITY_RANK.get(it.get("priority"), 1)
+
+
 def _order(it):
-    return (it.get("date", ""), it.get("time") or "", it.get("text", ""), it.get("id", ""))
+    return (it.get("date", ""), priority_rank(it), it.get("time") or "", it.get("text", ""), it.get("id", ""))
 
 
 def _past_row(it, now, cutoff, link=None):
@@ -1497,7 +2246,8 @@ def render(vault, turn_id=None, data=None, today=None, base=None, hand=None):
 
 EXPORT_NAME = "willy-agenda.json"
 EXPORT_SCHEMA = "willy-agenda/1"
-EXPORT_REV = 2  # 同一個 schema 裡加欄就加一：2 是每件多 docs（D-565）
+EXPORT_REV = 3  # 同一個 schema 裡加欄就加一：2 是每件多 docs（D-565）；3 是優先、留言、單號、不開單、相關文件、時間（D-566）
+EXPORT_PRIORITIES = ["high", "normal", "low"]
 EXPORT_STATE_POSIX = ".system/agenda_export.json"
 EXPORT_FIELDS = ("id", "kind", "start", "date", "time", "text", "entities", "status", "source", "lead_days", "repeat", "owner",
                  "checklist", "tags", "note")
@@ -1517,22 +2267,47 @@ def item_fp(it):
 
 
 def export_docs(it, entries_by_id, groups):
-    """這件日程的文件清單（D-565）：有 origin.card 就一筆來源文件（role source），沒有回 []。
+    """這件日程的文件清單：來源卡那一筆（role source，D-565）排第一，之後是 docs 掛的（role related，#88），形狀同一個函式算；
+    網址的只給 uri。同一份不列兩次。"""
+    origin = it.get("origin")
+    cid = origin.get("card") if isinstance(origin, dict) else None
+    out = _doc_row(cid, "source", entries_by_id, groups) if isinstance(cid, str) and cid else []
+    seen = {cid} if isinstance(cid, str) else set()  # 怪形狀的 card（清單、物件）不丟例外
+    for d in it.get("docs") or [] if isinstance(it.get("docs"), list) else []:
+        if not isinstance(d, str) or d in seen:
+            continue
+        seen.add(d)
+        if _HTTP.match(d):
+            out.append({"id": None, "role": "related", "title": None, "source": None, "path": None, "uri": _CRED.sub(r"\1", d),
+                        "card": None, "status": "active", "fp": None})
+        else:
+            out += _doc_row(d, "related", entries_by_id, groups)
+    return out
+
+
+def docs_shape(vault, it):
+    """一件的文件清單（匯出檔那種形狀，#88 指令的 --json 用）：要查清冊與卡才讀。"""
+    by_id, groups = {}, {}
+    if (isinstance(it.get("origin"), dict) and it["origin"].get("card")) or it.get("docs"):
+        from kb._lib import cards, inventory
+        by_id = {e.get("id"): e for e in inventory.load(vault)["entries"]}
+        groups = cards._scan_groups(vault)[0]
+    return export_docs(it, by_id, groups)
+
+
+def _doc_row(cid, role, entries_by_id, groups):
+    """一份文件的那一筆（role source 或 related）：清冊編號 cid。
     entries_by_id 是清冊 {編號: 條目}，groups 是 cards._scan_groups 的 {編號: [{"path", "front"}]}。
     位置只給來源別名加相對路徑，不給絕對路徑；excluded（不讀，D-184）與清冊認不得的不給位置。
     線上文件（位置是網址）只給 uri，標題沒有卡時用清冊那筆的 title（裁定 2）。清冊條目形狀怪的欄給 null，不丟例外。"""
     from kb._lib import inventory
-    origin = it.get("origin")
-    cid = origin.get("card") if isinstance(origin, dict) else None
-    if not isinstance(cid, str) or not cid:
-        return []
     entry = entries_by_id.get(cid)
     entry = entry if isinstance(entry, dict) else {}
     status = entry.get("status") if entry.get("status") in ("active", "missing", "excluded", inventory.OUTSIDE) else "gone"  # outside：裁定 4，不給位置
     group = groups.get(cid) or []
     card = group[0] if group else None
     if status == "excluded":  # 裁定 7：不讀的檔只留編號與狀態，標題、卡、指紋都不給（D-184）
-        return [{"id": cid, "role": "source", "title": None, "source": None, "path": None, "uri": None, "card": None,
+        return [{"id": cid, "role": role, "title": None, "source": None, "path": None, "uri": None, "card": None,
                  "status": status, "fp": None}]
     source = path = uri = None
     locs = entry.get("locations") if status in ("active", "missing") else None
@@ -1552,7 +2327,7 @@ def export_docs(it, entries_by_id, groups):
     fps = entry.get("fingerprints")
     last = fps[-1] if isinstance(fps, list) and fps and isinstance(fps[-1], dict) else {}
     sha = last.get("sha256")
-    return [{"id": cid, "role": "source", "title": title, "source": source, "path": path, "uri": uri,
+    return [{"id": cid, "role": role, "title": title, "source": source, "path": path, "uri": uri,
              "card": str(card["path"]).replace("\\", "/") if card else None, "status": status,
              "fp": sha[:12] if isinstance(sha, str) else None}]
 
@@ -1562,8 +2337,9 @@ def export_payload(vault, data):
     docs（D-565）要查清冊與卡：迴圈外各讀一次，沒有任何一件有 origin.card 時兩樣都不讀；讀不了往上丟（不匯出半份）。"""
     from kb._lib import entities, paths
     shown = visible(vault, data["items"])
+    shown_ids = {i.get("id") for i in shown}
     by_id, groups = {}, {}
-    if any(isinstance(it.get("origin"), dict) and it["origin"].get("card") for it in shown):
+    if any((isinstance(it.get("origin"), dict) and it["origin"].get("card")) or it.get("docs") for it in shown):
         from kb._lib import cards, inventory
         by_id = {e.get("id"): e for e in inventory.load(vault)["entries"]}
         groups = cards._scan_groups(vault)[0]
@@ -1575,14 +2351,44 @@ def export_payload(vault, data):
         row["checklist"] = public_checklist(it)  # D-552：一律清單、有效狀態、不列拿掉的，不進指紋
         row["tags"] = list(it.get("tags") or [])  # D-553：一律清單、註記沒有是 null，都不進指紋
         row["fp"] = item_fp(it)
-        row["docs"] = export_docs(it, by_id, groups)  # D-565：一律清單，不進指紋
+        row["docs"] = export_docs(it, by_id, groups)  # D-565：一律清單，不進指紋；#88 多 related
+        fields = public_fields(it)  # #88（D-566）：都不進指紋
+        row.update(priority=fields["priority"], comments=fields["comments"], refs=fields["refs"], track=fields["track"])
+        row["created_at"], row["updated_at"] = item_times(it)
+        row["links"] = public_links(relations(data, it, shown_ids))  # #88 第 3 段：一律給、不進指紋
         items.append(row)
     names = [{"id": e.get("id"), "name": e.get("name"), "type": e.get("type")} for e in entities.load(vault)["entities"]
              if e.get("status") == "active" and not entities.is_self(e)]
-    return {"schema": EXPORT_SCHEMA, "rev": EXPORT_REV, "exported_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+    return {"schema": EXPORT_SCHEMA, "rev": EXPORT_REV, "priorities": list(EXPORT_PRIORITIES), "exported_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
             "willy_version": (paths.read_manifest() or {}).get("version"),
             "fp": hashlib.sha256("".join(r["fp"] for r in items).encode("utf-8")).hexdigest()[:12],
             "items": items, "entities": names}
+
+
+_TURN_TIME = re.compile(r"^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})")
+
+
+def _stamp(h):
+    if not isinstance(h, dict):
+        return None
+    return h["at"] if isinstance(h.get("at"), str) else (h["date"] if isinstance(h.get("date"), str) else None)
+
+
+def item_times(it):
+    """(created_at, updated_at)（#88 裁定 1）：created 先看 created_turn 的時間（回合編號 YYYYMMDD-HHMMSS-…），
+    沒有或認不出用歷程第一筆的 at（沒有 at 用 date）；updated 是歷程裡 at 最大的那筆（沒有 at 用 date 比，裁定 2），
+    沒有歷程等於 created。都沒有是 None。"""
+    hist = [h for h in it.get("history") or [] if isinstance(h, dict)] if isinstance(it.get("history"), list) else []
+    m = _TURN_TIME.match(str(it.get("created_turn") or ""))
+    created = None
+    if m:
+        try:
+            created = dt.datetime(*map(int, m.groups())).isoformat(timespec="seconds")
+        except ValueError:
+            created = None
+    created = created or (_stamp(hist[0]) if hist else None)
+    stamps = [x for x in (_stamp(h) for h in hist) if x]
+    return created, (max(stamps) if stamps else None) or created
 
 
 def _same_export(target, payload):

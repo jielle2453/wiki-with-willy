@@ -18,17 +18,31 @@ from kb._lib.areas import HOLD_DIR, OLD_INBOX, OLD_OUTPUT
 
 REL = HOLD_DIR  # migrate 表的 rel（給 migrated／skipped 列的名字）
 OLD = (OLD_INBOX, OLD_OUTPUT)  # 照這個順序處理：收件匣先改名，AI 產出再併
+NAME_SURROGATE = 0x20000000  # reparse tag 的這一位：junction、symlink 有，雲端占位沒有
+
+
+def _is_link(p):
+    """連結或 junction（B-572：is_symlink 認不出 junction）；讀不到屬性當是、不跟。只認會轉到別處的（reparse tag 有
+    name surrogate 位元），OneDrive 雲端占位的夾也有 reparse 屬性，但不是連結，照舊當一般的夾。"""
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return os.path.islink(p) or (bool(getattr(st, "st_file_attributes", 0) & inventory.REPARSE_POINT)
+                                 and bool(getattr(st, "st_reparse_tag", 0) & NAME_SURROGATE))
 
 
 def _is_dir(p):
-    return p.is_dir() and not p.is_symlink()
+    return p.is_dir() and not _is_link(p)
 
 
 def _files(root):
     """root 底下的檔，相對路徑（正斜線），照字母；不跟連結。"""
     out = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
+        dirnames[:] = sorted(d for d in dirnames if not _is_link(os.path.join(dirpath, d)))
         for name in sorted(filenames):
             out.append(Path(dirpath, name).relative_to(root).as_posix())
     return out

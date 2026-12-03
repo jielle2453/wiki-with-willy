@@ -3,6 +3,7 @@
 
 叫 kb：[python, <plugin>/scripts/kb.py, (--via web), …]，工作目錄＝知識庫、PYTHONIOENCODING=utf-8、不開視窗、60 秒；
 結束碼照外掛：0 成功（訊息用 stdout 第一行）、3 被拒（stdout 第一行原樣）、其他「沒做成：<stderr 第一行>」。
+同時最多 KB_PARALLEL 個 kb 在跑（B-564）：滿了等 KB_WAIT 秒還排不進去 → 503「主機正在忙」（手機的排隊當沒送到，之後再送）。
 只讀的（home、find、lookup、entity panel，D-361 的 agenda list、pending list、cards list）不帶 --via web，跟外掛一樣不開回合；她按的動作帶 --via web 自己開回合（D-255）。
 /api/cards 另外直接讀現成的 .system/inventory.json 補每張的原檔副檔名（ext，只讀）。
 網頁不能送任意 argv：/api/act 只收幾種動作，參數驗過格式、值一律用 --旗標=值 傳（不會被當成別的旗標）；
@@ -29,6 +30,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote
 
 KB_TIMEOUT = 60
+KB_PARALLEL = 4
+KB_WAIT = 5
+BUSY = "主機正在忙，請等一下再試"
 POST_MAX = 64 * 1024
 UPLOAD_MAX = 50 * 1024 * 1024
 PAGE_MAX = 2 * 1024 * 1024
@@ -107,10 +111,22 @@ def _exec(argv, cwd, timeout):
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
+class Busy(Exception):
+    """同時在跑的 kb 滿了：route 回 503。"""
+
+
+_slots = threading.BoundedSemaphore(KB_PARALLEL)
+
+
 def run_kb(vault, args, via=False):
     from kb._lib import paths
     argv = [_python(), str(paths.plugin_root() / "scripts" / "kb.py")] + (["--via", "web"] if via else []) + list(args)
-    return _exec(argv, str(vault), KB_TIMEOUT)
+    if not _slots.acquire(timeout=KB_WAIT):  # 別的網頁一直打也不會開出一堆 python
+        raise Busy()
+    try:
+        return _exec(argv, str(vault), KB_TIMEOUT)
+    finally:
+        _slots.release()
 
 
 def _first(text):
@@ -172,7 +188,10 @@ def route(handler, method, path, query):
     vault = Path(handler.server.vault)
     params = {k: v[0] for k, v in parse_qs(query or "", keep_blank_values=True).items()}
     if path in table:
-        table[path](handler, vault, params)
+        try:
+            table[path](handler, vault, params)
+        except Busy:  # POST 的本文在叫 kb 之前都讀完了
+            _error(handler, 503, BUSY)
         return True
     if path in gets or path in posts:
         allow = ", ".join(m for m, t in (("GET", gets), ("POST", posts)) if path in t)
@@ -451,7 +470,10 @@ def _page(handler, vault, params):
     fid = str(front.get("編號") or "")
     panel = None
     if _EID.match(fid) and not rel.startswith(NO_PANEL_DIRS):
-        code, out, _err = run_kb(vault, ["entity", "panel", fid, "--json"])
+        try:
+            code, out, _err = run_kb(vault, ["entity", "panel", fid, "--json"])
+        except Busy:  # 忙的時候卡照樣給，只是少了旁邊那塊
+            code, out = 1, ""
         panel = _parse(out) if code == 0 else None
         if not isinstance(panel, dict):
             panel = None

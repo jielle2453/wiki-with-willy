@@ -14,6 +14,8 @@ LOCK_RETRIES = 5
 LOCK_WAIT = 2.0  # 秒
 TIMEOUT = 30
 _SLEEP = None  # 測試換掉它免得真的等
+# 知識庫的 .git/config 可能被改過（core.fsmonitor、hooks 在 status、commit 時執行）：willy 自己跑 git 一律關掉（資安審查 #3，B-555）
+SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull)
 
 
 def _sleep(sec):
@@ -38,7 +40,7 @@ def _once(vault, args, timeout, env_extra=None):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", LC_ALL="C")
     env.update(env_extra or {})
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    p = subprocess.Popen(["git", "-C", str(vault), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    p = subprocess.Popen(["git", *SAFE, "-C", str(vault), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                          stdin=subprocess.DEVNULL, creationflags=flags)
     try:
         out, err = p.communicate(timeout=timeout)
@@ -226,7 +228,7 @@ def _bytes(vault, *args):
     if not available():
         return None
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    r = subprocess.run(["git", "-C", str(vault), *args], capture_output=True, env=env,
+    r = subprocess.run(["git", *SAFE, "-C", str(vault), *args], capture_output=True, env=env,
                        stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return r.stdout if r.returncode == 0 else None
 
@@ -417,7 +419,7 @@ def cat_batch(vault, names):
         return {}
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     try:
-        r = subprocess.run(["git", "-C", str(vault), "cat-file", "--batch"], input="".join(n + "\n" for n in names).encode("utf-8"),
+        r = subprocess.run(["git", *SAFE, "-C", str(vault), "cat-file", "--batch"], input="".join(n + "\n" for n in names).encode("utf-8"),
                            capture_output=True, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=TIMEOUT)
     except (OSError, subprocess.TimeoutExpired):
         return None

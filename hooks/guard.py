@@ -15,6 +15,8 @@ build 第一輪修 S8：記過的子代理目前認領的是讀舊 wiki（adopt�
 build 桌面版確認修：記過的子代理用 Write／Edit／MultiEdit／NotebookEdit 寫到知識庫外面一律 deny（之前把卡寫到知識庫的上一層）。
 第二輪修：--t、--a、--s 開頭而且是這三個旗標前綴的（--tu=、--ses、--ag=…）一樣算；記過的子代理跑 Bash／PowerShell，
 不是「單一 kb 呼叫而且在白名單裡」的一律 deny（&&、管線、環境變數前綴、cd 再接、python -c 都算），客戶按過一律允許 python 也繞不過。
+資安二：Monitor 的指令照 Bash 判；要客戶按允許的檔案工具寫（根的 .gitignore）也先回合備份；主對話子命令後面帶 --turn 的，
+只有 turn note／approve 記到這個對話自己的回合、versions items 照放，其他照自帶旗標擋。
 永不以非 0 結束，永不丟例外到 Claude Code。
 hook 不是從 scripts/ 跑的，所以這裡動 sys.path；hooks/*.py 是唯一准動 sys.path 的地方（CLAUDE.md 三）。
 """
@@ -73,7 +75,8 @@ def main():
         if not isinstance(payload, dict):
             raise ValueError(f"payload 不是物件：{type(payload).__name__}")
         if "turn_id" not in payload:  # Claude 的 payload 不靠 _codex（#56 review 1：轉接壞了 Claude 版照舊）；同 _codex.is_codex
-            decision, reason, updated, _vault = _judge(payload, tool)
+            # Monitor 跑的是殼的指令：整套照 Bash 判（資安二 B12）；updatedInput 照抄 Monitor 自己的欄位
+            decision, reason, updated, _vault = _judge(payload, "Bash" if tool == "Monitor" else tool)
         elif _codex is None:
             raise ImportError("hooks/_codex.py 載不進來")
         else:
@@ -142,8 +145,9 @@ def _judge(payload, tool):
             ti = payload.get("tool_input") or {}
             rows.append({"tool": tool, "decision": "deny", "zone": d.zone, "reason_code": "agent_scope",
                          "head": str(ti.get("command") or ti.get("file_path") or ti.get("path") or "")})
-    if decision == "allow" and tool in WRITE_TOOLS and d.zone in BACKUP_ZONES and d.vault is not None:
+    if decision in ("allow", "ask") and tool in WRITE_TOOLS and d.zone in BACKUP_ZONES and d.vault is not None:
         # 事務層：寫綜合卡、暫存區、檔案索引放行前先回合備份；大改動或備份失敗就改 deny（D-074、D-075）
+        # 要客戶按允許的（根的 .gitignore、.gitattributes）也先備份：按了允許就會寫（資安二 A6）
         from kb._lib import turn
 
         ti = payload.get("tool_input") or {}
@@ -155,7 +159,7 @@ def _judge(payload, tool):
             rows.append({"tool": tool, "decision": "deny", "zone": d.zone, "reason_code": code, "head": str(target)})
     if decision == "ask" and d.vault is not None and tool in SHELL_TOOLS and not agent_turn:
         tokens = kb_args((payload.get("tool_input") or {}).get("command"), tool)
-        if tokens is not None and _has_flag(split_global(tokens)[0]):
+        if tokens is not None and _self_flags(payload, tokens, d.vault):
             decision, reason = "deny", SELF_FLAGS  # 跟 allow 那條一樣：自己帶 --turn／--agent／--session 的不准（#20 第二輪 review）
             rows.append({"tool": tool, "decision": "deny", "zone": d.zone, "reason_code": "agent_scope",
                          "head": str((payload.get("tool_input") or {}).get("command") or "")})
@@ -273,9 +277,54 @@ def scope(payload, tool, d, agent_turn):
         return None, with_turn(ti, agent_turn, payload.get("agent_id"), tool)
     if tokens is None:
         return None, None
-    if _has_flag(split_global(tokens)[0]):
+    if _self_flags(payload, tokens, d.vault):
         return SELF_FLAGS, None
     return None, with_session(payload, tool, tokens)
+
+
+SUB_TURN = {("turn", "note"), ("turn", "approve"), ("versions", "items")}  # 子命令自己的 --turn（versions items 只列）
+
+
+def _self_flags(payload, tokens, vault):
+    """主對話自己帶 --turn／--agent／--session／--via：子命令前的一律算；子命令後的 --turn 只有 turn note／approve 記到
+    這個對話自己的回合（整理完的 note_cmd）與 versions items 可以，其他（含別的對話的回合）都算（資安審查 #20 (j)）。"""
+    head, cmd, sub = split_global(tokens)
+    if _has_flag(head):
+        return True
+    rest = tokens[len(head):]
+    if not _has_flag(rest, ("--turn",)):
+        return False
+    if (cmd, sub) not in SUB_TURN:
+        return True
+    if (cmd, sub) == ("versions", "items"):
+        return False
+    values, k = [], 0
+    while k < len(rest):
+        t = rest[k]
+        if t == "--turn":
+            values.append(rest[k + 1] if k + 1 < len(rest) else "")
+            k += 1
+        elif t.startswith("--turn="):
+            values.append(t.split("=", 1)[1])
+        elif _has_flag([t], ("--turn",)):
+            return True  # --tu 這類縮寫：kb 不收，也不猜
+        k += 1
+    return not values or not all(_own_turn(vault, payload.get("session_id"), v) for v in values)
+
+
+def _own_turn(vault, sid, turn_id):
+    """這個回合是這個對話的（目前的回合或它的整批整理回合）：照 kb.py 全域 --turn 的 turn.owned 判。"""
+    from kb._lib import turn
+    if not sid or not turn_id:
+        return False
+    old = turn.SESSION
+    turn.SESSION = sid
+    try:
+        return bool(turn.owned(vault, turn_id))
+    except Exception:  # noqa: BLE001  讀不到：當不是
+        return False
+    finally:
+        turn.SESSION = old
 
 
 def with_session(payload, tool, tokens):

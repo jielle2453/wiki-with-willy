@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${PLUGIN_ROOT}/hooks/session.py\"",
+            "command": "python -E -s \"${PLUGIN_ROOT}/hooks/session.py\"",
             "timeout": 10,
             "additionalContextLimit": 0
           }
@@ -19,7 +19,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${PLUGIN_ROOT}/hooks/turn.py\"",
+            "command": "python -E -s \"${PLUGIN_ROOT}/hooks/turn.py\"",
             "timeout": 30
           }
         ]
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${PLUGIN_ROOT}/hooks/guard.py\"",
+            "command": "python -E -s \"${PLUGIN_ROOT}/hooks/guard.py\"",
             "timeout": 30
           }
         ]
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${PLUGIN_ROOT}/hooks/output_log.py\"",
+            "command": "python -E -s \"${PLUGIN_ROOT}/hooks/output_log.py\"",
             "timeout": 10
           }
         ]
@@ -54,7 +54,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${PLUGIN_ROOT}/hooks/stop.py\"",
+            "command": "python -E -s \"${PLUGIN_ROOT}/hooks/stop.py\"",
             "timeout": 10
           }
         ]
@@ -66,7 +66,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${PLUGIN_ROOT}/hooks/session_end.py\"",
+            "command": "python -E -s \"${PLUGIN_ROOT}/hooks/session_end.py\"",
             "timeout": 3
           }
         ]

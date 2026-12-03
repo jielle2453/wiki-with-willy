@@ -463,7 +463,7 @@ def converted_turn(vault, token):
 def migrate_streams(vault, turn_id=None):
     """舊的整份 JSON 轉成這台的流水檔（多人共用 1）：每種一個檔、每筆一行 create；舊檔搬到 .system/legacy/<版本>/（不進同步，留一個版本）。
     config.json 的 agenda_export_dir 搬到 env.json 這台。回轉了的種類。
-    格式轉換不可退（jacky 2026-11-05 定，#45）：記下是哪一句，kb versions undo 碰到那一句講一句退不回。"""
+    格式轉換不可退（2026-11-05 定，#45）：記下是哪一句，kb versions undo 碰到那一句講一句退不回。"""
     from kb._lib import config as config_lib, streams
     from kb._lib.paths import read_manifest
     try:

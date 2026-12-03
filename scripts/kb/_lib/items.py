@@ -268,7 +268,7 @@ def _records(data, list_key):
 
 def _fold_versions(its):
     """改 Office 檔存的版本檔（D-529）：同一句 create 的「<主檔名>（版本 N）<副檔名>」併進同夾原檔那項（versions），
-    不單獨列：只退版本檔那項會把唯一的備份刪掉（jacky 2026-11-05 定）。"""
+    不單獨列：只退版本檔那項會把唯一的備份刪掉（2026-11-05 定）。"""
     mods = [it for it in its if it["src"] == "manifest" and it["op"] == "modify" and (it.get("row") or {}).get("path")]
     if not mods:
         return its

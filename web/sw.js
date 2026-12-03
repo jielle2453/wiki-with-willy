@@ -4,12 +4,16 @@
 // GET /api/home、/api/page?…、/api/chat（不帶 after 的）先上網、失敗或回的不是 JSON 用存著的，成功時存一份（多一個 X-Willy-Saved 標頭記時間）；
 // 其他 API 不經這裡。打開網頁本身先上網：主機沒開時 Cloudflare 回的錯誤頁（5xx）不給她看，改給存著的畫面；
 // 登入過期 Cloudflare 回的轉址照樣交給瀏覽器（她才登得回去）。
+// 存著的資料（B-565，資安審查 #13）：API 回 401／403 或被轉去登入頁 → 整個 willy-data 清掉、不給存著的（回 403）；
+// 存超過 7 天（X-Willy-Saved）的不用、順手刪掉；某個網址回 404（卡被刪、被排除）就刪掉它那份。
 "use strict";
 
 var VERSION = new URL(self.location.href).searchParams.get("v") || "0";
 var SHELL = "willy-" + VERSION;
 var DATA = "willy-data";
 var PAGES_MAX = 60;
+var KEEP_MS = 7 * 24 * 3600 * 1000;
+var LOGIN = JSON.stringify({ error: "請重新登入", login: true });
 var FILES = ["/", "/index.html", "/app.css", "/chat.css", "/md.js", "/icons.js", "/queue.js", "/chat.js", "/app.js",
   "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"];
 
@@ -35,8 +39,30 @@ function isJson(res) {
   return (res.headers.get("Content-Type") || "").indexOf("application/json") === 0;
 }
 
+/** 存著的那份；超過 KEEP_MS（或沒記時間）的當沒有、刪掉。 */
 function saved(req) {
-  return caches.open(DATA).then(function (cache) { return cache.match(req.url); });
+  return caches.open(DATA).then(function (cache) {
+    return cache.match(req.url).then(function (hit) {
+      if (!hit) return hit;
+      var at = Date.parse(hit.headers.get("X-Willy-Saved") || "");
+      if (!(Date.now() - at <= KEEP_MS)) {
+        return cache.delete(req.url).then(function () { return undefined; });
+      }
+      return hit;
+    });
+  });
+}
+
+function forget(req) {
+  return caches.open(DATA).then(function (cache) { return cache.delete(req.url); }).catch(function () {});
+}
+
+function forgetAll() {
+  return caches.delete(DATA).catch(function () {});
+}
+
+function loginAgain() {
+  return new Response(LOGIN, { status: 403, headers: { "Content-Type": "application/json; charset=utf-8" } });
 }
 
 function trimPages(cache) {
@@ -64,10 +90,17 @@ var OFFLINE = JSON.stringify({ error: "主機沒開", offline: true });
 
 function networkFirst(event) {
   var req = event.request;
-  return fetch(req).then(function (res) {
+  // 轉址不跟：Cloudflare 要她重新登入時會轉去登入頁，跟了會變成連不上、誤用存著的
+  return fetch(req, { redirect: "manual" }).then(function (res) {
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400) || res.status === 401 || res.status === 403) {
+      return forgetAll().then(function () { return res.status === 401 || res.status === 403 ? res : loginAgain(); });
+    }
     if (res.ok && isJson(res)) {
       event.waitUntil(keep(req, res));
       return res;
+    }
+    if (res.status === 404) {  // 卡被刪、被排除：舊的那份也不留
+      return forget(req).then(function () { return res; });
     }
     if (res.status >= 500 || !isJson(res)) {  // Cloudflare 的錯誤頁：用存著的
       return saved(req).then(function (hit) { return hit || res; });
@@ -86,6 +119,9 @@ function shell(path) {
 
 function navigate(event) {
   return fetch(event.request).then(function (res) {
+    if (res.status === 401 || res.status === 403) {  // 主機說要重新登入：存著的資料一起清掉
+      return forgetAll().then(function () { return res; });
+    }
     if (res.status >= 500) {
       return shell("/index.html").then(function (hit) { return hit || res; });
     }

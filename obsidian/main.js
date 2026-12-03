@@ -131,6 +131,19 @@ function isNetworkPath(p) {
   return s.startsWith('\\\\') || /^\/\/[^/]/.test(s);
 }
 
+// 點一下就會執行的副檔名（B-572）：開原檔不直接交給系統開，免得外人寄來的程式被點開就跑
+const EXEC_EXTS = new Set(['.exe', '.bat', '.cmd', '.com', '.scr', '.ps1', '.psm1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh',
+  '.hta', '.lnk', '.url', '.msi', '.msp', '.msc', '.jar', '.reg', '.cpl', '.pif', '.chm', '.scf', '.appref-ms', '.application',
+  '.command', '.app']);
+
+/** 副檔名是可執行的嗎；Windows 會吃掉結尾的點與空白（「a.exe.」就是 a.exe），先去掉再看。 */
+function isExecutablePath(p) {
+  const name = String(p == null ? '' : p).split(/[\\/]/).filter(Boolean).pop() || '';
+  const trimmed = name.replace(/[. ]+$/, '');
+  const dot = trimmed.lastIndexOf('.');
+  return dot > 0 && EXEC_EXTS.has(trimmed.slice(dot).toLowerCase());
+}
+
 function nativePath(p, platform) {
   const plat = platform || process.platform;
   const s = String(p == null ? '' : p);
@@ -1292,7 +1305,7 @@ async function copyAskClaude(ctx, q) {
   }
 }
 
-/** 開原檔：網路路徑不呼叫 openPath（B-050 第 7 列）；link 條目開網址。 */
+/** 開原檔：網路路徑、可執行的副檔名（B-572）不呼叫 openPath（B-050 第 7 列）；link 條目開網址。 */
 async function openOriginal(ctx, open) {
   if (!isObject(open) || (!open.path && !open.url)) {
     ctx.toast('這份沒有原檔可以開');
@@ -1304,6 +1317,10 @@ async function openOriginal(ctx, open) {
   }
   if (isNetworkPath(open.path)) {
     ctx.toast(`這份在網路磁碟上，從這裡開不了；到檔案總管開：${open.path}`);
+    return false;
+  }
+  if (isExecutablePath(open.path)) {
+    ctx.toast(`這份是程式檔，為了安全不從這裡開；確定要開請到檔案總管開：${open.path}`);
     return false;
   }
   let err = '';
@@ -4489,6 +4506,7 @@ module.exports.lib = {
   parseJson,
   samePath,
   isNetworkPath,
+  isExecutablePath,
   nativePath,
   dayNumber,
   dayToIso,

@@ -4,14 +4,18 @@
 https://<access_team>/cdn-cgi/access/certs 拿（urllib、5 秒逾時、記憶體快取 1 小時；簽章對不上時強制重抓一次再判，
 重抓（含抓失敗）至少隔 REFETCH_MIN 秒，免得假簽章一直打 Cloudflare；過了 1 小時重抓失敗，STALE_MAX 內照用舊的；
 抓的時候不鎖住別的請求）。RSA 用 pow(簽章, e, n) 自己算，比 PKCS#1 v1.5 的
-SHA-256 填充整段（逐位元組，不只比雜湊尾巴）。再查 aud 含 access_aud、exp 沒過、iss 是 https://<access_team>。
-不過丟 Denied（原因只給程式看，網頁一律白話「請重新登入」）。公鑰網址可用環境變數 WIKI_WITH_WILLY_ACCESS_CERTS_URL 換（只給測試）。
+SHA-256 填充整段（逐位元組，不只比雜湊尾巴）。再查 aud 含 access_aud、exp 沒過、nbf 到了（容許 60 秒時差）、iss 是 https://<access_team>。
+不過丟 Denied（原因只給程式看，網頁一律白話「請重新登入」）。公鑰網址可用環境變數 WIKI_WITH_WILLY_ACCESS_CERTS_URL 換（只收 https://）。
+簽章過了之後 web.py 再用 allowed 對這台記的名單（B-558，資安審查 #6）：email（不分大小寫）要在名單的信箱或網域裡，
+被移除過的信箱，移除之前發的登入（iat 早於移除時間）一律不收。
 
 權杖：建置時 kb web token set 從 stdin 存進 Windows 認證管理員（unlock 的後端，TargetName
 wiki-with-willy/<知識庫編號>/網頁/Cloudflare）；kb unlock 只認密碼與 PDF 密碼兩種，看不到它。值不進任何檔、不印出來。
 
 名單：Cloudflare 只能整份覆蓋一個 policy：GET /accounts/{cf_account}/access/apps/{cf_app}/policies/{cf_policy}
 → 只改 include 裡的信箱規則（{"email": {"email": …}}，其他規則原樣）→ PUT 同一網址整份寫回。
+每次讀到或寫回 policy，web_cli 用 allow_of 抄一份信箱與網域（{"email_domain": {"domain": …}}）記進這台的 web.json；
+其他種規則（群組、everyone 等）這台不認，那些人從手機進不來。
 API 底址 https://api.cloudflare.com/client/v4（環境變數 WIKI_WITH_WILLY_CF_API 可換，只給測試）。
 """
 import base64
@@ -35,6 +39,7 @@ CF_TIMEOUT = 15
 CERTS_MAX = 256 * 1024
 CF_MAX = 1024 * 1024
 JWT_MAX = 16 * 1024
+NBF_SKEW = 60  # 秒：nbf 比這台的時鐘晚這麼多以內照收
 HEADER = "Cf-Access-Jwt-Assertion"
 # PKCS#1 v1.5 的 SHA-256 DigestInfo（RFC 8017 9.2 註 1）
 DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
@@ -53,7 +58,7 @@ BAD_TOKEN = "權杖不能空白、最多 500 字、中間不能有空白"
 LAST_ONE = "至少要留一個人，不然誰都進不來"
 ADDED = "已讓 {} 可以從手機登入（下次在手機輸入這個信箱就會收到驗證碼）"
 ALREADY_IN = "{} 本來就在名單上，可以從手機登入"
-REMOVED = "已讓 {} 不能再從手機登入（那支手機已經登入的，要等登入到期才會被擋；要馬上擋請服務人員在 Cloudflare 撤銷登入）"
+REMOVED = "已讓 {} 不能再從手機登入（已經登入的手機也馬上進不來）"
 NOT_IN = "{} 本來就沒有在名單上"
 READ_ONLY_FIELDS = ("id", "uid", "created_at", "updated_at", "app_count", "reusable")
 
@@ -69,7 +74,9 @@ class Refused(ValueError):
 # ---------- 公鑰 ----------
 
 def certs_url(team):
-    return os.environ.get(CERTS_ENV) or f"https://{team}/cdn-cgi/access/certs"
+    """公鑰網址；環境變數只收 https:// 開頭的（http 的公鑰半路就能被換掉）。"""
+    env = (os.environ.get(CERTS_ENV) or "").strip()
+    return env if env.lower().startswith("https://") else f"https://{team}/cdn-cgi/access/certs"
 
 
 _cache = {}  # 網址 → {"at": 抓的時間, "keys": [(kid, n, e)]}
@@ -187,12 +194,53 @@ def verify(token, team, aud, now=None):
     auds = [auds] if isinstance(auds, str) else auds if isinstance(auds, list) else []
     if aud not in auds:
         raise Denied("aud 不對")
+    now = time.time() if now is None else now
     exp = claims.get("exp")
-    if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp <= (time.time() if now is None else now):
+    if not _number(exp) or exp <= now:
         raise Denied("過期了")
+    nbf = claims.get("nbf")
+    if nbf is not None and (not _number(nbf) or nbf > now + NBF_SKEW):
+        raise Denied("還沒生效")
     if claims.get("iss") != f"https://{team}":
         raise Denied("iss 不對")
     return claims
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+# ---------- 這台記的名單 ----------
+
+def allow_of(include):
+    """policy 的 include → {"emails": [...], "domains": [...]}（都 casefold、排好）；記進 web.json 用。"""
+    found, domains = set(), set()
+    for rule in include if isinstance(include, list) else []:
+        email = _email_of(rule)
+        if email:
+            found.add(email.strip().casefold())
+        inner = rule.get("email_domain") if isinstance(rule, dict) else None
+        domain = inner.get("domain") if isinstance(inner, dict) else None
+        if isinstance(domain, str) and domain.strip():
+            domains.add(domain.strip().lstrip("@").casefold())
+    return {"emails": sorted(found), "domains": sorted(domains)}
+
+
+def allowed(claims, allow):
+    """簽章過了的 claims 能不能進：email 在名單的信箱或網域裡，而且不是移除之前發的登入。
+    allow 是 web.read_allow 回的 {"emails", "domains", "revoked": {信箱: 移除時間}}。"""
+    email = claims.get("email")
+    if not isinstance(email, str) or "@" not in email:
+        return False
+    email = email.strip().casefold()
+    if email not in allow["emails"] and email.rsplit("@", 1)[1] not in allow["domains"]:
+        return False
+    cut = allow["revoked"].get(email)
+    if cut is not None:
+        iat = claims.get("iat")
+        if not _number(iat) or iat < cut:
+            return False
+    return True
 
 
 # ---------- 權杖（認證管理員） ----------
@@ -322,7 +370,8 @@ def _email_of(rule):
     return value if isinstance(value, str) else None
 
 
-def _policy(vault, cfg):
+def read_policy(vault, cfg):
+    """讀整份 policy（include 一定是 list）；讀不到丟 Refused。"""
     policy = _call(vault, cfg, "GET", None, CF_READ_FAILED)
     include = policy.get("include")
     if not isinstance(include, list):
@@ -334,30 +383,33 @@ def emails(policy):
     return [e for e in (_email_of(r) for r in policy.get("include") or []) if e]
 
 
-def access_list(vault, cfg):
+def summary(policy):
     """回 {"emails": [...], "other_rules": N}（include 裡信箱以外的規則數）。"""
-    policy = _policy(vault, cfg)
     found = emails(policy)
     return {"emails": found, "other_rules": len(policy["include"]) - len(found)}
 
 
+def access_list(vault, cfg):
+    return summary(read_policy(vault, cfg))
+
+
 def access_change(vault, cfg, email, add):
-    """加或減一個信箱：GET 整份 → 改 include → PUT 整份。回 (改了嗎, 給人看的那句)。"""
+    """加或減一個信箱：GET 整份 → 改 include → PUT 整份。回 (改了嗎, 給人看的那句, 之後的 include)。"""
     email = check_email(email)
-    policy = _policy(vault, cfg)
+    policy = read_policy(vault, cfg)
     include = policy["include"]
     same = [r for r in include if (_email_of(r) or "").casefold() == email.casefold()]
     if add:
         if same:
-            return False, ALREADY_IN.format(email)
+            return False, ALREADY_IN.format(email), include
         new_include = include + [{"email": {"email": email}}]
     else:
         if not same:
-            return False, NOT_IN.format(email)
+            return False, NOT_IN.format(email), include
         new_include = [r for r in include if r not in same]
         if not any(_email_of(r) for r in new_include):
             raise Refused(LAST_ONE)
     body = {k: v for k, v in policy.items() if k not in READ_ONLY_FIELDS}
     body["include"] = new_include
     _call(vault, cfg, "PUT", body, CF_FAILED, reusable=policy.get("reusable") is True)
-    return True, (ADDED if add else REMOVED).format(email)
+    return True, (ADDED if add else REMOVED).format(email), new_include

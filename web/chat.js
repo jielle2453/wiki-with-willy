@@ -9,6 +9,8 @@
 (function () {
   "use strict";
   var HOUR = 3600 * 1000;
+  var DEFAULT_REASON = "AI 要做一件需要你同意的事";  // 同 web_chat.DEFAULT_REASON
+  var NO_DETAIL = "看不出要做什麼，不能按允許";
   var root = null;
   var list = null;
   var busyLine = null;
@@ -237,21 +239,27 @@
     }
   }
 
+  // 允許卡：大字是理由，下面一行是要做什麼（工具名加指令或路徑，主機遮過值）；只有預設那句、看不出要做什麼就不給允許
   function permissionCard(card, node) {
+    var reason = card.reason || DEFAULT_REASON;
+    var blind = !card.detail && reason === DEFAULT_REASON;
     node.appendChild(cardHead("shield-alert", "要你按允許", "wc-warn"));
-    node.appendChild(el("div", "wc-card-text", card.reason || "AI 要做一件需要你同意的事"));
+    node.appendChild(el("div", "wc-card-text", reason));
+    node.appendChild(el("div", "wc-card-detail", card.detail || NO_DETAIL));
     var opts = el("div", "wc-opts");
-    var yes = el("button", "wc-btn wc-main", "允許");
+    if (!blind) {
+      var yes = el("button", "wc-btn wc-main", "允許");
+      yes.type = "button";
+      yes.addEventListener("click", function () {
+        answerCard(card.card_id, "allow", node);
+      });
+      opts.appendChild(yes);
+    }
     var no = el("button", "wc-btn", "不允許");
-    yes.type = "button";
     no.type = "button";
-    yes.addEventListener("click", function () {
-      answerCard(card.card_id, "allow", node);
-    });
     no.addEventListener("click", function () {
       answerCard(card.card_id, "deny", node);
     });
-    opts.appendChild(yes);
     opts.appendChild(no);
     node.appendChild(opts);
   }

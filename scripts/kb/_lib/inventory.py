@@ -1469,25 +1469,55 @@ def abs_of_uri(uri):
     return Path(rel) if re.match(r"^[A-Za-z]:", rel) else Path("/" + rel)
 
 
+def _bad_seg(seg):
+    """不收的段（B-040、B-572，同 versions._move_path）：空、.、..；Windows 上再加帶冒號（磁碟代號、資料流）、
+    結尾是點或空白（Win32 會吃掉，開到的是別的檔）。Mac 上這些是合法檔名，照收。"""
+    if seg in ("", ".", ".."):
+        return True
+    return os.name == "nt" and (":" in seg or seg.endswith((".", " ")))
+
+
+def _contained(root, parts):
+    """root 接上 parts；realpath 後要在 root 底下（或就是 root），不然回 None（連結、短檔名都展開來比）。"""
+    full = Path(root).joinpath(*parts)
+    real_root = os.path.normcase(os.path.realpath(os.path.abspath(str(root))))
+    real = os.path.normcase(os.path.realpath(os.path.abspath(str(full))))
+    if real != real_root and not real.startswith(real_root.rstrip("\\/") + os.sep):
+        return None
+    return full
+
+
 def path_of(vault, sources, uri):
-    """uri 反查絕對路徑；別名對不到回 None。file://~/… 是知識庫外沒登記的地方（outside），從家目錄起算。"""
+    """uri 反查絕對路徑；別名對不到、相對路徑有不收的段或解出來跑到根外面回 None。
+    file://~/… 是知識庫外沒登記的地方（outside），從家目錄起算。結尾一個 / 照舊當沒有。"""
     alias, rel = split_uri(uri)
-    parts = [p for p in rel.split("/") if p]
     a = alias.casefold()
-    if a == "":  # file:///D:/…：知識庫外沒登記的地方，家目錄外的絕對路徑
+    if a == "":  # file:///D:/…：知識庫外沒登記的地方，家目錄外的絕對路徑；磁碟代號之後的段照樣檢查
+        tail = re.split(r"[\\/]", rel)
+        if re.match(r"^[A-Za-z]:$", tail[0] or ""):
+            tail = tail[1:]
+        if tail and tail[-1] == "":
+            tail = tail[:-1]
+        if any(_bad_seg(seg) for seg in tail):
+            return None
         return abs_of_uri(uri)
+    parts = re.split(r"[\\/]", rel) if rel else []
+    if parts and parts[-1] == "":
+        parts = parts[:-1]
+    if any(_bad_seg(seg) for seg in parts):
+        return None
     if a == HOME_ALIAS:
-        return Path(os.path.expanduser("~")).joinpath(*parts)
+        return _contained(os.path.expanduser("~"), parts)
     if a == KNOWLEDGE.casefold():
-        return Path(vault).joinpath(*parts)
+        return _contained(vault, parts)
     if a == HOLD.casefold():  # 多人把暫存區登記在雲端（D-324）：照登記的位置（#41）
         root = next((s["root"] for s in sources.entries if s["alias"].casefold() == a), None)
-        return Path(root).joinpath(*parts) if root else Path(vault).joinpath(HOLD, *parts)
+        return _contained(root, parts) if root else _contained(Path(vault) / HOLD, parts)
     if a in (OLD_INBOX.casefold(), OLD_OUTPUT.casefold()):  # 舊資料（升級遷移還沒跑）的舊別名：照舊夾名找
-        return Path(vault).joinpath(OLD_INBOX if a == OLD_INBOX.casefold() else OLD_OUTPUT, *parts)
+        return _contained(Path(vault) / (OLD_INBOX if a == OLD_INBOX.casefold() else OLD_OUTPUT), parts)
     for src in sources.entries:
         if src["alias"].casefold() == a:
-            return Path(src["root"]).joinpath(*parts)
+            return _contained(src["root"], parts)
     return None
 
 

@@ -18,6 +18,12 @@ from kb._lib import paths
 TURNS_REL = Path(".system") / "turns"
 
 
+def _is_reparse(path):
+    """連結或 junction（B-572）；讀不到屬性當是。OneDrive 雲端占位的夾不算（同 hold_migrate._is_link），不然雲端上的庫永遠不清。"""
+    from kb._lib.hold_migrate import _is_link
+    return _is_link(path)
+
+
 def _started(folder):
     """回合夾的開始時間（turn.json 的 started，沒有就用夾名的時間）；都讀不懂回 None。"""
     try:
@@ -95,8 +101,9 @@ def plan(vault, now=None):
     min_turns = config.get(vault, "versions_min_turns")
     root = Path(vault) / turn.VERSIONS_REL
     rows = []
-    for d in sorted(root.iterdir()) if root.is_dir() else []:
-        if d.is_dir():
+    # versions 本身或底下的回合夾是連結、junction 就不走、不清（B-572，跟 purge._version_dirs 一樣：跟進去會刪到庫外的檔）
+    for d in sorted(root.iterdir()) if root.is_dir() and not _is_reparse(root) else []:
+        if d.is_dir() and not _is_reparse(d):
             started, info = _started(d)
             rows.append((started or datetime.min, d, info))
     rows.sort(key=lambda r: (r[0], r[1].name))  # 由舊到新

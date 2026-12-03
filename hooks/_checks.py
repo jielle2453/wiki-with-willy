@@ -477,7 +477,13 @@ def line_agenda(vault):
         parts.append(f"今天 {counts['today']}")
     if counts["upcoming"]:
         parts.append(f"{config.get(vault, 'agenda_window_days')} 天內 {counts['upcoming']}")
-    return "日程：" + "、".join(parts) if parts else None
+    line = "日程：" + "、".join(parts) if parts else None
+    try:  # 會來不及（#88 第 3 段裁定 1）：句子在 _lib 組；出錯只記 log，開場照舊
+        late = agenda.late_line(vault)
+    except Exception as e:  # noqa: BLE001
+        log_vault(vault, e)
+        late = None
+    return "\n".join(x for x in (line, late) if x) or None
 
 
 def start_background_lint(vault):

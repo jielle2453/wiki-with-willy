@@ -9,6 +9,7 @@
 - 讀事件（背景執行緒）：init 記 session_id；assistant 的 text 區塊一個一則（子代理的 parent_tool_use_id 有值，不顯示）；
   result 結束回答中、算長度（input＋cache_creation＋cache_read，全 0 的不算）；task_started（is_backgrounded）／task_notification
   算背景工作；control_request 的 can_use_tool 出卡片（AskUserQuestion 選項題、其他允許卡），其他 subtype 回 error；
+  允許卡的大字是白話理由，下面一行是要做什麼（card_detail：工具名加遮過值的指令或路徑，B-563）；看不出要做什麼的卡不給按允許。
   control_cancel_request 收掉那張卡。stdout 讀到結尾而不是我們關的 → 系統訊息「AI 那邊斷了…」，下一句 resume 接回；
   是 --resume 開的、還沒 init 就結束（接不回上一段）→ 開新的一段把那幾句自動重送一次，系統訊息「接不回上一段，開了新的一段」。
 - 閒置與換段（D-351）：不忙（沒在回、沒背景工作、沒卡片在等）且最後一個事件超過 web_idle_close_minutes → 關（關 stdin、等 10 秒、
@@ -51,6 +52,13 @@ RESTARTED = "好，下一句開始新的對話"
 ERROR_DEFAULT = "AI 回答出錯了"
 ALLOW_PREFIX = "需要客戶按允許才會執行："
 DEFAULT_REASON = "AI 要做一件需要你同意的事"
+DETAIL_MAX = 160
+SHELL_TOOLS = ("Bash", "PowerShell", "Monitor")
+PATH_KEYS = ("file_path", "notebook_path", "path", "pattern", "url")
+NO_DETAIL = "看不出要做什麼，不能按允許"
+_KB_CALL = re.compile(r"""^\s*(?:&\s*)?(?:"[^"]*python[^"]*"|'[^']*python[^']*'|\S*python\S*)\s+"""
+                      r"""("[^"]*kb\.py"|'[^']*kb\.py'|\S*kb\.py)(?=\s|$)""", re.I)
+_PLUMBING = re.compile(r"\s--(?:session|turn)(?:=|\s+)\S+")
 DENY_MESSAGE = "她按了不允許"
 PAGE_LINE = "（她正在看：{}）\n"
 MULTI_JOIN = "、"
@@ -102,11 +110,47 @@ def claude_command():
 
 
 def card_reason(request):
-    """允許卡的理由：decision_reason 去掉「需要客戶按允許才會執行：」，沒有用 description，再沒有用預設句。不給 input.command。"""
+    """允許卡的理由：decision_reason 去掉「需要客戶按允許才會執行：」，沒有用 description，再沒有用預設句。
+    指令與路徑另外放 card_detail。"""
     reason = str(request.get("decision_reason") or "").strip()
     if reason.startswith(ALLOW_PREFIX):
         reason = reason[len(ALLOW_PREFIX):].strip()
     return reason or str(request.get("description") or "").strip() or DEFAULT_REASON
+
+
+def _own_kb(path):
+    """是這個 plugin 自己的 scripts/kb.py 嗎（別處的 kb.py 不縮寫，免得她看不出跑的是誰的）。"""
+    from kb._lib import paths
+    mine = paths.plugin_root() / "scripts" / "kb.py"
+    try:
+        return os.path.normcase(os.path.realpath(path.strip("\"'"))) == os.path.normcase(os.path.realpath(mine))
+    except (OSError, ValueError):
+        return False
+
+
+def _short_command(cmd):
+    """這個 plugin 的 kb 呼叫：python 與 kb.py 的路徑換成 kb、拿掉守門插的 --session／--turn；其他指令原樣。"""
+    m = _KB_CALL.match(cmd)
+    if not m or not _own_kb(m.group(1)):
+        return cmd
+    return "kb" + _PLUMBING.sub("", cmd[m.end():])
+
+
+def card_detail(request, mask):
+    """允許卡下面那一行：工具名加要做什麼。指令（Bash、PowerShell）用 _short_command 縮、mask 遮值、
+    超過 DETAIL_MAX 字截斷；檔案工具給路徑；其他只給工具名。沒有工具名回空字串。"""
+    tool = str(request.get("tool_name") or "").strip()
+    if not tool:
+        return ""
+    inp = request.get("input") if isinstance(request.get("input"), dict) else {}
+    if tool in SHELL_TOOLS and isinstance(inp.get("command"), str):
+        what = _short_command(inp["command"])
+    else:
+        what = next((inp[k] for k in PATH_KEYS if isinstance(inp.get(k), str) and inp[k].strip()), "")
+    what = " ".join(mask(what).split())
+    if len(what) > DETAIL_MAX:
+        what = what[:DETAIL_MAX] + "…"
+    return f"{tool}：{what}" if what else tool
 
 
 def _answers(questions, answer):
@@ -258,7 +302,7 @@ def _scrub_row(row, mask, mention):
     if mention is not None and mention(blob):
         row["text"] = journal.PURGED_TEXT
         if card:
-            for k in ("reason", "answer"):
+            for k in ("reason", "detail", "answer"):
                 if card.get(k):
                     card[k] = journal.PURGED_TEXT
             if "questions" in card:
@@ -498,6 +542,8 @@ class Chat:
             else:
                 if answer not in ("allow", "deny"):
                     raise ValueError("允許卡的答案是 allow 或 deny")
+                if answer == "allow" and not public.get("detail") and public.get("reason") == DEFAULT_REASON:
+                    raise ValueError(NO_DETAIL)  # 只有預設那句、看不出要做什麼：不給允許
                 if answer == "allow":
                     body = {"behavior": "allow", "updatedInput": card["input"]}
                 else:
@@ -784,7 +830,7 @@ class Chat:
             text = "；".join(str(q.get("question") or "") for q in questions)
         else:
             reason = self._mask(card_reason(req))
-            public = {"card_id": cid, "kind": "permission", "reason": reason}
+            public = {"card_id": cid, "kind": "permission", "reason": reason, "detail": card_detail(req, self._mask)}
             text = reason
         self.cards[cid] = {"request_id": rid, "input": inp, "public": public}
         row = self._record("card", text, card=dict(public, answer="", answered_at=""), event="card")

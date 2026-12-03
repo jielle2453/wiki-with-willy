@@ -35,6 +35,11 @@ FIELD_LABEL = (("start", "開始"), ("text", "說明"), ("time", "時間"), ("en
                ("whose", "誰的"), ("owner", "負責人"), ("tags", "標籤"))
 TAG_HELP = "標籤：短字，可以幾個，大小寫、全形半形算同一個"
 NOTE_HELP = "註記：一段可改的字；空字串是清掉"
+PRIORITY_HELP = "優先：高、一般、低（一般是沒設）"
+GAP_HELP = "隔幾天（整數，可以是負的）；只跟一個 --after 一起給"
+LINK_MIX = "前後關係跟別的欄位分開改：先改欄位，再另外一句改關係"
+GAP_ALONE = "--gap 只能跟一個 --after 一起給"
+DOC_HELP = "相關文件：清冊編號、卡的路徑、原檔位置或 http(s) 網址；要在知識庫裡整理過"
 
 
 def add_arguments(sub):
@@ -53,6 +58,10 @@ def add_arguments(sub):
     ad.add_argument("--owner", help="負責人：成員名字（逗號分開幾個人）；無 是空著；只有多人共用用；不影響誰看得到")
     ad.add_argument("--tag", action="append", help=TAG_HELP + "（一個 --tag 給一個）")
     ad.add_argument("--note", help=NOTE_HELP)
+    ad.add_argument("--priority", help=PRIORITY_HELP)
+    ad.add_argument("--doc", action="append", help=DOC_HELP + "（一個 --doc 給一份）")
+    ad.add_argument("--after", action="append", help="這件要等那件（日程編號）；可以重複")
+    ad.add_argument("--gap", help=GAP_HELP)
     ed = subs.add_parser("edit", help="改一條日程", description="改日期、開始、時間、說明、掛的實體、提前天數。")
     ed.add_argument("id", help="日程編號（a-…）")
     ed.add_argument("--date", help="新日期 YYYY-MM-DD")
@@ -69,6 +78,35 @@ def add_arguments(sub):
     ed.add_argument("--untag", action="append", help="拿掉這個標籤（沒有就略過）")
     ed.add_argument("--clear-tags", action="store_true", help="標籤全部拿掉")
     ed.add_argument("--note", help=NOTE_HELP)
+    ed.add_argument("--priority", help=PRIORITY_HELP)
+    ed.add_argument("--doc", action="append", help=DOC_HELP + "（掛上；一個 --doc 給一份）")
+    ed.add_argument("--undoc", action="append", help="拿掉掛的這份（清冊編號、路徑或網址）")
+    ed.add_argument("--track", help="開單：不開單、清掉（改回還沒決定）")
+    ed.add_argument("--after", action="append", help="這件要等那件（日程編號）；可以重複；同一對再給是改間隔")
+    ed.add_argument("--gap", help=GAP_HELP)
+    ed.add_argument("--not-after", action="append", help="不等那件了（日程編號）")
+    ed.add_argument("--relates", action="append", help="跟那件相關（日程編號）")
+    ed.add_argument("--not-relates", action="append", help="跟那件不算相關了（日程編號）")
+    mg = subs.add_parser("merge", help="兩件是同一件", description="把重複的那件併到留下的那件：重複的取消，關係改接到留下的；子項、留言、文件、單號不搬。")
+    mg.add_argument("keep", help="留下的日程編號")
+    mg.add_argument("drop", help="併掉的日程編號")
+    cm = subs.add_parser("comment", help="加一則進度", description="一件日程加一則進度留言（近況）。")
+    cm.add_argument("id", help="日程編號（a-…）")
+    cm.add_argument("text", help="進度，最多 500 字")
+    cm.add_argument("--by", help="誰說的（多人共用：成員名字；沒給是這台的人）")
+    um = subs.add_parser("uncomment", help="拿掉一則進度", description="拿掉一則進度留言。")
+    um.add_argument("id", help="日程編號（a-…）")
+    um.add_argument("mid", help="留言編號（m-…，可給前幾碼）或第幾則")
+    rf = subs.add_parser("ref", help="記外部單號", description="記這件在別的系統的單號；同系統同單號再給是更新網址、標示。")
+    rf.add_argument("id", help="日程編號（a-…）")
+    rf.add_argument("--sys", required=True, help="系統名，例如 redmine")
+    rf.add_argument("--key", required=True, help="單號，例如 #1234")
+    rf.add_argument("--url", help="那張單的網址（http／https）")
+    rf.add_argument("--label", help="標示，最多 20 字")
+    ur = subs.add_parser("unref", help="拿掉外部單號", description="拿掉這件記的一個外部單號。")
+    ur.add_argument("id", help="日程編號（a-…）")
+    ur.add_argument("--sys", required=True, help="系統名")
+    ur.add_argument("--key", required=True, help="單號")
     helps = {"done": "記成完成", "cancel": "取消", "reopen": "重開"}
     status_parsers = [subs.add_parser(name, help=text, description=f"把一條日程{text}。") for name, text in helps.items()]
     for p in status_parsers:
@@ -87,6 +125,9 @@ def add_arguments(sub):
     ls.add_argument("--to", dest="date_to", help="只列這天（YYYY-MM-DD）以前的")
     ls.add_argument("--entity", action="append", default=[], help="只列掛著這個實體的，可以重複")
     ls.add_argument("--tag", action="append", default=[], help="只列有這個標籤的，可以重複（都要有）；" + TAG_HELP)
+    ls.add_argument("--priority", help="只列這一級：高、低")
+    ls.add_argument("--waiting", action="store_true", help="只列在等別件（還沒完成的）的")
+    ls.add_argument("--late", action="store_true", help="只列會來不及的（前一件比它晚）")
     rd = subs.add_parser("render", help="重寫日程.md", description="手動重寫 系統/日程.md。")
     ex = subs.add_parser("export", help="把日程放到指定資料夾",
                          description="不帶參數立刻匯出一次 willy-agenda.json；--set 設定資料夾並匯出、--off 停止匯出、--status 看設定與上次結果；"
@@ -117,7 +158,7 @@ def add_arguments(sub):
         if name in ("done", "undo", "comment", "remove", "restore"):
             cp.add_argument("--by", help="是誰（成員名字；別台代記時用）；單人知識庫不用")
         ck_parsers.append(cp)
-    for p in [ad, ed, *status_parsers, rc, sc, ls, rd, ex, *ck_parsers]:
+    for p in [ad, ed, mg, cm, um, rf, ur, *status_parsers, rc, sc, ls, rd, ex, *ck_parsers]:  # 新子命令記得放進來（#88 裁定 3）
         p.add_argument("--vault", help="總資料夾；沒給就從目前目錄往上找")
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 輸出")
 
@@ -155,16 +196,76 @@ def _origin(vault, it):
     return f"（推測，出處：{title}）" if title else "（推測）"
 
 
+def _gap_of(args):
+    """--gap：只能跟一個 --after 一起給（#88 第 3 段）。"""
+    if args.gap is None:
+        return 0
+    if len(args.after or []) != 1:
+        raise agenda.AgendaRefused(GAP_ALONE)
+    return agenda.parse_gap(args.gap)
+
+
 def _add(vault, args, as_json, conversation, turn_id):
+    gap = _gap_of(args)
+    if args.after:  # 先驗：日程加了才發現等不了就麻煩
+        if args.repeat:
+            raise agenda.AgendaRefused(agenda.LINK_REPEAT)
+        for to in args.after:
+            other = agenda.get(vault, to.strip())
+            if other.get("repeat"):
+                raise agenda.AgendaRefused(agenda.LINK_REPEAT)
+            if other.get("status") == "cancelled":
+                raise agenda.AgendaRefused(agenda.LINK_CANCELLED.format(text=other.get("text")))
     it, created = agenda.add(vault, args.kind.strip(), args.date, args.text, args.entity or [], turn_id, start=args.start,
                              time=args.time, card=args.card, lead_days=args.lead_days, repeat=args.repeat,
-                             whose=args.whose, owner=args.owner, tags=args.tag, note=args.note)
+                             whose=args.whose, owner=args.owner, tags=args.tag, note=args.note, priority=args.priority,
+                             docs=args.doc)
     line = f"{_describe(it)}{_origin(vault, it)}"
+    by = "ai" if conversation else "program"
+    if not created and (args.priority is not None or args.doc or args.after):  # 裁定 2：已有同一條，這次帶的補上去
+        return _add_fill(vault, args, as_json, conversation, turn_id, it, gap, by)
     if not created:
         _out(as_json, [f"日程裡已經有這條：{line}"], {"item": it, "created": False})
         return 0
     journal_cli.record_program_or_warn(vault, f"加進日程：{it['date']} {it['text']}", CHANGED, "agenda add", conversation)
-    _out(as_json, [f"已加進日程：{line}"], {"item": it, "created": True})
+    extra = f"（優先：{agenda.PRIORITY_TEXT[it['priority']]}）" if it.get("priority") else ""
+    if it.get("docs"):
+        titles = agenda.doc_titles(vault, it["docs"])
+        extra += f"（附：{'、'.join(titles[d] for d in it['docs'])}）"
+    notes = []
+    if args.after:
+        got = agenda.link_batch(vault, it["id"], [("add", "after", to, gap) for to in args.after], turn_id, by=by)
+        it, notes = got["item"], got["notes"]
+        extra += "".join(f"，會等「{d['other']['text']}」（{agenda.md_of(d['other']['date'])}）" + (f"，隔 {gap} 天" if gap else "")
+                         for d in got["done"])
+    _out(as_json, [f"已加進日程：{line}{extra}"] + notes, {"item": it, "created": True, "notes": notes})
+    return 0
+
+
+def _add_fill(vault, args, as_json, conversation, turn_id, it, gap, by):
+    """add 遇到已有同一條（製卡去重）：這次帶的 --after、--priority、--doc 補到那一條上（裁定 2）。關係先做（可能被拒）。"""
+    said, notes = [], []
+    if args.after:
+        got = agenda.link_batch(vault, it["id"], [("add", "after", to, gap) for to in args.after], turn_id, by=by)
+        notes = got["notes"]
+        said += [f"會等「{d['other']['text']}」（{agenda.md_of(d['other']['date'])}）" + (f"，隔 {gap} 天" if gap else "")
+                 for d in got["done"] if d["changed"]]
+    before = it
+    if args.priority is not None or args.doc:
+        it = agenda.edit(vault, it["id"], turn_id, by=by, priority=args.priority, docs_add=args.doc)
+        if before.get("priority") != it.get("priority"):
+            said.append(f"優先 {agenda.PRIORITY_TEXT[it.get('priority')]}")
+        plus = [d for d in it.get("docs") or [] if d not in (before.get("docs") or [])]
+        if plus:
+            titles = agenda.doc_titles(vault, plus)
+            said.append(f"附 {'、'.join(titles[d] for d in plus)}")
+    it = agenda.get(vault, it["id"])
+    if said:
+        journal_cli.record_program_or_warn(vault, f"日程補上：{it['text']}（{'、'.join(said)}）", CHANGED, "agenda add", conversation)
+        lines = [f"已有這件，補上了：{'；'.join(said)}"] + notes
+    else:
+        lines = [f"日程裡已經有這條：{_describe(it)}{_origin(vault, it)}"]
+    _out(as_json, lines, {"item": it, "created": False, "notes": notes})
     return 0
 
 
@@ -190,29 +291,102 @@ def _edit(vault, args, as_json, conversation, turn_id):
               "owner": args.owner}
     before = copy.deepcopy(agenda.get(vault, args.id))
     tagged = bool(args.tag or args.untag or args.clear_tags) or args.note is not None
-    if all(v is None for v in fields.values()) and not tagged and not args.card and before.get("source") != "inferred":
+    extra = args.priority is not None or args.track is not None or bool(args.doc or args.undoc)  # #88 的欄
+    linked = bool(args.after or args.not_after or args.relates or args.not_relates) or args.gap is not None
+    if linked:  # #88 第 3 段：前後關係自己一句
+        if any(v is not None for v in fields.values()) or tagged or extra or args.card:
+            raise agenda.AgendaRefused(LINK_MIX)
+        return _links(vault, args, as_json, conversation, turn_id)
+    if all(v is None for v in fields.values()) and not tagged and not extra and not args.card and before.get("source") != "inferred":
         print("沒有給要改的欄位")  # 推測的那條不帶欄位是「記成確認」（lint 桌面版確認後）
         return 3
     after = agenda.edit(vault, args.id, turn_id, by="ai" if conversation else "program", card=args.card, tags_add=args.tag,
-                        tags_remove=args.untag, tags_clear=args.clear_tags, note=args.note, **fields)
+                        tags_remove=args.untag, tags_clear=args.clear_tags, note=args.note, priority=args.priority,
+                        docs_add=args.doc, docs_remove=args.undoc, track=args.track, **fields)
     parts, labels = _changes(before, after)
+    said = _said(vault, before, after, args)
+    if said:
+        labels += [w for w in ("優先", "文件", "開單") if any(x.startswith(w) for x in said["labels"])]
     settled = "note" in (after.get("_force") or [])  # 註記撞到、這次定下來（D-553）
     if settled and not parts:
         parts, labels = ["註記"], ["註記"]
+    more = _fields_json(vault, after) if said else {}  # 裁定 2：--json 原本的 {item, changed, …} 加五欄與 ok，只多不少
+    if said and not parts:  # 只動了 #88 的欄：講那幾句
+        if said["lines"] and said["changed"]:
+            journal_cli.record_program_or_warn(vault, f"改日程：{after['text']}（{'、'.join(said['labels'])}）", CHANGED, "agenda edit",
+                                               conversation)
+        _out(as_json, said["lines"] or [f"沒有要改的：{after['text']}"], {"item": after, "changed": said["changed"], **more})
+        return 0
+    if said:
+        parts += said["lines"]
     if not parts and before.get("source") == "inferred" and after.get("source") == "confirmed":
         journal_cli.record_program_or_warn(vault, f"日程記成確認：{after['text']}", CHANGED, "agenda edit", conversation)
-        _out(as_json, [f"記成確認了：{after['text']}"], {"item": after, "changed": True})
+        _out(as_json, [f"記成確認了：{after['text']}"], {"item": after, "changed": True, **more})
         return 0
     if not parts:
-        _out(as_json, [f"沒有要改的：{after['text']}"], {"item": after, "changed": False})
+        _out(as_json, [f"沒有要改的：{after['text']}"], {"item": after, "changed": False, **more})
         return 0
     if before.get("date") != after.get("date"):
         note = f"改日程：{after['text']} {agenda.md_of(before['date'])} → {agenda.md_of(after['date'])}"
     else:
         note = f"改日程：{after['text']}（{'、'.join(labels)}）"
     journal_cli.record_program_or_warn(vault, note, CHANGED, "agenda edit", conversation)
-    lines, payload = ["已改：" + "；".join(parts) + (SETTLED if settled else "")], {"item": after, "changed": True}
-    _out(as_json, lines, payload)
+    notes = _date_notes(vault, after) if before.get("date") != after.get("date") else []  # 只講、不改（#88）
+    lines = ["已改：" + "；".join(parts) + (SETTLED if settled else "")] + notes
+    _out(as_json, lines, {"item": after, "changed": True, "notes": notes, **more})
+    return 0
+
+
+def _date_notes(vault, it):
+    data = agenda.load(vault)
+    return agenda.date_notes(data, it, agenda.shown_ids(vault, data))
+
+
+def _links_out(vault, as_json, lines, it, notes):
+    if as_json:
+        data = agenda.load(vault)
+        cur = next(i for i in data["items"] if i.get("id") == it["id"])
+        print(json.dumps({"id": it["id"], "links": agenda.public_links(agenda.relations(data, cur)), "notes": notes, "ok": True},
+                         ensure_ascii=False))
+    else:
+        print("\n".join(lines + notes))
+
+
+def _links(vault, args, as_json, conversation, turn_id):
+    """edit 的 --after／--not-after／--relates／--not-relates（#88 第 3 段）：只記關係，不改任何日期。"""
+    gap = _gap_of(args)
+    if args.gap is not None and not args.after:
+        raise agenda.AgendaRefused(GAP_ALONE)
+    ops = ([("add", "after", to, gap) for to in args.after or []] + [("remove", "after", to, 0) for to in args.not_after or []]
+           + [("add", "relates", to, 0) for to in args.relates or []] + [("remove", "relates", to, 0) for to in args.not_relates or []])
+    got = agenda.link_batch(vault, args.id, ops, turn_id, by="ai" if conversation else "program")  # 裁定 2：全部驗過才寫
+    it = got["item"]
+    lines = [_link_said(it, d) for d in got["done"]]
+    journal_cli.record_program_or_warn(vault, f"日程關係：{it['text']}", CHANGED, "agenda edit", conversation)
+    _links_out(vault, as_json, lines, it, got["notes"])
+    return 0
+
+
+def _link_said(it, d):
+    o = d["other"]
+    if d["kind"] == "after":
+        if d["action"] == "remove":
+            return f"「{it['text']}」不用等「{o['text']}」了"
+        return f"「{it['text']}」會等「{o['text']}」（{agenda.md_of(o['date'])}）" + (f"，隔 {d['gap']} 天" if d["gap"] else "")
+    return f"「{it['text']}」跟「{o['text']}」" + ("記成相關了" if d["action"] == "add" else "不算相關了")
+
+
+def _merge(vault, args, as_json, conversation, turn_id):
+    got = agenda.merge_dup(vault, args.keep.strip(), args.drop.strip(), turn_id, by="ai" if conversation else "program")
+    k, n = got["keep"], got["unmoved"]
+    line = f"留「{k['text']}」（{agenda.md_of(k['date'])}），另一件取消了"
+    left = "、".join(f"{v} {w}" for v, w in ((n["checklist"], "項子項"), (n["comments"], "則進度"), (n["docs"], "份文件"),
+                                             (n["refs"], "個單號")) if v)
+    if left:
+        line += f"；另一件上的 {left}沒有搬過來"
+    notes = [f"這條關係沒有接過來：{d}" for d in got["dropped"]]
+    journal_cli.record_program_or_warn(vault, f"日程併成一件：{k['text']}", CHANGED, "agenda merge", conversation)
+    _links_out(vault, as_json, [line], k, notes)
     return 0
 
 
@@ -231,7 +405,9 @@ def _status(vault, args, as_json, conversation, turn_id):
                   "cancel": (f"已取消：{when} {it['text']}", f"日程取消：{when} {it['text']}"),
                   "reopen": (f"已重開：{it['text']}", f"日程重開：{it['text']}")}[command]
     journal_cli.record_program_or_warn(vault, note, CHANGED, f"agenda {command}", conversation)
-    _out(as_json, [line], {"item": it})
+    data = agenda.load(vault)
+    notes = agenda.status_notes(data, it, agenda.shown_ids(vault, data))  # #88 第 3 段：只講
+    _out(as_json, [line] + notes, {"item": it, "notes": notes})
     return 0
 
 
@@ -259,6 +435,115 @@ def _scanned(vault, args, as_json, conversation, turn_id):
                                        "agenda scanned", conversation)
     _out(as_json, [f"已記下：「{out['title']}」的日期抽過了"], out)
     return 0
+
+
+def _said(vault, before, after, args):
+    """#88 的欄這次的成功句：{"lines", "labels", "changed"}；沒給這些旗標回 None。"""
+    if args.priority is None and args.track is None and not args.doc and not args.undoc:
+        return None
+    text, lines, labels = after["text"], [], []
+    if args.priority is not None and before.get("priority") != after.get("priority"):
+        lines.append(f"「{text}」{agenda.PRIORITY_SAID[after.get('priority')]}")
+        labels.append("優先")
+    if args.track is not None and before.get("track") != after.get("track"):
+        lines.append(f"「{text}」記成不開單" if after.get("track") else f"「{text}」改回還沒決定")
+        labels.append("開單")
+    was, now = list(before.get("docs") or []), list(after.get("docs") or [])
+    plus, minus = [d for d in now if d not in was], [d for d in was if d not in now]
+    titles = agenda.doc_titles(vault, plus + minus)
+    if plus:
+        lines.append(f"掛了：{'、'.join(titles[d] for d in plus)}")
+    if minus:
+        lines.append(f"拿掉了：{'、'.join(titles[d] for d in minus)}")
+    if plus or minus:
+        labels.append("文件")
+    forced = after.get("_force") or []
+    for field, label in (("priority", "優先"), ("track", "開單")):
+        if getattr(args, field) is not None and field in forced and label not in labels:  # 撞到、值一樣也寫一行定下來
+            said = agenda.PRIORITY_SAID[after.get("priority")] if field == "priority" else (
+                "記成不開單" if after.get("track") else "改回還沒決定")
+            lines.append(f"「{text}」{said}{SETTLED}")
+            labels.append(label)
+    src = (after.get("origin") or {}).get("card")
+    if args.doc and src and src in agenda.resolve_docs(vault, args.doc):
+        lines.append("那份本來就是這件的來源")
+    return {"lines": lines, "labels": labels, "changed": bool(labels)}
+
+
+def _fields_json(vault, it):
+    got = agenda.public_fields(it)
+    got["docs"] = agenda.docs_shape(vault, it)
+    return {"id": it["id"], **got, "ok": True}
+
+
+def _fields_out(vault, as_json, lines, it):
+    """#88 的指令共用輸出：--json 印 id 與五欄（docs 是匯出檔那種算好的形狀）。"""
+    if as_json:
+        got = agenda.public_fields(it)
+        got["docs"] = agenda.docs_shape(vault, it)
+        print(json.dumps({"id": it["id"], **got, "ok": True}, ensure_ascii=False))
+    else:
+        print("\n".join(lines))
+
+
+def _comment(vault, args, as_json, conversation, turn_id):
+    got = agenda.comment(vault, args.id, args.text, turn_id, by="ai" if conversation else "program", who=args.by)
+    journal_cli.record_program_or_warn(vault, f"日程進度：{got['item']['text']}", CHANGED, "agenda comment", conversation)
+    _fields_out(vault, as_json, [f"記了一則進度（共 {got['count']} 則）"], got["item"])
+    return 0
+
+
+def _uncomment(vault, args, as_json, conversation, turn_id):
+    got = agenda.uncomment(vault, args.id, args.mid, turn_id, by="ai" if conversation else "program")
+    if got["changed"]:
+        journal_cli.record_program_or_warn(vault, f"日程進度拿掉一則：{got['item']['text']}", CHANGED, "agenda uncomment",
+                                           conversation)
+    _fields_out(vault, as_json, [f"拿掉那則進度了（剩 {got['count']} 則）" if got["changed"] else "那則進度已經拿掉了"], got["item"])
+    return 0
+
+
+def _ref(vault, args, as_json, conversation, turn_id):
+    got = agenda.ref_set(vault, args.id, args.sys, args.key, turn_id, url=args.url, label=args.label,
+                         by="ai" if conversation else "program")
+    r = got["ref"]
+    if got["changed"]:
+        journal_cli.record_program_or_warn(vault, f"日程單號：{got['item']['text']} {r['sys']} {r['key']}", CHANGED, "agenda ref",
+                                           conversation)
+    _fields_out(vault, as_json, [f"記了單號：{r['sys']} {r['key']}"], got["item"])
+    return 0
+
+
+def _unref(vault, args, as_json, conversation, turn_id):
+    got = agenda.ref_drop(vault, args.id, args.sys, args.key, turn_id, by="ai" if conversation else "program")
+    r = got["ref"]
+    journal_cli.record_program_or_warn(vault, f"日程單號拿掉：{got['item']['text']} {r['sys']} {r['key']}", CHANGED, "agenda unref",
+                                       conversation)
+    _fields_out(vault, as_json, [f"拿掉單號：{r['sys']} {r['key']}"], got["item"])
+    return 0
+
+
+def _more(it):
+    """list 每行標籤之後：（附 N 份）（進度 N 則）（單號：redmine #1234）（#88）。"""
+    got = agenda.public_fields(it)
+    out = f"（附 {len(got['docs'])} 份）" if got["docs"] else ""
+    out += f"（進度 {len(got['comments'])} 則）" if got["comments"] else ""
+    if got["refs"]:
+        refs = "、".join(str(r["sys"]) + " " + str(r["key"]) for r in got["refs"])
+        out += f"（單號：{refs}）"
+    return out
+
+
+def _waits(rel):
+    """list 每行：（等：報價回來 12/10）（會來不及）（有 N 件在等）（#88 第 3 段）。"""
+    out = "".join(f"（等：{w['text']} {agenda.md_of(w['date'])}）" for w in rel["waits_for"] if w["status"] == "open")
+    if rel["late"]:
+        out += "（會來不及）"
+    n = len([o for o in rel["blocks"] if o["status"] == "open"])
+    return out + (f"（有 {n} 件在等）" if n else "")
+
+
+def _rank(it):
+    return {"high": "〔急〕", "low": "〔緩〕"}.get(it.get("priority"), "")
 
 
 def _progress(it):
@@ -370,20 +655,31 @@ def _list(vault, args, as_json):
     if args.tag:  # 都要有（D-553）
         want = {agenda.tag_key(agenda._tag(t)) for t in args.tag}
         items = [i for i in items if want <= {agenda.tag_key(t) for t in i.get("tags") or []}]
-    items = sorted(items, key=lambda i: (i.get("start") or i.get("date", ""), i.get("date", ""), i.get("time") or "",
-                                         i.get("id", "")))
+    data = agenda.load(vault)
+    allowed = {i.get("id") for i in agenda.visible(vault, data["items"])} if not args.all else None
+    rel = {i.get("id"): agenda.relations(data, i, allowed) for i in items}
+    if args.waiting:
+        items = [i for i in items if any(w["status"] == "open" for w in rel[i.get("id")]["waits_for"])]
+    if args.late:
+        items = [i for i in items if rel[i.get("id")]["late"]]
+    if args.priority:
+        want = agenda._priority(args.priority)
+        items = [i for i in items if i.get("priority") == want]
+    items = sorted(items, key=lambda i: (i.get("start") or i.get("date", ""), i.get("date", ""), agenda.priority_rank(i),
+                                         i.get("time") or "", i.get("id", "")))
     conflicts = streams.conflicts_of(vault, "agenda")
     if as_json:
-        print(json.dumps({"items": [agenda.public(i) for i in items], "conflicts": conflicts}, ensure_ascii=False))
+        print(json.dumps({"items": [dict(agenda.public(i), links=agenda.public_links(rel[i.get("id")])) for i in items],
+                          "conflicts": conflicts}, ensure_ascii=False))
         return 0
     if not items:
         print("日程是空的")
         return 0
     for it in items:
         names = it.get("entities") or []
-        print(f"- {_when(it)}{agenda.KIND_TEXT.get(it['kind'], it['kind'])} {it['text']}"
+        print(f"- {_rank(it)}{_when(it)}{agenda.KIND_TEXT.get(it['kind'], it['kind'])} {it['text']}"
               + (f"（{'、'.join(names)}）" if names else "") + (f"（負責：{'、'.join(it['owner'])}）" if it.get("owner") else "")
-              + _progress(it) + _marks(conflicts, it) + _clash(conflicts, it) + agenda.repeat_suffix(it) + _suffix(it))
+              + _progress(it) + _marks(conflicts, it) + _more(it) + _waits(rel[it.get("id")]) + _clash(conflicts, it) + agenda.repeat_suffix(it) + _suffix(it))
     return 0
 
 
@@ -528,7 +824,8 @@ def _export(vault, args, as_json):
 
 
 WRITERS = {"add": _add, "edit": _edit, "done": _status, "cancel": _status, "reopen": _status, "recheck": _recheck,
-           "scanned": _scanned, "check": _check}
+           "scanned": _scanned, "check": _check, "comment": _comment, "uncomment": _uncomment, "ref": _ref,
+           "unref": _unref, "merge": _merge}
 
 
 def run(args):

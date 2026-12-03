@@ -1370,7 +1370,7 @@ WHY_WORDS = {"expired": "那一版的備份已經清掉了", "gone": "willy 沒�
 OUTPUT_KEPT = "{rel} 是成品，先留著；要刪跟我說，我用 delete-outputs 刪。"
 VERSION_KEPT = "{name} 照留（舊的那份還在）"  # D-529 版本檔沒拿掉
 NO_SUCH_TARGET = "找不到這個項目或回合：{token}"
-CONVERTED = "{what}升級時把資料換成新的存法，這一步退不回去"  # 格式轉換不可退（jacky 2026-11-05 定，#45-07）；B-074 不唸代號
+CONVERTED = "{what}升級時把資料換成新的存法，這一步退不回去"  # 格式轉換不可退（2026-11-05 定，#45-07）；B-074 不唸代號
 
 
 def _converted_line(vault, token, all_turns=None):

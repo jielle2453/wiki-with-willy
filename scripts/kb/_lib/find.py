@@ -284,7 +284,7 @@ def _search(vault, q, parsed, cond, ent_data):
     ruled = cards.ruled_out_ids(rul)
     shared = {}  # all、any 兩輪共用同一次 body_hits（#57）
     rows = _scan(vault, cond, ent_data, ent_ids, tag_ids, types, words, ruled, all, shared)
-    if not rows and len(words) > 1:  # 每個字都中的沒有，才放寬成中一個就算（jacky 2026-11-09）
+    if not rows and len(words) > 1:  # 每個字都中的沒有，才放寬成中一個就算（2026-11-09 定）
         rows = _scan(vault, cond, ent_data, ent_ids, tag_ids, types, words, ruled, any, shared)
         if rows:
             out["some_words"] = True

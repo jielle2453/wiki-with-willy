@@ -172,10 +172,40 @@ def read_meta(zip_path):
     return data if isinstance(data, dict) and data.get("kind") in KINDS else None
 
 
+_DRIVE = re.compile(r"^[A-Za-z]:")
+
+
 def _unsafe_member(name):
+    """zip 成員名會不會跑出解壓的地方（zip slip）。逐段看：全是點與空白的段（..、...、'. '，Windows 會吃掉結尾的點與空白）、
+    Windows 上段開頭像磁碟代號（C:.. 在同一顆磁碟等於 ..、D:x 跳到別顆碟）都算（資安審查 #1，B-553）；名字裡有 NUL 也算。
+    段中間的冒號（Mac 做的「報價 1:2.docx」）不算，解的時候換成全形（local_parts）。"""
     n = name.replace("\\", "/")
-    return (n.startswith("/") or bool(re.match(r"^[A-Za-z]:", n)) or ".." in n.split("/")
-            or n.startswith("//"))
+    if "\x00" in n or n.startswith("/") or _DRIVE.match(n):
+        return True
+    for seg in n.split("/"):
+        if seg and not seg.rstrip(". "):
+            return True
+        if os.name == "nt" and _DRIVE.match(seg):
+            return True
+    return False
+
+
+def local_parts(name):
+    """zip 成員名 → 這台的路徑段（空段拿掉）。Windows 檔名不能有冒號（還會變成資料流）：換成全形「：」。"""
+    segs = [s for s in name.replace("\\", "/").split("/") if s]
+    return [s.replace(":", "：") for s in segs] if os.name == "nt" else segs
+
+
+def member_target(dest, name):
+    """zip 成員名 → dest 底下的路徑；名字不安全、或解出來不在 dest 底下（realpath 比，連結與短檔名展開）丟 Refused。"""
+    if _unsafe_member(name):
+        raise Refused(BROKEN.format(why="裡面有不安全的路徑"))
+    target = Path(dest).joinpath(*local_parts(name))
+    root = os.path.normcase(os.path.realpath(str(dest))).rstrip("\\/")
+    real = os.path.normcase(os.path.realpath(os.path.abspath(str(target))))
+    if real == root or not real.startswith(root + os.sep):
+        raise Refused(BROKEN.format(why="裡面有不安全的路徑"))
+    return target
 
 
 def verify(zip_path, full=True):

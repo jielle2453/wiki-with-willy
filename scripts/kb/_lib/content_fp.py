@@ -4,7 +4,9 @@
 
 只認 .docx .docm .xlsx .xlsm .pptx .pptm（不分大小寫），其他回 None；抽不出來的任何例外（壞 zip、缺主成員、XML 壞、
 zlib.error、加密成員的 RuntimeError、不支援壓縮的 NotImplementedError、OSError…）都回 None，呼叫端退回位元組指紋（審閱裁定 35）。
-用 iterparse 邊讀邊丟，每 CHECK_EVERY 個元素問一次 should_stop，回真就放棄、回 None（審閱裁定 34，開場的時間預算）。
+用 iterparse 邊讀邊丟，每 CHECK_EVERY 個元素、每讀 1 MB 問一次 should_stop（跨成員累計，B-044），回真就放棄、回 None
+（審閱裁定 34，開場的時間預算）。解壓總量超過 max_bytes、累積字數超過 max_chars 也回 None（解壓炸彈，B-567）；
+沒給就用 config 預設的 fingerprint_unzip_max_bytes、fingerprint_max_chars。
 命名空間用完整 URI 比，不靠前綴。
 - docx：word/document.xml 每個 w:p 底下所有 w:t 接成一行，段落之間 \n；頁首頁尾不抽。
 - xlsx：sharedStrings 每個 si 底下所有 t 接成字串表；xl/worksheets/sheet<N>.xml 按 N 排；每格一行 sheet<N>!<r>=<值>|<公式>，
@@ -17,28 +19,32 @@ import zipfile
 from pathlib import Path
 
 from kb._lib.extract import (  # noqa: F401  抽字的共用部分住 extract（ingest 製卡第 1 點），這裡的指紋不變
-    A, CHECK_EVERY, EXCEL_EXTS, S, SLIDE_EXTS, W, WORD_EXTS, _cell_value, _events, _joined, _number, _numbered,
+    A, CHECK_EVERY, EXCEL_EXTS, S, SLIDE_EXTS, W, WORD_EXTS, _Budget, _cell_value, _events, _joined, _number, _numbered,
     _paragraphs, _shared_strings, _Stopped,
 )
+from kb._lib import config
 from kb._lib.paths import long_path
 
 _SHEET = re.compile(r"^xl/worksheets/sheet(\d+)\.xml$")
 _SLIDE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
 
 
-def text_fingerprint(path, should_stop=None):
-    """OOXML 抽出的文字 UTF-8 算 sha256；不是 OOXML、抽不出來、或 should_stop 喊停都回 None。"""
+def text_fingerprint(path, should_stop=None, max_bytes=None, max_chars=None):
+    """OOXML 抽出的文字 UTF-8 算 sha256；不是 OOXML、抽不出來、should_stop 喊停、超過上限都回 None。"""
     ext = Path(str(path)).suffix.lower()
     if ext not in WORD_EXTS + EXCEL_EXTS + SLIDE_EXTS:
         return None
+    base = config.defaults()
+    budget = _Budget(should_stop, base.get("fingerprint_unzip_max_bytes") if max_bytes is None else max_bytes,
+                     base.get("fingerprint_max_chars") if max_chars is None else max_chars)
     try:
         with zipfile.ZipFile(long_path(path)) as z:
             if ext in WORD_EXTS:
-                text = _paragraphs(z, "word/document.xml", W + "p", W + "t", should_stop)
+                text = _paragraphs(z, "word/document.xml", W + "p", W + "t", budget)
             elif ext in EXCEL_EXTS:
-                text = _xlsx(z, should_stop)
+                text = _xlsx(z, budget)
             else:
-                text = _pptx(z, should_stop)
+                text = _pptx(z, budget)
     except Exception:  # noqa: BLE001  任何抽不出來的情況都退回位元組指紋
         return None
     if text is None:
@@ -46,21 +52,21 @@ def text_fingerprint(path, should_stop=None):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _pptx(z, should_stop):
+def _pptx(z, budget):
     slides = _numbered(z, _SLIDE)
     if not slides:
         return None
-    return "\n".join(f"slide{n}\n" + _paragraphs(z, name, A + "p", A + "t", should_stop) for n, name in slides)
+    return "\n".join(f"slide{n}\n" + _paragraphs(z, name, A + "p", A + "t", budget) for n, name in slides)
 
 
-def _xlsx(z, should_stop):
+def _xlsx(z, budget):
     sheets = _numbered(z, _SHEET)
     if not sheets:
         return None
-    strings = _shared_strings(z, should_stop) if "xl/sharedStrings.xml" in z.namelist() else []
+    strings = _shared_strings(z, budget) if "xl/sharedStrings.xml" in z.namelist() else []
     lines = []
     for n, name in sheets:
-        for event, elem in _events(z, name, should_stop):
+        for event, elem in _events(z, name, budget):
             if event != "end":
                 continue
             if elem.tag == S + "c":
@@ -69,6 +75,7 @@ def _xlsx(z, should_stop):
                 formula = f.text if f is not None and f.text is not None else None
                 if value is not None or formula is not None:
                     lines.append(f"sheet{n}!{elem.get('r', '')}={value or ''}|{formula or ''}")
+                    budget.add_chars(len(lines[-1]))  # 共用字串重複引用一萬次也算字數（B-567）
                 elem.clear()
             elif elem.tag == S + "row":
                 elem.clear()

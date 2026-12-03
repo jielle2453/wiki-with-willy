@@ -14,6 +14,7 @@
 import hashlib
 import json
 import os
+import re
 from datetime import date
 from pathlib import Path
 
@@ -207,15 +208,35 @@ def classify(rel):
     return "copies" if rel in copies else "local"
 
 
+def _vault_rules(vault):
+    """知識庫自己的 .gitignore 規則；讀不到回 None。"""
+    try:
+        return _rules((Path(vault) / ".gitignore").read_text(encoding="utf-8-sig", errors="replace"))  # 記事本存的會帶 BOM；
+        # 舊記事本、PowerShell 5.1 存的中文註解不是 UTF-8：換成 �，規則照讀（補驗 1）
+    except OSError:
+        return None
+
+
 def own_ignored(vault, rels):
     """這些路徑裡 willy 自己的、又被知識庫自己的 .gitignore 列的（上層 repo 的 .gitignore、info/exclude、
     全域 excludesFile 都不算，測試 #1）。只讀檔，不叫 git。"""
-    try:
-        rules = _rules((Path(vault) / ".gitignore").read_text(encoding="utf-8-sig", errors="replace"))  # 記事本存的會帶 BOM；
-        # 舊記事本、PowerShell 5.1 存的中文註解不是 UTF-8：換成 �，規則照讀（補驗 1）
-    except OSError:
+    rules = _vault_rules(vault)
+    if rules is None:
         return []
     return [r for r in rels if classify(r) and _ignored_by(rules, r)]
+
+
+def machine_ignored(vault, rels):
+    """這些路徑裡「會在每台執行的設定」（skeleton.MACHINE_OWN：別的 Obsidian 外掛、Claude 設定）、又被知識庫的 .gitignore 列的；
+    willy 外掛夾（_restore_plugin 管）與 classify 認得的（own_ignored 管）不算。資安審查 #8，B-560。"""
+    from kb._lib.skeleton import MACHINE_OWN
+    from kb._lib.obsidian import PLUGIN_REL
+    rules = _vault_rules(vault)
+    if rules is None:
+        return []
+    under = tuple(m + "/" for m in MACHINE_OWN)
+    return [r for r in rels if (r in MACHINE_OWN or r.startswith(under)) and not classify(r)
+            and r != PLUGIN_REL and not r.startswith(PLUGIN_REL + "/") and _ignored_by(rules, r)]
 
 
 def own_tracked(vault):
@@ -354,10 +375,11 @@ def _keep_local(vault, old, head):
         base = old or orig
         if not base or base == head:
             return 0, [], True
-        deleted = git.deleted_by_others(vault, base, head)
-        deleted = own_ignored(vault, deleted)
+        gone = git.deleted_by_others(vault, base, head)
+        deleted = own_ignored(vault, gone)
         pages = [r for r in deleted if classify(r) == "rendered" and not (Path(vault) / r).exists()]
         need = [r for r in deleted if classify(r) == "local" and (not (Path(vault) / r).exists() or r.endswith(APPEND_EXT))]
+        need += [r for r in machine_ignored(vault, gone) if not (Path(vault) / r).exists()]  # 別的外掛、Claude 設定：這台的寫回
         old_data = _old_contents(vault, need, orig) if need else {}
         n = 0
         for rel in need:
@@ -637,8 +659,15 @@ def _is_card(vault, rel):
         return rel.startswith("檔案索引/")
 
 
+_UNSAFE_WHO = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
+WHO_MAX = 40
+
+
 def _copy_name(rel, who):
+    """衝突另存的檔名：跟原檔同一夾。who 是隊友的 git 作者名（他自己設的），路徑字元、控制字元拿掉、限長度，
+    才不會用 ../ 寫到知識庫外（資安審查 #7，B-559）。"""
     stem, ext = os.path.splitext(rel)
+    who = _UNSAFE_WHO.sub("", str(who or ""))[:WHO_MAX].strip(" .") or "同事"
     return f"{stem}（{who}的版本）{ext}"
 
 

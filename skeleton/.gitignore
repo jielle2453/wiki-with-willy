@@ -52,6 +52,12 @@
 .obsidian/cache
 .obsidian/plugins/wiki-with-willy/
 
+# 會在每台電腦執行的設定：每台各自一份，不同步（資安審查 #8）
+.obsidian/plugins/
+.obsidian/community-plugins.json
+.claude/settings*.json
+.system/config.json
+
 # 憑證檔名樣式（同 kb/_lib/credentials.py）
 .env
 .env.*

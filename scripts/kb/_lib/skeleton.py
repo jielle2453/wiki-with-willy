@@ -167,8 +167,13 @@ def reconcile(vault, turn_id, from_version=None):
     return {"created": created, "replaced": replaced, "ask": ask}
 
 
-UNTRACKED = ("系統/客戶設定檔.md",  # 以前放行進 git、現在擋掉的渲染頁（jacky 2026-11-05 定，#42）
-             ".system/skeleton.json", ".obsidian/plugins/wiki-with-willy")  # 每台各記的版本戳（#89，D-567；後者是夾）
+# 會在每台電腦執行的設定：同步的話，有推送權限的人就能在每個成員的電腦跑程式（資安審查 #8，B-560）。
+# 每台各自一份、不進 git；別台停止追蹤、pull 把這台的刪掉時 refresh 從這台上次的版本寫回。夾不加結尾 /。
+MACHINE_OWN = (".obsidian/plugins", ".obsidian/community-plugins.json", ".claude/settings.json",
+               ".claude/settings.local.json", ".system/config.json")
+UNTRACKED = ("系統/客戶設定檔.md",  # 以前放行進 git、現在擋掉的渲染頁（#42）
+             ".system/skeleton.json", ".obsidian/plugins/wiki-with-willy",  # 每台各記的版本戳（#89，D-567；後者是夾）
+             *MACHINE_OWN)  # 會在每台執行的設定（資安審查 #8，B-560）
 
 
 def _log(vault, text):

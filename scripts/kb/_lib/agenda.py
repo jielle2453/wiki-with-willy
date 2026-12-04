@@ -2246,11 +2246,11 @@ def render(vault, turn_id=None, data=None, today=None, base=None, hand=None):
 
 EXPORT_NAME = "willy-agenda.json"
 EXPORT_SCHEMA = "willy-agenda/1"
-EXPORT_REV = 3  # 同一個 schema 裡加欄就加一：2 是每件多 docs（D-565）；3 是優先、留言、單號、不開單、相關文件、時間（D-566）
+EXPORT_REV = 4  # 同一個 schema 裡加欄就加一：2 是每件多 docs（D-565）；3 是優先、留言、單號、不開單、相關文件、時間（D-566）；4 是 whose（D-572）
 EXPORT_PRIORITIES = ["high", "normal", "low"]
 EXPORT_STATE_POSIX = ".system/agenda_export.json"
 EXPORT_FIELDS = ("id", "kind", "start", "date", "time", "text", "entities", "status", "source", "lead_days", "repeat", "owner",
-                 "checklist", "tags", "note")
+                 "checklist", "tags", "note", "whose")
 FP_FIELDS = ("kind", "date", "start", "time", "text", "entities", "status", "lead_days")  # 手機寫回靠它判衝突，改了要升 schema
 EXPORT_NO_DIR = "資料夾不存在"
 EXPORT_NO_WRITE = "資料夾寫不進去"
@@ -2332,11 +2332,22 @@ def _doc_row(cid, role, entries_by_id, groups):
              "fp": sha[:12] if isinstance(sha, str) else None}]
 
 
-def export_payload(vault, data):
+def _export_whose(whose, multi=True):
+    """D-572：全隊、單人庫是 None；私人的是名字清單（舊資料的字串包成一個）；認不得的值當全隊。"""
+    if not multi or not whose or whose == "team":
+        return None
+    if isinstance(whose, str):
+        return [whose]
+    return [str(n) for n in whose] if isinstance(whose, (list, tuple)) else None
+
+
+def export_payload(vault, data, everyone=False):
     """willy-agenda/1：全部條目（含完成、取消）只取 EXPORT_FIELDS 加 fp 與 docs；實體只列 active、不是她自己的。
+    everyone（--stdout --all，D-572）：連別人的私人件都給，不經 visible；預設只給這台這個人看得到的（D-289）。
     docs（D-565）要查清冊與卡：迴圈外各讀一次，沒有任何一件有 origin.card 時兩樣都不讀；讀不了往上丟（不匯出半份）。"""
-    from kb._lib import entities, paths
-    shown = visible(vault, data["items"])
+    from kb._lib import entities, paths, people
+    multi = people.multi(vault)
+    shown = list(data["items"]) if everyone else visible(vault, data["items"])
     shown_ids = {i.get("id") for i in shown}
     by_id, groups = {}, {}
     if any((isinstance(it.get("origin"), dict) and it["origin"].get("card")) or it.get("docs") for it in shown):
@@ -2350,6 +2361,7 @@ def export_payload(vault, data):
         row["owner"] = list(it.get("owner") or [])  # D-549：一律清單，不進指紋
         row["checklist"] = public_checklist(it)  # D-552：一律清單、有效狀態、不列拿掉的，不進指紋
         row["tags"] = list(it.get("tags") or [])  # D-553：一律清單、註記沒有是 null，都不進指紋
+        row["whose"] = _export_whose(it.get("whose"), multi)  # D-572：全隊、單人是 null，私人的是名字清單；不進指紋
         row["fp"] = item_fp(it)
         row["docs"] = export_docs(it, by_id, groups)  # D-565：一律清單，不進指紋；#88 多 related
         fields = public_fields(it)  # #88（D-566）：都不進指紋

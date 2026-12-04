@@ -817,14 +817,14 @@ def downgrade(vault, conversation=False):
 
 # ---------- 新對話開場的轉格式（--finish） ----------
 
-def _run_init(vault):
-    """補骨架（kb init 同一支，只補缺的）。"""
+def _run_init(vault, turn_id=None):
+    """補骨架（kb init 同一支，只補缺的）；turn_id 給 .gitignore 補行備份用（#91）。"""
     import argparse
     import contextlib
     import io
     from kb import init
     with contextlib.redirect_stdout(io.StringIO()):
-        init.run(argparse.Namespace(path=str(vault), check=False, json=False))
+        init.run(argparse.Namespace(path=str(vault), check=False, json=False, turn_id=turn_id))
 
 
 _INDEX_TARGET = re.compile(r"\]\(([^)]*)")
@@ -951,7 +951,7 @@ def finish(vault, turn_id):
         if k != "downgrade":
             mig = migrate.apply(vault, turn_id)  # 先於 kb init：init 自己也會升設定檔 schema，但不備進回合（驗收 8 要退得回）
             had = {rel for rel in skeleton.files() if (Path(vault) / rel).exists()}
-            _run_init(vault)
+            _run_init(vault, turn_id)
             _relink(vault, turn_id)
             sk = skeleton.reconcile(vault, turn_id, from_version=cur)
             old_area = _old_area(vault, cur)  # init 之後：系統/ 已在

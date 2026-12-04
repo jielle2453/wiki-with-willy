@@ -28,6 +28,7 @@ from kb.inventory_cli import NOT_IN_VAULT, find_vault
 
 CLI_LOCK_TIMEOUT = 30
 LOCK_BUSY = "等不到鎖，沒有寫入"
+ALL_ONLY_STDOUT = "--all 只能跟 --stdout 一起用"
 CHANGED = [{"path": agenda.AGENDA_POSIX, "action": "modify"}, {"path": agenda.MD_POSIX, "action": "modify"}]
 CHECK_HELP = "子項目：一件日程底下的幾個步驟，各自可勾；全勾完不會自動標完成"
 SETTLED = "（兩邊不一樣那處已照這次的定下來）"
@@ -137,6 +138,7 @@ def add_arguments(sub):
     mode.add_argument("--off", action="store_true", help="不再匯出（已經匯出的檔不刪）")
     mode.add_argument("--status", action="store_true", help="印設定的資料夾與上次匯出的結果")
     mode.add_argument("--stdout", action="store_true", help="把匯出內容印出來，不寫檔、不用先設資料夾")
+    ex.add_argument("--all", dest="everyone", action="store_true", help="跟 --stdout 一起用：連別人的私人件都印（給對接程式）")
     ck = subs.add_parser("check", help="子項目", description=CHECK_HELP)
     cks = ck.add_subparsers(dest="check_command", metavar="<動作>", required=True)
     ck_parsers = []
@@ -751,10 +753,10 @@ def _export_out(as_json, got):
     return 0
 
 
-def _export_stdout(vault):
+def _export_stdout(vault, everyone=False):
     """D-568：印匯出檔那份內容。先組好整串才寫出（不印半份）；位元組直接寫，不看主控台的編碼。對知識庫只讀。"""
     try:
-        text = json.dumps(agenda.export_payload(vault, agenda.load(vault)), ensure_ascii=False, allow_nan=False) + "\n"
+        text = json.dumps(agenda.export_payload(vault, agenda.load(vault), everyone), ensure_ascii=False, allow_nan=False) + "\n"
         data = text.encode("utf-8")
     except Exception as e:  # noqa: BLE001  任何原因組不出來都一樣：stdout 不印、exit 1
         print(f"日程匯出內容組不出來：{type(e).__name__}: {e}", file=sys.stderr)
@@ -778,8 +780,12 @@ def _export_stdout(vault):
 
 
 def _export(vault, args, as_json):
+    everyone = getattr(args, "everyone", False)
+    if everyone and not getattr(args, "stdout", False):  # D-572：匯出夾那份照舊只有她看得到的
+        _out(as_json, [ALL_ONLY_STDOUT], {"ok": False, "reason": ALL_ONLY_STDOUT})
+        return 1
     if getattr(args, "stdout", False):
-        return _export_stdout(vault)
+        return _export_stdout(vault, everyone)
     current = config.get(vault, "agenda_export_dir").strip()
     if args.status:
         state = agenda.export_state(vault)

@@ -161,6 +161,7 @@ def reconcile(vault, turn_id, from_version=None):
             settled.append(rel)
         else:
             ask.append(rel)
+    ensure_ignored(vault, turn_id)  # 先擋住、再停止追蹤（#91）
     untrack_local(vault)
     if settled:
         record(vault, settled)
@@ -184,6 +185,62 @@ def _log(vault, text):
         pass
 
 
+UNTRACKED_DIRS = (".obsidian/plugins", ".obsidian/plugins/wiki-with-willy")  # UNTRACKED 裡是資料夾的
+IGNORE_NOTE = "# wiki-with-willy 補的：這幾樣每台電腦各自一份，不同步"
+
+
+def _allowed(text):
+    """她在 .gitignore 用 ! 放行的路徑（去掉 ! 與前後 /）；untrack_local 與 ensure_ignored 共用。"""
+    return {ln.strip().lstrip("!").strip("/") for ln in text.splitlines() if ln.strip().startswith("!")}
+
+
+def _untouched(vault, rel):
+    """這個骨架檔她沒改過嗎（指紋等於紀錄，沒紀錄就對歷史任何一版）：沒改過的交給 reconcile 換新版。"""
+    cur = _sha(Path(vault) / rel)
+    rec = ((recorded(vault) or {}).get("files") or {}).get(rel)
+    return cur == rec if rec else known(rel, cur)
+
+
+def ensure_ignored(vault, turn_id=None):
+    """她的 .gitignore 沒擋住的 UNTRACKED 項目補在檔尾（#91，D-570）：她放行的不補、已擋住的不補（資料夾用夾底下一個檔比）、
+    原本的位元組不動（換行、BOM 跟著她的檔）、重跑不重複。.gitignore 不在不建（骨架對帳會建完整的）。
+    寫前備進回合：沒給 turn_id 就用 turn.current（kb init 單跑），只在真的要補時才開；備不了就不寫。
+    不改 skeleton.json 的指紋（她的檔照舊算改過，那一問照舊）。出錯記 log、不擋升級。回補了的行（不含註解行）。"""
+    try:
+        from kb._lib.refresh import _ignored_by, _rules
+        gi = Path(vault) / ".gitignore"
+        if not gi.is_file() or _untouched(vault, ".gitignore"):  # 沒改過：先補會讓對帳當成她改過（review B1）
+            return []
+        data = gi.read_bytes()
+        text = data.decode("utf-8-sig", errors="replace")
+        allowed, rules, add = _allowed(text), _rules(text), []
+        let = [(False, d, rx) for neg, d, rx in rules if neg]  # 她的 ! 規則（含萬用字元）
+        for rel in sorted(UNTRACKED, key=lambda r: r.count("/")):  # 上層的夾先補，底下的就算擋住了
+            is_dir = rel in UNTRACKED_DIRS
+            probe = rel + "/manifest.json" if is_dir else rel
+            if (rel in allowed or _ignored_by(let, probe) or _ignored_by(rules, probe)
+                    or (is_dir and any(a.startswith(rel + "/") for a in allowed))):  # 擋上層夾會讓她放行的底下失效
+                continue
+            line = rel + "/" if is_dir else rel
+            add.append(line)
+            rules += _rules(line)
+        if not add:
+            return []
+        nl = "\r\n" if b"\r\n" in data else "\n"
+        lines = ([] if IGNORE_NOTE in text else [IGNORE_NOTE]) + add
+        tail = ("" if not data or data.endswith(b"\n") else nl) + nl.join(lines) + nl
+        if turn_id is None:
+            from kb._lib import turn
+            turn_id = turn.current(vault)["turn"]
+        _backup(vault, ".gitignore", turn_id)
+        from kb._lib.refresh import _write_bytes
+        _write_bytes(gi, data + tail.encode("utf-8"))
+        return add
+    except Exception as e:  # noqa: BLE001
+        _log(vault, f"忽略清單沒能補上不同步的項目：{type(e).__name__}: {e}")
+        return []
+
+
 def untrack_local(vault):
     """UNTRACKED 列的（不再進 git 的渲染頁、每台各記的檔）還在 git 裡的不再追蹤，只動 index、檔留在這台、不 commit；
     她在 .gitignore 用 ! 放行的不動。知識庫是上層 repo 的子夾也做（#89 裁定 1）。別台 pull 後被刪的由 refresh 重畫、寫回、補放。
@@ -193,8 +250,7 @@ def untrack_local(vault):
         if git.outer_repo(vault) is None:
             return
         gi = Path(vault) / ".gitignore"  # 記事本存的帶 BOM、舊的中文註解不是 UTF-8：規則照讀（同 refresh.own_ignored）
-        ignore = gi.read_text(encoding="utf-8-sig", errors="replace") if gi.is_file() else ""
-        allowed = {ln.strip().lstrip("!").strip("/") for ln in ignore.splitlines() if ln.strip().startswith("!")}
+        allowed = _allowed(gi.read_text(encoding="utf-8-sig", errors="replace") if gi.is_file() else "")
         rels = [r for r in UNTRACKED if r not in allowed]
         if rels and not git.untrack(vault, rels):
             raise OSError("git rm --cached 失敗")

@@ -321,5 +321,12 @@
     ".gitignore": "b07cbf0ad484c62ba3b3879f2fe45e8631ce1bfe0df45ab09d785ab16944dfb1",
     "AGENTS.md": "e46abc35318e22123f472d5ecc970284c4e8af12e5f6fa64d8cda344ea8f67bb",
     "CLAUDE.md": "c3d751c81fc762a9f7887ece6c4e1bc7f7944eac20142d3ea2f30c3c3c5c8232"
+  },
+  "0.53.0": {
+    ".claude/settings.json": "5c1d27bb8e3d90cd39c6fc8e0431cb6a8657b182720060649a1f821eebb18e85",
+    ".gitattributes": "705fd4d6451a31d36b3df7de96f83f30ac976c9b4a6d1e51671d8e2f33e2d0da",
+    ".gitignore": "b07cbf0ad484c62ba3b3879f2fe45e8631ce1bfe0df45ab09d785ab16944dfb1",
+    "AGENTS.md": "e46abc35318e22123f472d5ecc970284c4e8af12e5f6fa64d8cda344ea8f67bb",
+    "CLAUDE.md": "c3d751c81fc762a9f7887ece6c4e1bc7f7944eac20142d3ea2f30c3c3c5c8232"
   }
 }

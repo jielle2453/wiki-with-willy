@@ -212,6 +212,7 @@ def run(args):
     placed_outer, outer_notes = obsidian.place_outer(p)
     notes += outer_notes
     # 每台各記的版本戳（#89，D-567）：已收進 git 的停止追蹤，只動 index、不 commit；上層 repo 只動 willy 的外掛夾。出錯只記 log
+    ignore_added = skeleton.ensure_ignored(p, getattr(args, "turn_id", None))  # 先擋住、再停止追蹤（#91）
     skeleton.untrack_local(p)
     skeleton.untrack_outer(p)
     try:  # 知識庫編號（密碼與守門）：缺的才補、不算骨架項目、不備進回合；壞檔不覆寫
@@ -245,7 +246,7 @@ def run(args):
         journal_cli.record_program_or_warn(p, note, changed, "init", journal_cli.in_conversation(p))
     if as_json:
         print(json.dumps({"vault": str(p), "created": created, "existing": existing, "profile_upgrade": profile_state,
-                          "obsidian": placed}, ensure_ascii=False))
+                          "obsidian": placed, "ignore_added": ignore_added}, ensure_ascii=False))
     elif not existed:
         print(f"已建立知識庫 {p}：建了 {len(created)} 項")
     elif created:

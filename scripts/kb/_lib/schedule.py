@@ -60,7 +60,7 @@ XML = """<?xml version="1.0" encoding="UTF-16"?>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>false</StartWhenAvailable>
     <ExecutionTimeLimit>{limit}</ExecutionTimeLimit>
-    <Enabled>true</Enabled>
+    <Enabled>{enabled}</Enabled>
   </Settings>
   <Actions Context="Author">
     <Exec><Command>{command}</Command><Arguments>{arguments}</Arguments></Exec>
@@ -77,13 +77,21 @@ class Skipped(Exception):
     """設了 NO_SCHEDULE_ENV：不叫 schtasks。"""
 
 
-def _schtasks(argv):
+LIST_TIMEOUT = 60  # 秒，kb schedule list／prune 的每次 schtasks：電腦忙時才會有人跑它（裁定 9-6：這台忙時 30 秒不夠）
+TIMEOUT_TEXT = "這台的排程查太久（超過 {n} 秒）沒回，電腦忙的時候再試一次"
+_listing = False  # list_tasks 執行中：NO_SCHEDULE 只擋建、改、刪，唯讀的 /query 照叫（裁定 9-6）
+
+
+def _schtasks(argv, timeout=None):
     """跑 schtasks，回 (exit code, 輸出文字)。輸出是系統碼頁（實測 /query /xml 也是）。測試換掉它。
     設了 NO_SCHEDULE_ENV 丟 Skipped、不叫（裁定 11）。"""
-    if os.environ.get(NO_SCHEDULE_ENV):
+    if os.environ.get(NO_SCHEDULE_ENV) and not (_listing and argv[1:2] == ["/query"]):
         raise Skipped()
-    r = subprocess.run(argv, capture_output=True, timeout=SCHTASKS_TIMEOUT,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        r = subprocess.run(argv, capture_output=True, timeout=timeout or SCHTASKS_TIMEOUT,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        raise Failed(TIMEOUT_TEXT.format(n=timeout or SCHTASKS_TIMEOUT)) from None  # 不回 argv（裁定 9-6）
     return r.returncode, (r.stdout or b"").decode("mbcs", "replace") + (r.stderr or b"").decode("mbcs", "replace")
 
 
@@ -98,22 +106,50 @@ def _pythonw():
     return str(p) if p.is_file() else None
 
 
+def _path_key(vault):
+    return os.path.normcase(os.path.abspath(str(vault))).rstrip("\\/")
+
+
 def task_name(vault):
+    """照知識庫所在的路徑取名：複製出來的庫跟原庫各有各的排程（裁定 9-7；原本用知識庫編號，複本會共用）。"""
+    import hashlib
+    return TASK_PREFIX + hashlib.sha1(_path_key(vault).encode("utf-8")).hexdigest()[:8]
+
+
+def legacy_task_name(vault):
+    """0.51 以前照知識庫編號取的名字（升級時照路徑對應過來）。"""
     from kb._lib import vault as vault_lib
     vid = vault_lib.ensure_vault_id(vault)
     return TASK_PREFIX + vid.removeprefix("kb-")[:8]
+
+
+def _legacy_of(vault, name, legacy):
+    """舊名的排程指向這個庫：回它啟用沒有（新名照這個狀態建，建好才刪舊的，review 9r-M2）；舊名不在或指向別的庫回 None（那是別的庫的，不碰）。"""
+    if legacy == name:
+        return None
+    old = _query(legacy)
+    if old is None:
+        return None
+    arg = _vault_arg(old)
+    if not arg or _path_key(arg) != _path_key(vault):
+        return None
+    return _settings_enabled(old)
 
 
 def web_task_name(vault):
     return WEB_PREFIX + task_name(vault).removeprefix(TASK_PREFIX)
 
 
-def _exp(vault, minutes, name, argv, limit, description):
+def legacy_web_task_name(vault):
+    return WEB_PREFIX + legacy_task_name(vault).removeprefix(TASK_PREFIX)
+
+
+def _exp(vault, minutes, name, argv, limit, description, root=None):
     from kb._lib import paths
     pyw = _pythonw()
     if not pyw:
         raise Failed(f"{Path(sys.executable).parent} 找不到 pythonw.exe")
-    kb = paths.plugin_root() / "scripts" / "kb.py"
+    kb = Path(root or paths.plugin_root()) / "scripts" / "kb.py"
     vault = str(Path(vault))
     # list2cmdline 照 Windows 的引號、反斜線規則（裁定 14：手寫 "D:\" 會吞掉後面的參數）
     args = subprocess.list2cmdline([str(kb)] + argv + ["--vault", vault, "--task", name])
@@ -121,10 +157,10 @@ def _exp(vault, minutes, name, argv, limit, description):
             "description": description.format(minutes=minutes)}
 
 
-def expected(vault, minutes, name):
+def expected(vault, minutes, name, root=None):
     """這台現在該有的指令與間隔。指令帶 --task 自己的名稱：庫刪了背景照它刪掉自己（裁定 12a）；不設起始夾，
     整條路照 --vault 找庫（裁定 33）。pythonw 找不到丟 Failed。"""
-    return _exp(vault, minutes, name, ["changes", "--background"], BACKGROUND_LIMIT, BACKGROUND_DESCRIPTION)
+    return _exp(vault, minutes, name, ["changes", "--background"], BACKGROUND_LIMIT, BACKGROUND_DESCRIPTION, root)
 
 
 def web_expected(vault, name):
@@ -144,10 +180,11 @@ def _same(xml, exp):
                 ("ExecutionTimeLimit", "limit")))
 
 
-def _xml(exp):
+def _xml(exp, enabled=True):
     user = (os.environ.get("USERDOMAIN", "") + "\\" if os.environ.get("USERDOMAIN") else "") + getpass.getuser()
     return XML.format(description=escape(exp["description"]), limit=exp["limit"], start=datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), interval=exp["interval"],
-                      user=escape(user), command=escape(exp["command"]), arguments=escape(exp["arguments"], _QUOT_REV))
+                      user=escape(user), command=escape(exp["command"]), arguments=escape(exp["arguments"], _QUOT_REV),
+                      enabled="true" if enabled else "false")
 
 
 def _query(name):
@@ -155,11 +192,12 @@ def _query(name):
     return out if code == 0 else None
 
 
-def _create(name, exp):
+def _create(name, exp, enabled=True):
+    """建或覆蓋；enabled False 照停用建（使用者停用的不替他打開，裁定 9-7）。"""
     fd, tmp = tempfile.mkstemp(suffix=".xml")
     os.close(fd)
     try:
-        Path(tmp).write_text(_xml(exp), encoding="utf-16")
+        Path(tmp).write_text(_xml(exp, enabled), encoding="utf-16")
         code, out = _schtasks(["schtasks", "/create", "/xml", tmp, "/tn", name, "/f"])
     finally:
         try:
@@ -170,8 +208,9 @@ def _create(name, exp):
         raise Failed(" ".join(out.split())[:120] or f"schtasks 回 {code}")
 
 
-def _delete(name):
-    code, out = _schtasks(["schtasks", "/delete", "/tn", name, "/f"])
+def _delete(name, timeout=None):
+    argv = ["schtasks", "/delete", "/tn", name, "/f"]
+    code, out = _schtasks(argv, timeout) if timeout else _schtasks(argv)
     if code != 0:
         raise Failed(" ".join(out.split())[:120] or f"schtasks 回 {code}")
 
@@ -219,26 +258,32 @@ def _resolve(vault):
     resolve_pending(vault, PENDING_KEY)
 
 
-def ensure(vault):
-    """查這台的排程在不在、對不對，不在或不對就重設。background_scan_minutes 是 0 → 有就刪。"""
+def ensure(vault, root=None):
+    """查這台的排程在不在、對不對，不在或不對就重設。background_scan_minutes 是 0 → 有就刪。
+    root：指令用哪一版的安裝夾（背景小修換好後，還在跑的是舊版，用新版的夾；B-698 裁定 1）；沒給用這一版。"""
     if not WINDOWS:
         return "unsupported"
     try:
         from kb._lib import config
         minutes = config.get(vault, "background_scan_minutes")
         name = task_name(vault)
+        legacy = legacy_task_name(vault)
+        moved = _legacy_of(vault, name, legacy)
         current = _query(name)
         if minutes <= 0:
             if current is not None:
                 _delete(name)
             got = "off"
         else:
-            exp = expected(vault, minutes, name)
+            exp = expected(vault, minutes, name, root)
+            enabled = _settings_enabled(current) if current is not None else moved is not False
             if current is not None and _same(current, exp):
                 got = "ok"
             else:
-                _create(name, exp)
-                got = "updated" if current is not None else "created"
+                _create(name, exp, enabled)
+                got = "updated" if current is not None or moved is not None else "created"
+        if moved is not None:
+            _delete(legacy)  # 新的建好才刪舊的（review 9r-M2）
     except Skipped:
         return "unsupported"
     except Exception as e:  # noqa: BLE001
@@ -264,6 +309,8 @@ def ensure_web(vault):
         return "unsupported"
     try:
         name = web_task_name(vault)
+        legacy = legacy_web_task_name(vault)
+        moved = _legacy_of(vault, name, legacy)
         current = _query(name)
         if not _web_on(vault):
             if current is not None:
@@ -271,11 +318,14 @@ def ensure_web(vault):
             got = "off"
         else:
             exp = web_expected(vault, name)
+            enabled = _settings_enabled(current) if current is not None else moved is not False
             if current is not None and _same(current, exp):
                 got = "ok"
             else:
-                _create(name, exp)
-                got = "updated" if current is not None else "created"
+                _create(name, exp, enabled)
+                got = "updated" if current is not None or moved is not None else "created"
+        if moved is not None:
+            _delete(legacy)  # 新的建好才刪舊的（review 9r-M2）
     except Skipped:
         return "unsupported"
     except Exception as e:  # noqa: BLE001
@@ -300,7 +350,7 @@ def web_task_state(vault):
         current = _query(name)
     except Skipped:
         return "unsupported"
-    except (OSError, subprocess.SubprocessError):
+    except (Failed, OSError, subprocess.SubprocessError):
         return "missing"
     if current is None:
         return "missing"
@@ -308,3 +358,144 @@ def web_task_state(vault):
         return "ok" if _same(current, web_expected(vault, name)) else "stale"
     except Failed:
         return "stale"
+
+
+# ---------- 看這台有哪些排程（kb schedule list／prune，B-698 第 5 節） ----------
+
+ROOT_PREFIX = "\\" + FOLDER + "\\"
+
+
+def _settings_enabled(xml):
+    """<Settings> 裡的 Enabled（停用工作改的是這個；觸發條件也各有一個 Enabled）。"""
+    m = re.search(r"<Settings>(.*?)</Settings>", xml or "", re.S)
+    return (_field(m.group(1), "Enabled") or "true").lower() != "false" if m else True
+
+
+def _argv(arguments):
+    """照 Windows 的規則拆排程的參數（跟 list2cmdline 相反）。"""
+    if WINDOWS:
+        import ctypes
+        from ctypes import wintypes
+        f = ctypes.windll.shell32.CommandLineToArgvW
+        f.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+        f.restype = ctypes.POINTER(wintypes.LPWSTR)
+        n = ctypes.c_int()
+        p = f("x " + arguments, ctypes.byref(n))
+        try:
+            return [p[i] for i in range(1, n.value)]
+        finally:
+            ctypes.windll.kernel32.LocalFree(p)
+    import shlex
+    return shlex.split(arguments)
+
+
+def _vault_arg(xml):
+    args = _field(xml, "Arguments") or ""
+    try:
+        argv = _argv(args)
+    except (ValueError, OSError):
+        return None
+    return argv[argv.index("--vault") + 1] if "--vault" in argv[:-1] else None
+
+
+def is_vault(path):
+    """這個夾本身是知識庫（標記跟守門的 find_vault 一樣，但不往上找）。"""
+    p = Path(path)
+    if (p / ".system" / "sources.json").is_file():
+        return True
+    d = p / ".system" / "streams" / "sources"
+    return d.is_dir() and any(d.glob("*.jsonl"))
+
+
+def _names():
+    import csv
+    code, out = _schtasks(["schtasks", "/query", "/fo", "csv", "/nh"], LIST_TIMEOUT)
+    if code != 0:
+        raise Failed(" ".join(out.split())[:120] or f"schtasks 回 {code}")
+    seen = []
+    for row in csv.reader(out.splitlines()):
+        if row and row[0].startswith(ROOT_PREFIX) and row[0] not in seen:
+            seen.append(row[0])
+    return seen
+
+
+def _last_run(name):
+    """(上次執行時間, 上次結果)：/query /v /fo csv 的第 6、7 欄（欄名照系統語言，欄位順序固定）。"""
+    import csv
+    code, out = _schtasks(["schtasks", "/query", "/tn", name, "/fo", "csv", "/v", "/nh"], LIST_TIMEOUT)
+    rows = [r for r in csv.reader(out.splitlines()) if len(r) > 6] if code == 0 else []
+    return (rows[0][5], rows[0][6]) if rows else (None, None)
+
+
+def list_tasks():
+    """這台 wiki-with-willy 資料夾底下的所有排程：name、kind（changes｜web｜other）、enabled、vault（--vault 參數）、
+    exists（那個夾在不在）、is_vault、last_run、last_result。不是 Windows 回 []；設了 NO_SCHEDULE_ENV 照列（只讀，裁定 9-6）。"""
+    global _listing
+    if not WINDOWS:
+        return []
+    _listing = True
+    try:
+        return _list_tasks()
+    finally:
+        _listing = False
+
+
+def _list_tasks():
+    out = []
+    for name in _names():
+        short = name.lstrip("\\")
+        code, xml = _schtasks(["schtasks", "/query", "/tn", name, "/xml"], LIST_TIMEOUT)
+        xml = xml if code == 0 else ""
+        vault = _vault_arg(xml)
+        last_run, last_result = _last_run(name)
+        out.append({"name": short,
+                    "kind": "changes" if short.startswith(TASK_PREFIX) else "web" if short.startswith(WEB_PREFIX) else "other",
+                    "enabled": _settings_enabled(xml), "vault": vault,
+                    "exists": bool(vault) and Path(vault).is_dir(),
+                    "drive": bool(vault) and Path(Path(vault).anchor or vault).exists(), "is_vault": bool(vault) and is_vault(vault),
+                    "last_run": last_run, "last_result": last_result})
+    return out
+
+
+def _under(path, folder):
+    def norm(p):
+        return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
+    p, f = norm(path), norm(folder)
+    return p == f or p.startswith(f + os.sep)
+
+
+def prune_targets(tasks, under=None):
+    """要刪的：指向的夾不在或不是知識庫；給 under 再加上路徑在那個夾底下的。只看 wiki-with-willy 資料夾底下的（list_tasks 已經只列這些）。"""
+    # 讀不到 --vault 的不刪（可能只是一時查不到）；磁碟代號本身不在（外接碟、NAS 沒接）的不算「夾不在」
+    return [t for t in tasks if t["name"].startswith(FOLDER + "\\") and t["vault"] and t.get("drive", True)
+            and (not t["is_vault"] or (under and _under(t["vault"], under)))]
+
+
+def prune(targets):
+    """刪 targets 這些排程；回 (刪掉的名稱, [(名稱, 原因)])。"""
+    done, failed = [], []
+    for t in targets:
+        try:
+            _delete(t["name"], LIST_TIMEOUT)
+            done.append(t["name"])
+        except Skipped:
+            failed.append((t["name"], "設了不碰排程的環境變數，沒刪"))
+        except (Failed, OSError, subprocess.SubprocessError) as e:
+            failed.append((t["name"], str(e.args[0] if e.args else e)[:120]))
+    return done, failed
+
+
+def points_elsewhere(vault):
+    """kb lint 用：本庫的背景比對排程指向的不是本庫（例如複製出來的庫帶著舊的知識庫編號）就回它指向的路徑；
+    沒有排程、指向本庫、不是 Windows、測試環境回 None。"""
+    if not WINDOWS:
+        return None
+    try:
+        xml = _query(task_name(vault))
+    except (Skipped, Failed, OSError, subprocess.SubprocessError):
+        return None
+    target = _vault_arg(xml) if xml else None
+    if not target:
+        return None
+    same = os.path.normcase(os.path.realpath(target)) == os.path.normcase(os.path.realpath(str(vault)))
+    return None if same else target

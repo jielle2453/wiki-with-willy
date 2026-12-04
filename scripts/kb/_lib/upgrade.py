@@ -1042,7 +1042,30 @@ def _auto_patch(vault, latest, source):
         return {}
     except UpdateError as e:
         return {"error": str(e)}
+    _reset_schedule(vault, _installed_root(identity))
     return {"auto_patched": latest}
+
+
+def _installed_root(identity):
+    """installed_plugins.json 同一筆的 installPath（換好的新版安裝夾）；沒有 scripts/kb.py 回 None。"""
+    for rec in (_read_installed() or {}).get(f"{PLUGIN_NAME}@{identity['market']}") or []:
+        if (isinstance(rec, dict) and rec.get("scope") == identity["scope"]
+                and rec.get("projectPath") == identity.get("project") and rec.get("installPath")):
+            root = Path(rec["installPath"])
+            return root if (root / "scripts" / "kb.py").is_file() else None
+    return None
+
+
+def _reset_schedule(vault, root):
+    """小修換好：背景比對的排程改指新版的安裝夾（還在跑的是舊版；B-698 裁定 1）。回傳值不影響、出錯只記 log。"""
+    if root is None:  # 找不到新版的 kb.py：不重設（照舊指舊版，下次開對話 line_schedule 會改）
+        return
+    try:
+        from kb._lib import schedule
+        schedule.ensure(vault, root=root)
+    except Exception as e:  # noqa: BLE001
+        from kb._lib import ledger
+        ledger.log_error(vault, f"小修後重設排程出錯：{type(e).__name__}: {e}", source="schedule")
 
 
 # ---------- 開場（hooks/session.py 叫） ----------

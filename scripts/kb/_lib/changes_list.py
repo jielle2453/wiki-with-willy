@@ -167,6 +167,118 @@ def release(vault):
         pass
 
 
+# 整台的位子（B-698、D-573）：一台電腦同時最多 SLOTS 個背景比對；拿不到等下一輪。放在這台的暫存夾，每個位子一個檔，
+# 內容「pid 開始時間」；pid 不在了或超過 LOCK_STALE 沒更新的位子當作沒人（拿到的人每 SLOT_BEAT 秒更新一次修改時間）。
+SLOTS = 2
+SLOT_NAME = "wiki-with-willy-changes-slot-{n}.lock"
+SLOT_DIR_ENV = "WIKI_WITH_WILLY_SLOT_DIR"  # 測試套件指到自己的暫存夾（tests/__init__.py），不跟這台真的背景比對搶位子
+SLOT_BEAT = 60
+BACKGROUND_SECONDS = 30 * 60  # 冷讀以外，一次背景比對最多跑這麼久（D-573）
+
+
+def slot_dir():
+    return Path(os.environ.get(SLOT_DIR_ENV) or tempfile.gettempdir())
+
+
+def _alive(pid):
+    """這個 pid 的行程還在嗎；判不出來當還在（寧可等下一輪）。Windows 不用 os.kill：signal 0 在 Windows 會結束那個行程。"""
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ctypes.get_last_error() != 87  # 87 參數錯：沒有這個 pid；拒絕存取等其他錯當還在
+    try:
+        code = wintypes.DWORD()
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return True
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(h)
+
+
+def _slot_free(p):
+    """位子檔在但沒人用了：pid 不在、或太久沒更新。讀不到（剛建好還沒寫完、防毒佔著）當有人。"""
+    try:
+        if time.time() - p.stat().st_mtime >= LOCK_STALE:
+            return True
+        pid = int(p.read_text(encoding="utf-8").split()[0])
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
+    return not _alive(pid)
+
+
+def take_slot():
+    """拿整台的一個位子：拿到回位子檔路徑，滿了回 None。"""
+    d = slot_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    for n in range(SLOTS):
+        p = d / SLOT_NAME.format(n=n)
+        for _ in range(2):
+            try:
+                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                if not _slot_free(p):
+                    break
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    break
+                continue
+            try:
+                os.write(fd, f"{os.getpid()} {datetime.now().isoformat(timespec='seconds')}".encode())
+            finally:
+                os.close(fd)
+            return p
+    return None
+
+
+def beat_lock(vault):
+    try:
+        os.utime(Path(vault) / LOCK_REL)
+    except OSError:
+        pass
+
+
+def beat_slot(p):
+    try:
+        os.utime(p)
+    except OSError:
+        pass
+
+
+def release_slot(p):
+    """只放自己的位子（被當成沒人、別人拿走了就不動）。"""
+    try:
+        if p.read_text(encoding="utf-8").split()[0] == str(os.getpid()):
+            p.unlink()
+    except (OSError, IndexError):
+        pass
+
+
+def cold(vault):
+    """第一次冷讀：這個庫還沒有清單（D-573：冷讀不設時間上限）。"""
+    return not path(vault).exists()
+
+
 def _newest_mtime(paths):
     best = 0.0
     for p in paths:

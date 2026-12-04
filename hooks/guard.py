@@ -5,7 +5,7 @@
 事務層：檔案工具寫 Z1／Z4／Z5（與 BACKUP_ZONES 其他區；Z13 skill 夾 willy 不管、不備份，D-538）放行後先 kb._lib.turn.before_write 備份；大改動（big_change）或備份失敗（backup_failed）改印 deny。
 子代理（card-maker，D-195）：payload 帶 agent_id、batches.json 的 agents 有它 → 檔案工具寫入的備份與大改動計數算它記的回合；
 放行的單一 kb 呼叫回 allow 加 updatedInput（整個 tool_input 照抄、只換 command：kb.py 路徑後面插 --turn <回合> --agent <id>）。
-主對話、沒記過的子代理照舊；kb.guard 的判斷不改，插的值照 plan.shell_arg 加引號，給不出就不改寫。
+主對話、沒記過的子代理照舊；kb.guard 的判斷不改，插的值照 shellarg.shell_arg 加引號，給不出就不改寫。
 card-maker 第一輪修：記過的子代理只准白名單裡的 kb 子命令（AGENT_ALLOW；convert 不收 --password／--saved／--explicit，entity tag 不收 --said／--from-card），
 也不准讀 .system/unlock.json 與 .system/temp 的密碼檔暫存，其餘 deny「製卡助手不能做這件事」（S3）；指令自己帶了
 --turn／--agent／--session 的（子代理在哪都算，主對話看子命令前的）deny，不改寫（S4）；主對話（沒有 agent_id）的每個單一 kb 呼叫
@@ -32,10 +32,60 @@ for _stream in (sys.stdout, sys.stderr):
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
 sys.path.insert(0, HERE)
-try:
-    import _codex  # noqa: E402  Codex 轉接
-except BaseException:  # noqa: BLE001  轉接載不進來：main 照守門出錯處理（知識庫裡 deny），不讓 Codex 因 hook 起不來而放行（review 6）
-    _codex = None
+_codex = None  # Codex 轉接：Codex 的 payload 才載（_load_codex）；輕判斷之前不載任何 kb 模組（B-698、D-573）
+
+# 輕判斷（D-573）：跟 kb.guard.find_vault 認知識庫的標記一致（test_hooks_guard_light 守著），只用標準函式庫
+SOURCES_REL = (".system", "sources.json")  # 同 kb._lib.sources.SOURCES_REL
+SOURCES_STREAM = (".system", "streams", "sources")  # 同 streams.stream_dir(…, "sources")；有 *.jsonl 才算（streams.exists）
+SHELL_LIKE = ("Bash", "PowerShell", "Monitor")
+KB_NAME = "kb.py"  # 同 kb.guard 判 kb 呼叫時看的 cmdparse.KB_SCRIPT 檔名
+
+
+def _load_codex():
+    global _codex
+    if _codex is None:
+        try:
+            import _codex as mod  # noqa: E402
+        except BaseException:  # noqa: BLE001  轉接載不進來：main 照守門出錯處理（知識庫裡 deny），不讓 Codex 因 hook 起不來而放行（review 6）
+            return None
+        _codex = mod
+    return _codex
+
+
+def _marked(d):
+    if os.path.isfile(os.path.join(d, *SOURCES_REL)):
+        return True
+    s = os.path.join(d, *SOURCES_STREAM)
+    return os.path.isdir(s) and any(n.endswith(".jsonl") for n in os.listdir(s))
+
+
+def related(payload):
+    """這次跟知識庫有沒有關係：沒關係（不在知識庫裡、殼指令沒有 kb.py）時整套判斷的結果一定是不表態，就不必載整套。
+    Codex、cwd 不是存在的絕對路徑、讀不到、任何例外都當成有關係（寧可慢，不放過）。"""
+    try:
+        if "turn_id" in payload:
+            return True
+        tool = str(payload.get("tool_name", "") or "")
+        if tool in SHELL_LIKE:
+            command = (payload.get("tool_input") or {}).get("command")
+            if command is not None and not isinstance(command, str):
+                return True
+            if KB_NAME in (command or "").casefold():
+                return True
+        cwd = payload.get("cwd") or os.getcwd()
+        if not isinstance(cwd, str) or not os.path.isabs(cwd) or cwd.startswith(("/", "\\")) or not os.path.isdir(cwd):
+            return True  # Git Bash 的 /c/…、磁碟相對、不存在：交給整套的 normalize
+        seen = set()
+        for start in (os.path.abspath(cwd), os.path.realpath(cwd)):  # 整套走 realpath（junction、8.3）；兩種都看，多看不放寬
+            d = start
+            while d not in seen:
+                seen.add(d)
+                if _marked(d):
+                    return True
+                d = os.path.dirname(d)
+        return False
+    except BaseException:  # noqa: BLE001
+        return True
 
 FILE_TOOLS = ("Read", "Glob", "Grep", "Edit", "Write", "MultiEdit", "NotebookEdit")
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -74,10 +124,12 @@ def main():
         tool = str(payload.get("tool_name", "") or "") if isinstance(payload, dict) else ""
         if not isinstance(payload, dict):
             raise ValueError(f"payload 不是物件：{type(payload).__name__}")
+        if not related(payload):
+            return  # 跟知識庫沒關係：整套判下來也是不表態（D-573），不載整套
         if "turn_id" not in payload:  # Claude 的 payload 不靠 _codex（#56 review 1：轉接壞了 Claude 版照舊）；同 _codex.is_codex
             # Monitor 跑的是殼的指令：整套照 Bash 判（資安二 B12）；updatedInput 照抄 Monitor 自己的欄位
             decision, reason, updated, _vault = _judge(payload, "Bash" if tool == "Monitor" else tool)
-        elif _codex is None:
+        elif _load_codex() is None:
             raise ImportError("hooks/_codex.py 載不進來")
         else:
             decision, reason, updated = _codex_main(payload, tool)
@@ -406,7 +458,7 @@ def _secret_target(payload, tool, vault):
 def with_flags(tool_input, *pairs, tool=None):
     """tool_input 照抄，command 在 kb.py 路徑後面插 pairs（每對 (旗標, 值)）；插不了（認不出路徑、值給不出引號）回 None，
     照原樣放行。前面有 cd <夾> 前綴（#83）時前綴逐字不動，插在其餘那段。"""
-    from kb._lib import cmdparse, plan
+    from kb._lib import cmdparse, shellarg  # 只要引號那一小塊，不載 plan 整串（B-698 第 6 節）
 
     command = tool_input.get("command")
     if not isinstance(command, str):
@@ -415,7 +467,7 @@ def with_flags(tool_input, *pairs, tool=None):
     head = command[:pre[0]] if pre is not None else ""
     command = command[len(head):]
     m = cmdparse._PYTHON.match(command)
-    values = [plan.shell_arg(v) for _f, v in pairs]
+    values = [shellarg.shell_arg(v) for _f, v in pairs]
     if m is None or any(v is None for v in values):
         return None
     at = m.end(2)

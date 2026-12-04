@@ -82,35 +82,105 @@ def _orphan(args):
     ledger.log_error(None, f"背景比對找不到知識庫 {args.vault}，{'刪了排程 ' + task if gone else '排程沒刪'}", source="scan")
 
 
+OVERTIME = "背景比對超過 {minutes} 分鐘，這次沒比完、沒寫清單，等下一輪"
+
+
+def _hard_stop(vault, slot):
+    """比對（只讀不寫）超過上限：放掉鎖與位子、記一筆、整個行程結束。測試換掉它。"""
+    try:
+        ledger.log_error(vault, OVERTIME.format(minutes=changes_list.BACKGROUND_SECONDS // 60), source="scan")
+        changes_list.release(vault)
+        changes_list.release_slot(slot)
+    finally:
+        os._exit(0)
+
+
+class _Watch:
+    """背景比對的看守（B-698、D-573）：每 SLOT_BEAT 秒更新位子；冷讀以外，比對階段（inventory.scan，只讀）超過上限
+    就 _hard_stop。比對之後的步驟由 over() 在每步之前查，超過就不寫清單。"""
+
+    def __init__(self, vault, slot, limit):
+        import threading
+        self.vault, self.slot, self.limit = vault, slot, limit
+        self.t0 = time.monotonic()
+        self.lock, self.scanning, self.done = threading.Lock(), False, threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self.done.wait(max(0.05, min(changes_list.SLOT_BEAT, self.left())) if self.scanning else changes_list.SLOT_BEAT):
+            changes_list.beat_slot(self.slot)
+            changes_list.beat_lock(self.vault)  # 庫鎖也更新：冷讀跑超過 LOCK_STALE 不會被下一輪當殘留
+            with self.lock:
+                if self.scanning and self.over():
+                    _hard_stop(self.vault, self.slot)
+                    return
+
+    def left(self):
+        return max(0.0, self.t0 + self.limit - time.monotonic()) if self.limit is not None else float("inf")
+
+    def over(self):
+        return self.limit is not None and time.monotonic() - self.t0 >= self.limit
+
+    def scan(self, flag):
+        with self.lock:
+            self.scanning = flag
+
+    def stop(self):
+        self.done.set()
+
+
 def _background(args):
-    """排程跑的：不印、exit 0；例外記 hook-errors.log（source scan）。"""
-    vault = None
+    """排程跑的：不印、exit 0；例外記 hook-errors.log（source scan）。整台最多 changes_list.SLOTS 個同時跑，拿不到位子等下一輪；
+    冷讀以外最多跑 changes_list.BACKGROUND_SECONDS 秒（B-698、D-573）。"""
+    vault = slot = None
     try:
         vault = inventory_cli.find_vault(args)
-        # --vault 本身要是庫：往上找到外層的庫不算（那是別的庫）
+        # --vault 本身要是庫：往上找到外層的庫不算（那是別的庫）；庫不見的先自刪排程，不用等位子
         if vault is None or (args.vault and Path(os.path.realpath(args.vault)) != vault):
             vault = None
             _orphan(args)
             return 0
+        slot = changes_list.take_slot()
+        if slot is None:
+            return 0
         if not changes_list.acquire(vault):
             return 0
+        watch = None
         try:
+            watch = _Watch(vault, slot, None if changes_list.cold(vault) else changes_list.BACKGROUND_SECONDS)
             from datetime import datetime
             from kb._lib import card_base, card_index, cards
             start, began = time.monotonic(), datetime.now().isoformat(timespec="seconds")
             sources = sources_lib.load(vault)
+            watch.scan(True)
             report = inventory.scan(vault, sources)
-            card_index.groups(vault)  # 順便更新卡片索引（#57，D-536 分界 (2)）；不設時限，例外記在下面那段 log
-            wip = changes_list.wip_summary(cards.wip(vault, sources))
-            card_edits = [e["path"] for e in card_base.edits(vault)["edits"]]  # 不設時限、順便補基準（裁定 19）
-            stamp = changes_list.card_base_stamp(vault)  # 補完基準之後的版本：每句開頭看它變了沒（裁定 21）
-            if not changes_list.newer_than(vault, began):  # 比的期間 AI 當場比過或套用了：這份已經舊了，等下一次
+            watch.scan(False)
+            steps = (lambda: card_index.groups(vault),  # 順便更新卡片索引（#57，D-536 分界 (2)）；例外記在下面那段 log
+                     lambda: changes_list.wip_summary(cards.wip(vault, sources)),
+                     lambda: [e["path"] for e in card_base.edits(vault)["edits"]],  # 順便補基準（裁定 19）
+                     lambda: changes_list.card_base_stamp(vault))  # 補完基準之後的版本：每句開頭看它變了沒（裁定 21）
+            got = []
+            for step in steps:
+                if watch.over():
+                    ledger.log_error(vault, OVERTIME.format(minutes=changes_list.BACKGROUND_SECONDS // 60), source="scan")
+                    return 0
+                got.append(step())
+            _groups, wip, card_edits, stamp = got
+            if watch.over():
+                ledger.log_error(vault, OVERTIME.format(minutes=changes_list.BACKGROUND_SECONDS // 60), source="scan")
+            elif not changes_list.newer_than(vault, began):  # 比的期間 AI 當場比過或套用了：這份已經舊了，等下一次
                 changes_list.write(vault, report, "background", time.monotonic() - start, wip, changes_list.cards_mtime(vault),
                                    card_edits, stamp)
         finally:
+            if watch is not None:
+                watch.stop()
             changes_list.release(vault)
     except Exception as e:  # noqa: BLE001  背景跑的，沒人看得到輸出
         ledger.log_error(vault, f"背景比對沒跑完：{type(e).__name__}: {str(e)[:200]}", source="scan")
+    finally:
+        if slot is not None:
+            changes_list.release_slot(slot)
     return 0
 
 

@@ -75,7 +75,7 @@ _MODE_STR = r"['\"][rb]*[wax+][bt+]*(?:[:|][\w.-]*)?['\"]"
 # 守門補洞 #25：mode= 與 .open( 收 r+b、rb+（[rb]* 開頭），整個字串都是模式才算（_MODE_STR，可帶 :gz、:UTF-8 這類後綴，裁定 3：
 # .open('raw/…')、.Open('a.docx') 的路徑不是模式）；os.open 帶 O_WRONLY／O_RDWR／O_TRUNC。
 # WRITE_CODE 的開檔模式照原本的 [wax+] 開頭（只決定這段算不算寫；改成整串會讓 git grep "mode='rb+'" 這類讀變成寫）
-DESTRUCTIVE_CODE = re.compile(
+_DESTRUCTIVE_RE = re.compile(
     r"(open" + _OPEN_ARGS + r"|\.open\(\s*" + _MODE_STR + r"|\bmode\s*=\s*" + _MODE_STR + r"|"
     r"os\.open\((?:[^()'\"]|'[^']*'|\"[^\"]*\"|\([^()]*\))*?\bO_(?:WRONLY|RDWR|TRUNC)\b|"
     r"(?:zipfile|tarfile|io|codecs|gzip|bz2|lzma)\.\w*\(?[^)]*['\"][wax]|\bZipFile\([^)]*['\"][wax]|"
@@ -90,6 +90,56 @@ DESTRUCTIVE_CODE = re.compile(
     r"FileUtils\.(?:rm|remove|cp|copy|install))",
     re.IGNORECASE,
 )
+
+
+class _Destructive:
+    """DESTRUCTIVE_CODE：同 _DESTRUCTIVE_RE，但 `.replace(` 頂層參數兩個以上（str／bytes.replace(old, new[, count])）不算
+    （B-698 第 8 節）；一個參數（Path.replace）、數不出來（括號沒收、括號裡跨行、*args／**kw）照算。os.replace 是另一條，照算。只提供 search。"""
+    pattern = _DESTRUCTIVE_RE.pattern
+
+    def search(self, code):
+        return next(self.finditer(code), None)
+
+    def finditer(self, code):
+        """每個會寫、刪、覆蓋的呼叫（第 9 節逐個判目標用）；字串取代照上面的規則不算。"""
+        aliased = _OS_ALIAS.search(code) is not None or (".replace(" in code.lower() and _os_as_value(code))
+        for m in _DESTRUCTIVE_RE.finditer(code):
+            if m.group(0).lower() == ".replace(" and not aliased and not _FILE_RECEIVER.search(code[:m.start()]):
+                args, end = _call_args(code, m.end())  # 數參數照 file_calls 那套（_group、_split_args）
+                inner = code[m.end():end]
+                # 跨行、*args、跳脫（_split_args 不認反斜線，數出來不可信）都當數不出來
+                if (args is not None and len(args) >= 2 and "\n" not in inner and "\\" not in inner
+                        and not any(x.startswith("*") for x in args)):
+                    continue
+            yield m
+
+
+def _os_as_value(code):
+    """裁定 10-3：os（nt、posix）被當成值用（x = (os)、[os][0]、{'o': os}、f(os)），不是 os.xxx 直接取屬性。
+    Python 剖析不了的：文字找不接點的 os（import 那行不算）。"""
+    import ast
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        bare = re.sub(r"^\s*(?:import|from)\b.*$", "", code, flags=re.M)
+        return re.search(r"(?<![\w.$])(?:os|nt|posix)\b(?!\s*\.)", bare) is not None
+    parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+    return any(isinstance(n, ast.Name) and n.id in ("os", "nt", "posix") and isinstance(n.ctx, ast.Load)
+               and not isinstance(parent.get(n), ast.Attribute) for n in ast.walk(tree))
+
+
+# 第 8 節 review：os 換了名字（import os as o、o = os、from os import …）時 .replace( 一律照算；
+# 接在 (os)、PowerShell 的 $變數或 (Get-Item …)／FileInfo 這類後面的 .Replace( 是搬檔，照算
+_OS_ALIAS = re.compile(r"\bimport\s+(?:os|nt|posix)\s+as\b|\bfrom\s+(?:os|nt|posix)\s+import\b|=\s*(?:os|nt|posix)\s*(?:$|[;\n,)])",
+                       re.M)
+# 裁定 9-4：nt、posix、__import__(…)、importlib.import_module(…)、sys.modules[…]、globals()[…]、vars()、點前有空白的 os
+_FILE_RECEIVER = re.compile(r"(?:\(\s*os\s*\)|\$[\w:]+|\(\s*(?:get-item|gi|get-childitem|gci|ls|dir)\b[^()]*\)|fileinfo\b[^.]*\)|::new\([^()]*\)|"
+                            r"\b(?:os|nt|posix)\s*|__import__\s*\([^()]*\)\s*|import_module\s*\([^()]*\)\s*|"
+                            r"\bmodules\s*\[[^\]]*\]\s*|\b(?:globals|locals)\s*\(\s*\)\s*\[[^\]]*\]\s*|\bvars\s*\([^()]*\)\s*(?:\[[^\]]*\]\s*)?)\s*$",
+                            re.IGNORECASE)
+
+
+DESTRUCTIVE_CODE = _Destructive()
 # 腳本檔副檔名：直譯器、殼的第一個存在的腳本檔參數，內容當程式碼判（放寬甲 U6）
 SCRIPT_EXTS = (".py", ".js", ".mjs", ".ts", ".rb", ".pl", ".php", ".ps1", ".bat", ".cmd", ".sh", ".vbs")
 SHELL_SCRIPT_EXTS = (".ps1", ".bat", ".cmd", ".sh")  # 內容是指令，照整套判斷（遞迴）

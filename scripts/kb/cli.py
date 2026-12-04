@@ -74,6 +74,7 @@ COMMANDS = {
     "obsidian": ("kb.obsidian_cli", "Obsidian：status 裝了沒、登記了沒、外掛放了沒，open 替她把知識庫加進 Obsidian 並打開"),
     "tools": ("kb.tools_cli", "工具夾：add 登記這台的一個工具夾（在知識庫裡跑那裡的程式不檢查內容，要你按允許），remove 拿掉，list 列出"),
     "web": ("kb.web_cli", "網頁：on 打開（記連接埠、設排程），off 關掉，ensure 照開關把排程設對，status 看有沒有在跑，serve 前景跑小伺服器"),
+    "schedule": ("kb.schedule_cli", "排程：list 列這台所有 wiki-with-willy 的排程（指向哪個知識庫、在不在、上次跑），prune 刪掉指向不在或不是知識庫的；服務人員用"),
     "index": ("kb.index_cli", "卡片索引：rebuild 重建（找的結果跟卡對不上時用；平常索引自己會跟上）"),
     "find": ("kb.find_cli", "找檔：把一串字拆成實體、卡型、標籤、時間詞和字，找卡與綜合卡；只讀，不讀原檔"),
     "selftest": ("kb.selftest_cli", "自我檢查：這份外掛在這台電腦跑不跑得起來（模組、版本、每個 hook、背景升級），用暫存的小知識庫，不碰你的"),

@@ -41,6 +41,7 @@ ExportAsFixedFormat；Excel 匯出的路徑在第二個參數、python 可用 Fi
 """
 import glob as globlib
 import os
+import sys
 import re
 from collections import namedtuple
 from pathlib import Path
@@ -421,6 +422,28 @@ def _stages(command, powershell=False):
 
 
 _CD_VERBS = cmdparse._CD | {"push-location"}  # V6：Push-Location 也是 cd
+# 任何位置、任何大小寫的換目錄字（引號拿掉後看）
+_CD_ANY = re.compile(r"(?i)(?<![\w./\\-])(?:cd|chdir|pushd|popd|set-location|sl|push-location|pop-location|popl)"
+                     r"(?![\w./\\-])")
+# 裁定 14-2：只認整道指令第一段的第一個字，後面接一個目標夾，再接 && 或換行
+_CD_TARGET = r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|<>()`$"']+)"""
+_CD_FIRST = {"Bash": re.compile(rf"\A[ \t]*cd[ \t]+({_CD_TARGET})[ \t]*(?:&&|\n)"),
+             "PowerShell": re.compile(rf"(?i)\A[ \t]*(?:cd|set-location|sl)[ \t]+({_CD_TARGET})[ \t]*(?:&&|\n)")}
+# 14-3：整句有管線、子 shell、背景 &、$()、反引號就回 main
+_CD_UNSURE = re.compile(r"[(){}`|]|(?<!&)&(?!&)|\$\(")
+
+
+def _cd_unsure(command, tool):
+    """裁定 14-2、14-3：指令裡有換目錄的字，而且不是「第一段第一個字是 cd、接一個目標夾、再接 && 或換行、整句沒有
+    管線這類」：cwd 算不出來，程式碼的放寬不套（回改之前的判法）。目標夾不存在由 _analyze 讓 cwd 變成算不出來。"""
+    bare = re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", "''", command)  # 引號裡的程式碼（python -c "…"）不算
+    bare = re.sub(r"\d?>&\d|&>|\$\{[^}]*\}", " ", bare)  # 2>&1、&>、${HOME} 不是背景、不是區塊
+    words = len(_CD_ANY.findall(re.sub(r"[\"'\\]", "", command)))  # 引號拿掉看：('cd' X)、c\d、-c 裡的 chdir 都算
+    if not words:
+        return False
+    first = _CD_FIRST.get(tool, _CD_FIRST["Bash"]).match(command)
+    return not (first and words == 1 and len(_CD_ANY.findall(bare)) == 1 and not _CD_UNSURE.search(bare)
+                and not re.search(r"\$\(|`|\\['\"]", command))
 _FINDSTR_SWITCHES = re.compile(r"^/[a-zA-Z]+$")  # 裁定 16 #2：findstr 開關可併寫（/spin、/sx）
 _SINGLE_SWITCH = re.compile(r"^/[a-zA-Z]$")  # V5／X3：開關式指令或 PowerShell 的單字母 /x 是旗標
 
@@ -430,6 +453,13 @@ def _norm(tok, base):
     if base is None and not cmdparse._ABS_START.match(tok):
         return None
     return normalize(tok, base)
+
+
+def _norm_py(tok, base):
+    """程式碼裡的路徑：Python 的 open、Path 不展開 ~，開頭的 ~ 是 cwd 底下叫 ~ 的夾（裁定 16）；
+    expanduser、Path.home() 算出來的已經是家目錄，不受影響。"""
+    tok = str(tok)
+    return _norm("./" + tok if tok == "~" or tok.startswith(("~/", "~\\")) else tok, base)
 
 
 def _outside_vault(base, vault_n):
@@ -831,13 +861,16 @@ def _analyze(command, cwd, vault_n, tool="Bash", bodies=()):
         for k, (tok, quoted, glob_out, after_redirect) in enumerate(tokens):
             low = tok.lower()
             if expect_cd:
+                if tok == "-":
+                    base, expect_cd = None, False  # cd -：回上一個夾，算不出來（裁定 12-4）
+                    continue
                 if tok.startswith("-"):
                     continue
                 expect_cd = False
                 if not tok:
                     continue
-                if "$" in tok or "%" in tok:
-                    base = None  # $HOME、%USERPROFILE% 展不開：效用 cwd 推不出來（V6）
+                if "$" in tok or "%" in tok or tok in ("-", "~-", "+", "~+"):
+                    base = None  # $HOME、%USERPROFILE% 展不開、cd -（回上一個夾）：效用 cwd 推不出來（V6、裁定 12-4）
                 elif glob_out:
                     p = _norm(tok, base)
                     hits = [h for h in _expand_glob(p, hidden=True)] if p is not None else []
@@ -854,10 +887,18 @@ def _analyze(command, cwd, vault_n, tool="Bash", bodies=()):
                     base = dirs[0] if dirs else None
                 else:
                     base = _norm(tok, base)
+                    if base is not None and not os.path.isdir(base):
+                        base = None  # 裁定 13-2：條件、子 shell、管線裡的 cd，或目標夾不存在（cd 失敗）
                     uncertain = []
                     if base is not None:
                         out["cd_targets"].add(base)
                         chdirs.add(base)
+                continue
+            if low in ("popd", "pop-location", "popl"):
+                base = None  # 回夾堆疊上一個：之後的 cwd 算不出來（裁定 12-4）
+                continue
+            if low == "pushd":
+                expect_cd = True  # pushd X 照 cd X 判（登記 cd 目標）；之後 popd 才算不出來
                 continue
             if low in _CD_VERBS:
                 expect_cd = True
@@ -1572,6 +1613,7 @@ class _Ctx:
         self.powershell = tool == "PowerShell"
         self.rows = rows
         self.ask = False  # 裁定 9：這句有一行程式提到工具夾清單；整句判完沒擋就回 ask
+        self.ask_reason = None  # B-698 第 9 節：程式碼寫入看不出目標（裁定 4）；整句判完沒擋就回 ask，理由帶行號
         self.trusted = False  # D-564：這句有程式檔因為在信任的夾而沒判內容；放行時 reason_code 記 trusted_script
 
     def deny(self, zone, code, reason):
@@ -1944,7 +1986,7 @@ def _code_touches(code, base, ctx, args=None):
     if base is None:
         return True
     for raw in cmdparse.code_paths(code):
-        p = _norm(raw, base)
+        p = _norm_py(raw, base)
         if p is not None and (classify(p, ctx.vault_n, ctx.sources)[0] != "Z11" or _ancestor_zone(p, ctx.vault_n, ctx.sources)[0]):
             return True
     for m in _REL_PATH_IN_CODE.finditer(code):
@@ -1970,6 +2012,993 @@ def _code_touches(code, base, ctx, args=None):
             if p is None or classify(p, ctx.vault_n, ctx.sources)[0] != "Z11" or _ancestor_zone(p, ctx.vault_n, ctx.sources)[0]:
                 return True
     return False
+
+
+# ---- 第 9 節（B-698、裁定 4、5、D-574）：程式碼裡每個寫、刪、覆蓋呼叫各自判目標 ----
+UNKNOWN_WRITE_DECISION = "ask"  # 裁定 4（jacky 12-03「放寬吧」）：判不出寫到哪的要問；改成擋只改這一行（"deny"）
+CODE_ASK_REASON = "這段程式會寫檔，看不出寫到哪裡，可能寫進知識庫或原檔。"
+LINE_TAIL = "第 {n} 行：「{line}」。"  # 那行包在「」裡（理由句「」外不放英文，test_guard_decide 守著）
+
+
+def _with_line(reason, where):
+    """行號接在理由本文後、AI_TAIL 前（理由句一律以 AI_TAIL 結尾）。"""
+    if where and reason.endswith(AI_TAIL):
+        return reason[:-len(AI_TAIL)] + where + AI_TAIL
+    return reason + where
+
+
+_INTERP_MARK = re.compile(r"[$`%]|#\{")  # 字串裡有插值（PowerShell／Perl／Ruby／JS 樣板）：不當字面
+_CHDIR = re.compile(r"chdir|set-location|\bsl\b|push-location|\bcwd\s*=|process\.chdir|Dir\.chdir", re.IGNORECASE)
+_COPY_LIKE = re.compile(r"copy|\bcp|install", re.IGNORECASE)
+# 裁定 9-2：指令或腳本改了暫存夾、家目錄的環境變數（或 tempfile.tempdir）：從它們推出的目標判不出來；改成的字面值照判
+_ENV_NAMES = r"(?:TEMP|TMP|TMPDIR|USERPROFILE|HOME|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA)"
+_ENV_KEY = r"(?:\$\{?env:" + _ENV_NAMES + r"\}?|\b" + _ENV_NAMES + r"|environ\s*\[\s*['\"]" + _ENV_NAMES + r"['\"]\s*\]|" \
+           r"\btempfile\.tempdir)\s*=(?!=)|\bputenv\s*\(\s*['\"]" + _ENV_NAMES + r"['\"]\s*,"
+# review 9r-H2：其他改環境變數的寫法（別名、|=、pop、clear、del、unsetenv、PowerShell 的 SetEnvironmentVariable、Env: 磁碟）一律當改過
+_TMPENV_SET = re.compile(_ENV_KEY + r"|environ\s*(?:\.\s*(?:update|setdefault|pop|popitem|clear)\s*\(|\|=)|"
+                         r"\bdel\s+[^\n;]*environ|\bunsetenv\b|SetEnvironmentVariable|\benv:\\?" + _ENV_NAMES + r"|"
+                         r"=\s*(?:os\s*\.\s*)?environ\b(?!\s*[\[.(])|\bimport\s+environ\b|\benviron\s+as\b", re.IGNORECASE)
+_DYNAMIC = re.compile(r"\bsetattr\s*\(|\bbuiltins\b|__builtins__|\b(?:globals|locals|vars)\s*\(\s*\)\s*\[[^\]]*\]\s*=(?!=)|"
+                      r"\bexec\s*\(|\beval\s*\(|\bimportlib\b|__import__|"
+                      r"\b(?:globals|locals|vars)\s*\(\s*\)\s*\.\s*update|\bimport\s+\*")  # 動態改名字、載模組：呼叫一律算不出（review 9r-M4）
+# 看不到的名字重綁：名字追蹤整個不算（review 10-H2）
+_REBIND = re.compile(r"\bexec\s*\(|\beval\s*\(|\b(?:globals|locals|vars)\s*\(\s*\)\s*(?:\.\s*update|\[[^\]]*\]\s*=(?!=))|"
+                     r"\bimport\s+\*")
+_CANON_FROM ={"os", "os.path", "tempfile", "pathlib", "shutil", "sys", "io", "codecs", "posixpath", "ntpath"}
+_TMPENV_VALUE = re.compile(r"(?:" + _ENV_KEY + r")\s*(?:['\"]([^'\"\n]+)['\"]|([^\s'\";&|)]+))", re.IGNORECASE)
+# 裁定 9-3：腳本改寫 sys.argv
+_ARGV_SET = re.compile(r"sys\.argv\s*(?:\[[^\]]*\]\s*)?=(?!=)|sys\.argv\.(?:insert|append|extend|pop|remove|clear|reverse|sort)\b|"
+                       r"\bdel\s+sys\.argv")
+_CANON_IMPORTS = {"os", "sys", "tempfile", "pathlib", "shutil", "io", "codecs", "Path", "PurePath", "join", "gettempdir",
+                  "mkdtemp", "mkstemp", "expanduser", "abspath", "dirname", "normpath", "realpath", "getcwd", "getenv",
+                  "environ", "path"}
+_MK_MARK = "\0mk"
+
+
+class _Eval:
+    """求值器這次要用的東西：一層名字、cwd、命令列參數、被蓋掉的名字、環境變數有沒有被改、腳本自己的路徑。"""
+
+    def __init__(self, names, base, argw, shadow=(), env_tainted=False, argv_changed=False, script_file=None):
+        self.names, self.base, self.argw, self.shadow = names, base, argw, set(shadow)
+        self.env_tainted, self.argv_changed, self.script_file = env_tainted, argv_changed, script_file
+        self.memo = {}  # (名字, 層數) → 算出的路徑：同一個名字多次出現不重算（review 10-低1）
+
+
+def _shadowed(code):
+    """腳本裡被 def、lambda、賦值、import as、屬性賦值蓋掉的名字（含 os.path.join 這種點名）（裁定 9-3）。"""
+    import ast
+    if _DYNAMIC.search(code):
+        return {"*"}
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return {"*"}  # 剖析不了（別的語言或語法錯）：呼叫一律算不出（review 9r-M4）
+    out = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and (n.module or "") not in _CANON_FROM:
+            out.update(a.asname or a.name for a in n.names)  # from helpers import join：不是標準的那個（review 9r-M3）
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.add(n.name)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            out.add(n.id)
+        elif isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            d = _dotted(n.value if isinstance(n, ast.Subscript) else n)
+            if d:
+                out.add(d)
+        elif isinstance(n, ast.alias):
+            bound = n.asname or n.name.split(".")[0]
+            canon = n.name.rsplit(".", 1)[-1] if n.asname is None else n.name
+            if n.asname is not None and n.asname != n.name.rsplit(".", 1)[-1] or bound not in _CANON_IMPORTS and canon not in _CANON_IMPORTS:
+                out.add(bound)
+        elif isinstance(n, ast.arg):
+            out.add(n.arg)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            out.add(n.name)
+        elif type(n).__name__ in ("MatchAs", "MatchStar") and getattr(n, "name", None):
+            out.add(n.name)  # case join: 也是綁名字（測試修正輪 #11）
+    return out
+
+
+_NAME_DEPTH = 6
+_READ_BUILTINS = {"len", "print", "list", "tuple", "dict", "set", "sorted", "str", "repr", "enumerate", "iter", "any",
+                  "all", "bool", "reversed"}
+_READ_METHODS = {"get", "copy", "items", "keys", "values", "index", "count"}
+_PATH_CONSTS = {"sep", "altsep", "curdir", "pardir", "extsep", "pathsep", "defpath", "devnull"}
+_OS_MODS = {"os", "nt", "posix"}
+_TEMP_READS = {"gettempdir", "gettempdirb", "mkdtemp", "mkstemp", "TemporaryDirectory", "NamedTemporaryFile",
+               "TemporaryFile", "SpooledTemporaryFile"}
+
+
+class _Taint:
+    """裁定 10-2、10-3：反向判斷。environ、tempfile、sys.argv、os.path（含別名）出現在「讀」以外的位置就算改過；
+    os（nt、posix）被當成值用。statements 是那些位置所在的敘述（找改成的字面值用）。"""
+
+    def __init__(self):
+        self.changed, self.os_value, self.statements = False, False, []
+
+
+def _taint(code):
+    """回 _Taint；剖析不了回 None（交給文字比對與 shadow 的 "*"）。讀的白名單：environ[...] 取值、environ.get、
+    os.getenv、tempfile 的 gettempdir()／mkdtemp() 這類呼叫、sys.argv[...] 取值、os.path.<函式>(…) 呼叫。"""
+    import ast
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    parent = {}
+    for n in ast.walk(tree):
+        for c in ast.iter_child_nodes(n):
+            parent[c] = n
+    kinds = {}  # 名字 → os｜sys｜tempfile｜environ｜argv｜path
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if a.name in _OS_MODS | {"sys", "tempfile"}:
+                    kinds[a.asname or a.name] = "os" if a.name in _OS_MODS else a.name
+                elif a.name in ("os.path", "posixpath", "ntpath"):
+                    if a.asname:
+                        kinds[a.asname] = "path"
+                    else:
+                        kinds["os"] = "os"
+        elif isinstance(n, ast.ImportFrom):
+            mod = n.module or ""
+            for a in n.names:
+                k = {("os", "environ"): "environ", ("os", "path"): "path", ("sys", "argv"): "argv",
+                     ("nt", "environ"): "environ", ("posix", "environ"): "environ"}.get((mod, a.name))
+                if k is None and mod in ("tempfile",):
+                    k = "tempfunc" if a.name in _TEMP_READS else "tempfile_other"
+                if k is None and mod in ("os.path", "posixpath", "ntpath"):
+                    k = "pathfunc"
+                if k:
+                    kinds[a.asname or a.name] = k
+    out = _Taint()
+
+    def stmt_of(n):
+        while n in parent and not isinstance(n, ast.stmt):
+            n = parent[n]
+        return n
+
+    def bad(n):
+        out.changed = True
+        out.statements.append(stmt_of(n))
+
+    def called(n):
+        p = parent.get(n)
+        return isinstance(p, ast.Call) and p.func is n
+
+    def plain_read(n):
+        """len(x)、print(x)、'K' in x、for k in x、x.copy()／.items() 這類純讀（review 10-中1）。"""
+        p = parent.get(n)
+        if isinstance(p, ast.Call) and n in p.args and isinstance(p.func, ast.Name) and p.func.id in _READ_BUILTINS:
+            return True
+        if isinstance(p, ast.Compare) and n in p.comparators and all(isinstance(o, (ast.In, ast.NotIn)) for o in p.ops):
+            return True
+        if isinstance(p, (ast.For, ast.comprehension)) and p.iter is n:
+            return True
+        return isinstance(p, ast.Attribute) and p.attr in _READ_METHODS and called(p)
+
+    def judge(node, kind):
+        """node 是一個代表 kind 的運算式（Load），看它的用法是不是讀。"""
+        p = parent.get(node)
+        if kind == "os":
+            if not isinstance(p, ast.Attribute):
+                out.os_value = True
+                bad(node)
+            elif p.attr.startswith("_"):
+                bad(node)
+            elif p.attr == "environ":
+                judge(p, "environ")
+            elif p.attr == "path":
+                judge(p, "path")
+            elif p.attr == "getenv" and called(p):
+                pass
+            elif p.attr in ("putenv", "unsetenv"):
+                bad(node)
+            elif not isinstance(p.ctx, ast.Load):
+                bad(node)
+        elif kind == "sys":
+            if not isinstance(p, ast.Attribute) or p.attr.startswith("_") or not isinstance(p.ctx, ast.Load):
+                bad(node)
+            elif p.attr == "argv":
+                judge(p, "argv")
+            elif p.attr == "modules":
+                bad(node)
+        elif kind == "tempfile":
+            if not (isinstance(p, ast.Attribute) and p.attr in _TEMP_READS and isinstance(p.ctx, ast.Load) and called(p)):
+                bad(node)
+        elif kind in ("environ", "argv"):
+            if isinstance(p, ast.Subscript) and p.value is node and isinstance(p.ctx, ast.Load):
+                return
+            if kind == "environ" and isinstance(p, ast.Attribute) and p.attr == "get" and called(p):
+                return
+            if plain_read(node):
+                return
+            bad(node)
+        elif kind == "path":  # os.path.join(…) 呼叫、os.path.sep 這類取值是讀；賦值、當值傳出去不是
+            if not (isinstance(p, ast.Attribute) and not p.attr.startswith("_") and isinstance(p.ctx, ast.Load)
+                    and (called(p) or p.attr in _PATH_CONSTS)):
+                bad(node)
+        elif kind in ("tempfunc", "pathfunc"):
+            if not called(node):
+                bad(node)
+        elif kind == "tempfile_other":
+            bad(node)
+
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id in kinds:
+            if isinstance(n.ctx, ast.Load):
+                judge(n, kinds[n.id])
+            else:
+                bad(n)
+    return out
+
+
+def _local_imports(code, script_file, base):
+    """import 的模組在腳本旁邊或 cwd 裡（自家模組）：回 True。"""
+    names = set(re.findall(r"^\s*(?:from\s+([\w]+)[\w.]*\s+import|import\s+([\w]+))", code, re.M))
+    mods = {a or b for a, b in names} - {""}
+    dirs = [d for d in (os.path.dirname(script_file) if script_file else None, base) if d]
+    return any(os.path.exists(os.path.join(d, m + ".py")) or os.path.isdir(os.path.join(d, m)) for m in mods for d in dirs)
+
+
+def _env_literal_in(stmts, base, ctx):
+    """改環境變數那幾行裡，有字面路徑落在庫或來源（裁定 10-2：改成庫裡的夾要擋，不是問）：回那行的位置（ast 節點）或 None。"""
+    import ast
+
+    def own_nodes(s):  # 這行自己的運算式；if／for／with 底下的別行不算（review 10-中2）
+        todo = [c for c in ast.iter_child_nodes(s) if not isinstance(c, ast.stmt)]
+        while todo:
+            n = todo.pop()
+            yield n
+            todo.extend(c for c in ast.iter_child_nodes(n) if not isinstance(c, ast.stmt))
+    for s in stmts:
+        for n in own_nodes(s):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and not _INTERP_MARK.search(n.value):
+                if not cmdparse._ABS_START.match(n.value):
+                    continue  # 只認絕對路徑字面（'application/json'、'%Y/%m/%d' 不算）
+                q = _norm(n.value, base)
+                if q is None:
+                    continue
+                zone = classify(q, ctx.vault_n, ctx.sources)[0]
+                if zone != "Z11" or _ancestor_zone(q, ctx.vault_n, ctx.sources)[0]:
+                    return s
+    return None
+
+
+def _is_shadowed(name, shadow):
+    if "*" in shadow:
+        return True
+    parts = name.split(".")
+    return any(".".join(parts[:i]) in shadow for i in range(1, len(parts) + 1))
+_TEMP_FUNCS = {"gettempdir", "gettempdirb", "mkdtemp", "mkstemp", "TemporaryDirectory", "NamedTemporaryFile",
+               "TemporaryFile", "SpooledTemporaryFile"}
+_ENV_DIRS = {"TEMP", "TMP", "APPDATA", "LOCALAPPDATA"}
+_PATH_CTORS = {"Path", "PurePath", "PosixPath", "WindowsPath", "PureWindowsPath", "PurePosixPath", "str", "join",
+               "abspath", "normpath", "realpath", "fspath"}
+_SAME_PATH_METHODS = {"resolve", "absolute", "expanduser", "joinpath"}
+_IDENT_CH = re.compile(r"[\w.]")
+
+
+def _dotted(node):
+    import ast
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _eval_path(node, e, depth=0):
+    """運算式算得出的路徑字串；算不出回 None（第 9 節：字面、Path／join／ /、tempfile、環境變數、家目錄、cwd、sys.argv、
+    一層名字、.py 的 __file__）。e 是 _Eval；被蓋掉的名字、改過的環境變數與 sys.argv 都算不出（裁定 9）。"""
+    import ast
+    names, base, argw = e.names, e.base, e.argw
+
+    def ev(n):
+        return _eval_path(n, e, depth)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return None if _INTERP_MARK.search(node.value) else node.value
+    if isinstance(node, ast.Name):
+        if node.id == "__file__":  # 裁定 9-5：.py 用腳本實際位置；-c 沒有
+            return None if "__file__" in e.shadow else e.script_file
+        if depth < _NAME_DEPTH and node.id in names:  # 裁定 10-4：多追幾層（目標檔 = 目標夾 / …、目標夾 = Path(__file__)…）
+            key = (node.id, depth)
+            if key not in e.memo:
+                e.memo[key] = _eval_path(names[node.id], e, depth + 1)
+            return e.memo[key]
+        return None
+    if isinstance(node, ast.Attribute) and node.attr == "parent":  # Path(x).parent
+        inner = ev(node.value)
+        return os.path.dirname(inner.rstrip("/\\")) if inner else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+        left, right = ev(node.left), ev(node.right)
+        if left is None or right is None:
+            return None
+        return os.path.join(left, right) if isinstance(node.op, ast.Div) else left + right
+    if isinstance(node, ast.Subscript):
+        name = _dotted(node.value)
+        key = node.slice
+        if name == "os.environ" and isinstance(key, ast.Constant) and str(key.value).upper() in _ENV_DIRS:
+            return None if e.env_tainted or _is_shadowed(name, e.shadow) else os.environ.get(str(key.value).upper())
+        if name == "sys.argv" and isinstance(key, ast.Constant) and isinstance(key.value, int) and key.value >= 1:
+            if e.argv_changed or _is_shadowed(name, e.shadow):
+                return None
+            return argw[key.value - 1] if argw is not None and len(argw) >= key.value else None
+        return None
+    if not isinstance(node, ast.Call) or node.keywords and not node.args and not isinstance(node.func, ast.Attribute):
+        return None
+    func = node.func
+    name = _dotted(func) or ""
+    last = name.rsplit(".", 1)[-1] if name else (func.attr if isinstance(func, ast.Attribute) else "")
+    if name and _is_shadowed(name, e.shadow):
+        return None  # 腳本自己 def、lambda、賦值、import as 蓋掉的（裁定 9-3）
+    if name in ("open", "io.open", "os.open", "codecs.open"):  # open(p, …).write()／.truncate()：目標是 p
+        return ev(node.args[0]) if node.args else None
+    if name.startswith("tempfile.") and last in _TEMP_FUNCS or name in _TEMP_FUNCS:
+        if last != "gettempdir" and (node.keywords or len(node.args) >= 3 or last in ("TemporaryFile",) and node.args):
+            return None  # dir= 指定了位置（review 9-4）
+        if e.env_tainted:
+            return None  # 裁定 9-2
+        import tempfile
+        return tempfile.gettempdir() if last in ("gettempdir", "gettempdirb") else os.path.join(tempfile.gettempdir(), _MK_MARK)
+    if last == "home" and name.endswith(("Path.home",)):
+        return None if e.env_tainted else os.path.expanduser("~")
+    if name in ("Path.cwd", "pathlib.Path.cwd", "os.getcwd"):
+        return base
+    if name in ("os.getenv", "os.environ.get"):
+        key = node.args[0] if node.args else None
+        if isinstance(key, ast.Constant) and str(key.value).upper() in _ENV_DIRS and not e.env_tainted:
+            return os.environ.get(str(key.value).upper())
+        return None
+    if name == "os.path.dirname":
+        got = ev(node.args[0]) if node.args else None
+        return os.path.dirname(got) if got else None
+    if last == "expanduser" and isinstance(func, ast.Attribute) and name.startswith("os.path"):
+        got = ev(node.args[0]) if node.args else None
+        if got is not None and got.startswith("~") and e.env_tainted:
+            return None
+        return os.path.expanduser(got) if got is not None and got.startswith("~") else None
+    if isinstance(func, ast.Attribute) and not name.startswith(("os.", "Path", "pathlib")) and func.attr in _SAME_PATH_METHODS:
+        inner = ev(func.value)  # Path(x).resolve()、(…).joinpath("a")
+        if inner is None:
+            return None
+        if func.attr == "expanduser":
+            return None if e.env_tainted and inner.startswith("~") else os.path.expanduser(inner)
+        if func.attr == "joinpath":
+            parts = [ev(a) for a in node.args]
+            return None if any(x is None for x in parts) else os.path.join(inner, *parts)
+        return inner
+    if last in _PATH_CTORS and not node.keywords:
+        parts = [ev(a) for a in node.args]
+        if any(x is None for x in parts):
+            return None
+        if not parts:
+            return base if last in ("Path", "PurePath") else None
+        return os.path.join(*parts)
+    return None
+
+
+def _assignments(code):
+    """同一段程式碼裡只賦值一次的 名字 = 運算式（第 9 節）；剖析不了、或有 exec、globals().update、import * 這類
+    看不到的重綁（review 10-H2）回 {}。"""
+    import ast
+    if _REBIND.search(code):
+        return {}
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return {}
+    seen, out = {}, {}
+
+    def bump(name, k=1):
+        seen[name] = seen.get(name, 0) + k
+    for n in ast.walk(tree):  # 每個會綁定名字的地方都算一次（:=、for、with、推導式、import as、except as、參數、del）
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            bump(n.id)
+        elif isinstance(n, ast.alias):
+            bump((n.asname or n.name).split(".")[0])
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            bump(n.name)
+        elif isinstance(n, ast.arg):
+            bump(n.arg)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            for x in n.names:
+                bump(x, 2)
+        elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name):
+            bump(n.target.id)
+        elif type(n).__name__ in ("MatchAs", "MatchStar") and getattr(n, "name", None):
+            bump(n.name)
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            out[n.targets[0].id] = n.value
+    return {k: v for k, v in out.items() if seen.get(k) == 1}
+
+
+def _receiver(code, end):
+    """code[:end] 結尾的運算式（.write_text( 前面那個）：往回配括號，接著吃名字與點。"""
+    i = end
+    while i > 0:
+        ch = code[i - 1]
+        if ch in ")]":
+            depth, j = 0, i - 1
+            while j >= 0:
+                if code[j] in ")]":
+                    depth += 1
+                elif code[j] in "([":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j -= 1
+            if j < 0:
+                return None
+            i = j
+        elif _IDENT_CH.match(ch):
+            i -= 1
+        else:
+            break
+    return code[i:end] or None
+
+
+def _positional(code, at):
+    """code[at] 是左括號之後：頂層的位置參數（關鍵字參數去掉）；括號沒收回 None。"""
+    args, _end = cmdparse._call_args(code, at)
+    if args is None:
+        return None
+    return [a for a in args if not re.match(r"^\*|^\w+\s*=(?!=)", a)]
+
+
+def _call_targets(code, m):
+    """一個寫入呼叫的目標運算式（字串）清單；看不出目標回 [None]（第 9 節、裁定 5）。"""
+    text = m.group(0)
+    low = text.lower()
+    if low.startswith(".replace("):  # Path.replace(dst)：來源被搬走、目的地被蓋掉，兩個都看（review 9-2）
+        args = _positional(code, m.end())
+        if args and len(args) >= 2:  # 兩個參數還算毀檔的是 os 的別名（nt.replace、__import__('os').replace…，裁定 9-4）
+            return args[:2]
+        return [_receiver(code, m.start()), args[0] if args else None]
+    if low.startswith(".open") or low.startswith(".") and low.endswith("("):  # .open('w') .unlink( …：接收者（review 9-1）
+        return [_receiver(code, m.start())]
+    if low in (".write_text", ".write_bytes"):
+        return [_receiver(code, m.start())]
+    if low.startswith("mode"):  # open(p, mode='w')：命中的是 mode=，目標是包著它那個呼叫的第一個參數
+        paren, depth = m.start() - 1, 0
+        while paren >= 0 and not (code[paren] == "(" and depth == 0):
+            depth += {")": 1, "(": -1}.get(code[paren], 0)
+            paren -= 1
+        if paren < 0:
+            return [None]
+        if code[:paren].rstrip().endswith(".open"):
+            return [_receiver(code, code.rfind(".open", 0, paren))]
+    else:
+        paren = code.find("(", m.start())
+    if paren < 0 or code[m.end():paren].strip() not in ("",) and not low.endswith("("):
+        return [None]
+    args = _positional(code, paren + 1)
+    if not args:
+        return [None]
+    if _COPY_LIKE.search(low):  # 裁定 5：copy* 不刪來源，只看第二個（fs.cp、copyFile、FileUtils.cp 同，review 9-2）
+        return [args[1] if len(args) > 1 else None]
+    if low.startswith("os.replace"):  # 裁定 5：replace 兩個都看（來源被搬走）
+        return args[:2] if len(args) >= 2 else [None]
+    return [args[0]]
+
+
+def _target_path(raw, e):
+    """目標運算式算出的正規化路徑；算不出、mkdtemp()／mkstemp() 之後接 ..（裁定 9-3）回 None。"""
+    import ast
+    if raw is None:
+        return None
+    try:
+        got = _eval_path(ast.parse(raw.strip(), mode="eval").body, e)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    if got is None:
+        return None
+    if _MK_MARK in got:
+        if ".." in re.split(r"[\\/]+", got):
+            return None
+        got = got.replace(_MK_MARK, "mk")
+    return _norm_py(got, e.base)
+
+
+_REMOVES = re.compile(r"rmtree|rmdir|removedirs|remove|unlink|replace|truncate|delete|\brm\b|\bfs\.rm|rmsync", re.IGNORECASE)
+
+
+def _target_zone(raw, e, ctx, destroy=True):
+    """一個目標：回 "outside"｜"inside"｜"unknown"。不讀的夾（Z10）當庫外（D-574）。
+    destroy：這個呼叫會刪或覆蓋（rmtree、remove、replace…）；複製、寫檔進上層夾不會毀掉庫（review 10-中3）。"""
+    return _path_zone(_target_path(raw, e), ctx, destroy)
+
+
+def _path_zone(p, ctx, destroy=True):
+    """已正規化的目標路徑（None＝算不出）：回 "outside"｜"inside"｜"unknown"。"""
+    if p is None:
+        return "unknown"
+    roots = [ctx.vault_n] + [src["root"] for src in ctx.sources.entries]
+    if destroy and any(inside(r, p) for r in roots if r):
+        return "inside"  # 裁定 10-1：刪或覆蓋的目標是庫或來源夾本身、或它們的上層（rmtree('..')、rmtree(dirname(dirname(__file__)))）
+    zone = classify(p, ctx.vault_n, ctx.sources)[0]
+    if zone == "Z10b":  # 含不讀夾的夾本身：整夾刪、整夾換照擋；複製或寫一個新檔進去不是寫進不讀夾
+        return "inside" if destroy else "outside"
+    if zone == "Z10":
+        return "outside"
+    if zone == "Z11" and not _ancestor_zone(p, ctx.vault_n, ctx.sources)[0]:
+        return "outside"
+    return "inside"
+
+
+def _line_of(code, pos):
+    n = code.count("\n", 0, pos) + 1
+    lines = code.splitlines() or [""]
+    return LINE_TAIL.format(n=n, line=lines[min(n, len(lines)) - 1].strip()[:80])
+
+
+def _excluded_literal(snip, base, ctx, targets):
+    """程式碼裡有字面路徑落在不讀的夾、又不是寫入目標的一部分（review 9-8：讀不讀的夾照擋）：回 (pos, zone, alias) 或 None。"""
+    for m in _STR_LIT.finditer(snip):
+        lit = m.group(2)
+        if not lit or _INTERP_MARK.search(lit):
+            continue
+        q = _norm_py(lit, base)
+        if q is None:
+            continue
+        zone, alias = classify(q, ctx.vault_n, ctx.sources)
+        if zone in ("Z10", "Z10b") and not any(t == q or t.startswith(q.rstrip("/") + "/") for t in targets):
+            return m.start(), zone, alias
+    return None
+
+
+def _env_values(text, base, ctx):
+    """指令或程式碼把暫存夾、家目錄的環境變數（或 tempfile.tempdir）改成的字面值裡，有落在庫裡或來源的（裁定 9-2）：回 True。"""
+    for m in _TMPENV_VALUE.finditer(text):
+        val = m.group(1) or m.group(2)
+        if m.group(2) and (re.search(r"[\[\](]", val) or not re.search(r"[/\\:]", val)):
+            val = None  # 沒引號的只認長得像路徑的（sys.argv[1] 這種是程式，判不出來）
+        q = _norm(val, base) if val and not _INTERP_MARK.search(val) else None
+        if q is not None:
+            zone = classify(q, ctx.vault_n, ctx.sources)[0]
+            if zone != "Z11" or _ancestor_zone(q, ctx.vault_n, ctx.sources)[0]:
+                return True
+    return False
+
+
+# 字串裡的特殊 Windows 路徑寫法（\\?\、\\.\、C$、8.3 短名）、junction：ast 白名單看不到，照舊整支回改之前（review 11）
+_ODD_PATH = re.compile(r"mklink|junction|\\\\\?|\\\\\.\\|\b[A-Za-z]\$|~\d")
+
+
+# 裁定 14-1：放寬只認這些呼叫（逐一列名）；不在表上的呼叫一出現就整支回改之前的判法
+_WL_MODS = {"os", "os.path", "pathlib", "json", "csv", "datetime", "time", "tempfile", "shutil", "sys"}
+_WL_BUILTINS = {"open", "print", "len", "range", "str", "int", "float", "bool", "list", "dict", "set", "tuple", "sorted",
+                "enumerate", "zip", "min", "max", "sum", "round", "isinstance", "Path"}
+_WL_MODULE_CALLS = {
+    "pathlib.Path", "os.path.join", "os.path.dirname", "os.path.abspath", "os.path.basename", "os.path.exists",
+    "os.path.isdir", "os.path.isfile", "os.path.splitext", "os.path.expanduser", "os.makedirs", "os.listdir",
+    "os.getcwd", "os.getenv", "os.environ.get", "json.dump", "json.dumps", "json.load", "json.loads", "csv.writer",
+    "csv.reader", "csv.DictWriter", "csv.DictReader", "datetime.datetime.now", "datetime.datetime.today",
+    "datetime.date.today", "datetime.now", "datetime.today", "date.today", "time.time", "time.sleep",
+    "tempfile.gettempdir", "tempfile.mkdtemp", "shutil.copy", "shutil.copy2", "shutil.copyfile", "sys.exit",
+    "pathlib.Path.home"}  # 裁定 15-3
+_WL_METHODS = {"exists", "is_file", "is_dir", "mkdir", "write_text", "write_bytes", "read_text", "read_bytes", "joinpath",
+               "resolve", "iterdir", "glob", "with_suffix", "open", "writerow", "writerows", "writeheader", "strftime",
+               "isoformat", "write", "read", "readlines", "close", "strip", "split", "join", "lower", "upper",
+               "startswith", "endswith", "replace", "append", "extend", "items", "keys", "values", "get"}
+
+
+def _whitelist_miss(code):
+    """裁定 12、14：整支用 ast 白名單檢查；全部節點都在白名單內回 None，否則回第一個不在的位置（字元）。
+    剖析不了也算不在。呼叫只認 _WL_BUILTINS、_WL_MODULE_CALLS、_WL_METHODS 與這支自己 def 的函式。"""
+    import ast
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return 0
+    lines = code.split("\n")
+
+    def at(n):  # col_offset 是 UTF-8 位元組數，換成字元數
+        ln = getattr(n, "lineno", 1)
+        col = len(lines[ln - 1].encode("utf-8")[:getattr(n, "col_offset", 0)].decode("utf-8", "ignore")) \
+            if ln - 1 < len(lines) else 0
+        return sum(len(x) + 1 for x in lines[:ln - 1]) + col
+
+    parent = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+    modules = {}  # 綁到的名字 → 模組或模組裡的名字（json、os、Path → pathlib.Path、date → datetime.date）
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                modules[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(n, ast.ImportFrom):
+            for a in n.names:
+                modules[a.asname or a.name] = f"{n.module}.{a.name}"
+    own = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+
+    def dotted(f):  # 呼叫的全名：模組開頭的回 "os.path.join"，物件方法回 None
+        parts = []
+        while isinstance(f, ast.Attribute):
+            parts.append(f.attr)
+            f = f.value
+        if isinstance(f, ast.Name) and f.id in modules:
+            return ".".join([modules[f.id]] + parts[::-1])
+        return None
+
+    ok_stmt = (ast.Module, ast.Import, ast.ImportFrom, ast.Assign, ast.AugAssign, ast.AnnAssign, ast.FunctionDef, ast.If,
+               ast.For, ast.While, ast.With, ast.Try, ast.ExceptHandler, ast.Return, ast.Expr, ast.Pass, ast.Break,
+               ast.Continue, ast.Raise, ast.Assert, ast.withitem, ast.alias, ast.arguments, ast.arg, ast.keyword,
+               ast.comprehension, ast.expr_context, ast.operator, ast.boolop, ast.unaryop, ast.cmpop)
+    ok_expr = (ast.Constant, ast.JoinedStr, ast.FormattedValue, ast.Name, ast.Attribute, ast.Call, ast.BinOp, ast.BoolOp,
+               ast.UnaryOp, ast.Compare, ast.IfExp, ast.Subscript, ast.Slice, ast.List, ast.Tuple, ast.Set, ast.Dict,
+               ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Starred)
+
+    def simple_target(t):
+        return isinstance(t, ast.Name) or (isinstance(t, (ast.Tuple, ast.List)) and all(simple_target(x) for x in t.elts))
+
+    for n in ast.walk(tree):
+        if not isinstance(n, ok_stmt + ok_expr) and not type(n).__name__ == "TryStar":
+            return at(n)  # lambda、class、global、del、match、async、yield、:= …
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            mods = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""]
+            if isinstance(n, ast.ImportFrom) and (n.level or any(a.name == "*" for a in n.names)):
+                return at(n)
+            if any(m not in _WL_MODS for m in mods):
+                return at(n)  # import 會跑模組的程式：只准呼叫表用得到的模組
+        elif isinstance(n, ast.Assign) and not all(simple_target(t) for t in n.targets):
+            return at(n)
+        elif isinstance(n, (ast.AugAssign, ast.AnnAssign)) and not isinstance(n.target, ast.Name):
+            return at(n)
+        elif isinstance(n, (ast.For, ast.comprehension)) and not simple_target(n.target):
+            return at(n)
+        elif isinstance(n, ast.withitem) and n.optional_vars is not None and not simple_target(n.optional_vars):
+            return at(n)
+        elif isinstance(n, ast.FunctionDef) and n.decorator_list:
+            return at(n)
+        elif isinstance(n, ast.Attribute) and n.attr.startswith(("_", "f_", "tb_", "co_", "gi_", "cr_")):
+            return at(n)
+        elif isinstance(n, ast.Name) and n.id.startswith("__") and n.id not in ("__file__", "__name__"):
+            return at(n)
+        elif isinstance(n, ast.Name) and n.id in modules and not (
+                isinstance(parent.get(n), ast.Attribute) and parent[n].value is n) and not (
+                isinstance(parent.get(n), ast.Call) and parent[n].func is n):
+            return at(n)  # 模組或 import 的名字當值傳（x = os、f(shutil)、key=remove）：之後的用法管不到
+        elif isinstance(n, ast.Attribute) and dotted(n) and dotted(n) not in ("sys.argv", "os.environ") and \
+                not (isinstance(parent.get(n), ast.Attribute) and parent[n].value is n) and \
+                not (isinstance(parent.get(n), ast.Call) and parent[n].func is n):
+            return at(n)  # 模組屬性當值（w = shutil.copy2、key=os.makedirs、x = shutil.os）（review 14）
+        elif isinstance(n, (ast.Name, ast.arg)) and (n.id if isinstance(n, ast.Name) else n.arg) in own and \
+                not (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)):
+            return at(n)  # 自己 def 的名字又被賦值、當參數名、當 for 變數：呼叫它不一定是那個函式（review 14）
+        elif isinstance(n, ast.Attribute) and dotted(n) == "sys.argv" and not (
+                isinstance(parent.get(n), ast.Subscript) and parent[n].value is n and isinstance(parent[n].ctx, ast.Load)):
+            return at(n)  # sys.argv 只准 [...] 取值
+        elif isinstance(n, ast.Attribute) and dotted(n) == "os.environ" and not (
+                isinstance(parent.get(n), ast.Subscript) and isinstance(parent[n].ctx, ast.Load) or
+                isinstance(parent.get(n), ast.Attribute) and parent[n].attr == "get"):
+            return at(n)  # os.environ 只准讀
+        elif isinstance(n, ast.keyword) and n.arg is None:
+            return at(n)  # f(**d)
+        elif isinstance(n, ast.Dict) and any(k is None for k in n.keys):
+            return at(n)  # {**d}
+        elif isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Name):
+                full = modules.get(f.id)
+                ok = (f.id in _WL_BUILTINS and f.id not in modules) or f.id in own or full in _WL_MODULE_CALLS
+            elif isinstance(f, ast.Attribute):
+                full = dotted(f)
+                ok = full in _WL_MODULE_CALLS if full else f.attr in _WL_METHODS
+            else:
+                ok = False  # f()()、x[0]()
+            if not ok:
+                return at(n)  # 不在呼叫表上（format、getattr、chdir、Formatter…）
+            if full == "tempfile.mkdtemp" and (n.args or n.keywords):
+                return at(n)  # mkdtemp 只准無參數
+            name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+            if name == "open":
+                extra = n.args if isinstance(f, ast.Attribute) else n.args[1:]  # p.open("w") 的 mode 在第一個
+                if not all(isinstance(a, ast.Constant) for a in extra) or any(k.arg == "opener" for k in n.keywords) or \
+                        not all(isinstance(k.value, ast.Constant) for k in n.keywords if k.arg == "mode"):
+                    return at(n)  # mode 不是字面（12-2）、opener=；encoding=ENC 這類照放
+    # 蓋掉名字：任何綁名字的地方綁到 import 進來的名字或表上的內建（12-3）
+    for n in ast.walk(tree):
+        bound = (n.name if isinstance(n, (ast.FunctionDef, ast.ExceptHandler)) else
+                 n.arg if isinstance(n, ast.arg) else
+                 n.id if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) else None)
+        if bound and (bound in modules or bound in _WL_BUILTINS):
+            return at(n)
+    return None
+
+
+# 白名單裡會寫檔的呼叫名：名字一定照字面出現在原文（註解只會多中、不會少中），先篩掉不用剖析的
+_AST_WRITE_NAMES = re.compile(r"open|write_text|write_bytes|copy|mkdir|makedirs")
+
+
+def _ast_write_verdict(code, base, ctx, argw, script_file=None):
+    """裁定 15：放寬模式下，寫入目標只從 ast 節點求值（不從原文切參數）。回 (決定, 位置)：
+    "deny"（算得出寫進庫或來源）｜UNKNOWN_WRITE_DECISION（有一個算不出來）｜"pass"。
+    目標式子只准用 15-2 那張表的元素；有一處不在表上就算不出來。"""
+    import ast
+    import tempfile
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return UNKNOWN_WRITE_DECISION, 0
+    lines = code.split("\n")
+
+    def at(n):
+        ln = getattr(n, "lineno", 1)
+        col = len(lines[ln - 1].encode("utf-8")[:getattr(n, "col_offset", 0)].decode("utf-8", "ignore")) \
+            if ln - 1 < len(lines) else 0
+        return sum(len(x) + 1 for x in lines[:ln - 1]) + col
+
+    modules = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                modules[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(n, ast.ImportFrom):
+            for a in n.names:
+                modules[a.asname or a.name] = f"{n.module}.{a.name}"
+    binds, values = {}, {}  # 名字綁了幾次；只綁一次、而且是 名字 = 式子 的才算得出
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            binds[n.id] = binds.get(n.id, 0) + 1
+        elif isinstance(n, ast.arg):
+            binds[n.arg] = binds.get(n.arg, 0) + 2  # 參數：值看呼叫的人，同名的模組層變數也不算（review 15-1）
+        elif isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            values[n.targets[0].id] = n.value
+
+    def full(f):
+        parts = []
+        while isinstance(f, ast.Attribute):
+            parts.append(f.attr)
+            f = f.value
+        if isinstance(f, ast.Name) and f.id in modules:
+            return ".".join([modules[f.id]] + parts[::-1])
+        return None
+
+    def ev(n, depth=0):
+        """15-2 那張表：字面、f-string、名字、+、/、Path()、os.path.join／dirname／abspath／expanduser、.parent、
+        .resolve()、.joinpath、.with_suffix、gettempdir()、mkdtemp()、Path.home()、__file__、sys.argv[N]、環境變數讀。"""
+        if depth > 12:
+            return None
+        if isinstance(n, ast.Constant):
+            return n.value if isinstance(n.value, str) else None
+        if isinstance(n, ast.JoinedStr):
+            out = []
+            for v in n.values:
+                if isinstance(v, ast.Constant):
+                    out.append(str(v.value))
+                elif isinstance(v, ast.FormattedValue) and v.conversion == -1 and v.format_spec is None:
+                    got = ev(v.value, depth + 1)
+                    if got is None:
+                        return None
+                    out.append(got)
+                else:
+                    return None
+            return "".join(out)
+        if isinstance(n, ast.Name):
+            if n.id == "__file__":
+                return script_file if binds.get("__file__", 0) == 0 else None
+            if binds.get(n.id) == 1 and n.id in values:
+                return ev(values[n.id], depth + 1)
+            return None
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Div)):
+            left, right = ev(n.left, depth + 1), ev(n.right, depth + 1)
+            if left is None or right is None:
+                return None
+            return os.path.join(left, right) if isinstance(n.op, ast.Div) else left + right
+        if isinstance(n, ast.Attribute) and n.attr == "parent":
+            got = ev(n.value, depth + 1)
+            if got is None:
+                return None
+            s = got.rstrip("/\\") or got
+            if re.fullmatch(r"[A-Za-z]:", s) or s in ("/", "\\"):
+                return s + ("/" if s.endswith(":") else "")  # 根目錄的 parent 是自己（review 15-4）
+            return os.path.dirname(s) or "."
+        if isinstance(n, ast.Subscript) and full(n.value) == "sys.argv":
+            key = n.slice
+            if isinstance(key, ast.Constant) and isinstance(key.value, int) and key.value >= 1 and argw is not None:
+                return argw[key.value - 1] if len(argw) >= key.value else None
+            return None
+        if not isinstance(n, ast.Call) or any(k.arg is None for k in n.keywords):
+            return None
+        name = full(n.func)
+        if name is None and isinstance(n.func, ast.Attribute):  # 方法：接收者要算得出
+            meth, recv = n.func.attr, ev(n.func.value, depth + 1)
+            if recv is None or n.keywords:
+                return None
+            args = [ev(a, depth + 1) for a in n.args]
+            if any(a is None for a in args):
+                return None
+            if meth == "resolve" and not args:
+                return os.path.abspath(_norm_py(recv, base) or recv) if base or os.path.isabs(recv) else None
+            if meth == "joinpath":
+                return os.path.join(recv, *args)
+            if meth == "with_suffix" and len(args) == 1:
+                return os.path.splitext(recv)[0] + args[0]
+            return None
+        if n.keywords and name not in ("os.getenv", "os.environ.get"):
+            return None
+        args = [ev(a, depth + 1) for a in n.args]
+        if name in ("tempfile.gettempdir",) and not n.args:
+            return tempfile.gettempdir()
+        if name == "tempfile.mkdtemp" and not n.args:
+            return os.path.join(tempfile.gettempdir(), _MK_MARK)
+        if name == "pathlib.Path.home" and not n.args:
+            return os.path.expanduser("~")
+        if name in ("os.getenv", "os.environ.get") and n.args and isinstance(n.args[0], ast.Constant) and \
+                str(n.args[0].value).upper() in _ENV_DIRS and len(n.args) == 1 and not n.keywords:
+            return os.environ.get(str(n.args[0].value).upper())
+        if any(a is None for a in args):
+            return None
+        if name == "pathlib.Path":
+            return os.path.join(*args) if args else "."
+        if name == "os.path.join" and args:
+            return os.path.join(*args)
+        if name in ("os.path.dirname", "os.path.abspath", "os.path.expanduser") and len(args) == 1:
+            if name == "os.path.dirname":
+                return os.path.dirname(args[0])
+            if name == "os.path.expanduser":
+                return os.path.expanduser(args[0])
+            return _norm_py(args[0], base)
+        return None  # str.replace、split、切片、其他呼叫：算不出來（15-2）
+
+    def finish(got):
+        if got is None:
+            return None
+        if _MK_MARK in got:
+            if ".." in re.split(r"[\\/]+", got):
+                return None
+            got = got.replace(_MK_MARK, "mk")
+        return _norm_py(got, base)
+
+    targets = []  # (目標節點, 呼叫節點)
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        f = n.func
+        name = full(f)
+        if any(isinstance(a, ast.Starred) for a in n.args):
+            targets.append((None, n))  # f(*a)：參數看不到（review 15-3）
+            continue
+        if name is None and isinstance(f, ast.Attribute) and f.attr in ("replace", "rename") and len(n.args) == 1:
+            targets.extend([(f.value, n), (n.args[0], n)])  # Path.replace(dst)：搬移，兩頭都算（str.replace 是兩個參數）
+            continue
+        if isinstance(f, ast.Name) and f.id == "open":
+            mode = n.args[1] if len(n.args) > 1 else next((k.value for k in n.keywords if k.arg == "mode"), None)
+            mode = mode.value if isinstance(mode, ast.Constant) else ("r" if mode is None else "w")
+            if set(str(mode)) & set("wax+"):
+                tgt = n.args[0] if n.args else next((k.value for k in n.keywords if k.arg == "file"), None)
+                targets.append((tgt, n))
+        elif name in ("shutil.copy", "shutil.copy2", "shutil.copyfile"):
+            targets.append((n.args[1] if len(n.args) > 1 else None, n))
+        elif name == "os.makedirs":
+            targets.append((n.args[0] if n.args else None, n))
+        elif name is None and isinstance(f, ast.Attribute) and f.attr in ("write_text", "write_bytes", "mkdir"):
+            targets.append((f.value, n))
+        elif name is None and isinstance(f, ast.Attribute) and f.attr == "open":
+            mode = n.args[0] if n.args else next((k.value for k in n.keywords if k.arg == "mode"), None)
+            mode = mode.value if isinstance(mode, ast.Constant) else ("r" if mode is None else "w")
+            if set(str(mode)) & set("wax+"):
+                targets.append((f.value, n))
+    unknown = None
+    for tgt, call in sorted(targets, key=lambda t: (t[1].lineno, t[1].col_offset)):
+        zone = _path_zone(finish(ev(tgt)) if tgt is not None else None, ctx, destroy=False)
+        if zone == "inside":
+            return "deny", at(call)
+        if zone == "unknown" and unknown is None:
+            unknown = at(call)
+    return (UNKNOWN_WRITE_DECISION, unknown) if unknown is not None else ("pass", None)
+
+
+def _literal_inside(code, base, ctx):
+    """程式碼裡有絕對路徑字面落在庫或來源（不讀夾不算）：回它的位置，沒有回 None。"""
+    for m in re.finditer(r"""(['"])(.*?)\1""", code):
+        s = m.group(2)
+        if not cmdparse._ABS_START.match(s) or _INTERP_MARK.search(s):
+            continue
+        q = _norm(s, base)
+        if q is not None and classify(q, ctx.vault_n, ctx.sources)[0] not in ("Z11", "Z10", "Z10b"):
+            return m.start()
+    return None
+
+
+def _strict_at(snip, base, ctx, script_file=None):
+    """裁定 11：這段程式碼要不要整支回改之前的判法（第 9 節的放寬不套）。要的話回那一行的位置，不用回 None。
+    刪、覆蓋、搬、改名的呼叫（裁定 11-1）；內省字（11-2）；裁定 10-2 的改過（含指令前綴改環境變數、自家模組、換目錄、
+    os 當值用）；Python 剖析不了的。"""
+    for m in cmdparse.DESTRUCTIVE_CODE.finditer(snip):
+        if _REMOVES.search(m.group(0)) and not _COPY_LIKE.search(m.group(0)):
+            return m.start()
+    hit = _CHDIR.search(snip) or _ODD_PATH.search(snip)  # 裁定 12：內省字、改環境變數、改 argv 改由 ast 白名單與 _taint 管
+    if hit:
+        return hit.start()
+    first = cmdparse.DESTRUCTIVE_CODE.search(snip)
+    pos = first.start() if first else 0
+    if _TMPENV_SET.search(ctx.command or "") or _cd_unsure(ctx.command or "", ctx.tool):
+        return pos  # 指令前綴改環境變數；cd 不在第一段第一個字、或接的不是 && 或換行（裁定 14-2）
+    taint = _taint(snip)
+    if taint is None or taint.changed or taint.os_value or _local_imports(snip, script_file, base):
+        return pos
+    return None
+
+
+def _code_write_verdict(snip, base, ctx, argw, script_file=None):
+    """第 9 節：回 (決定, 那一行的「第 N 行：…」, 不讀夾讀取時的 (zone, alias))。決定是 "deny"｜"excluded"｜
+    UNKNOWN_WRITE_DECISION｜"pass"；寫進庫或來源優先擋（同一段有判不出來的也擋）。"""
+    # 程式裡改環境變數由 ast 白名單（不准屬性、下標賦值）與 _taint 管；字面比對 home = 會誤中一般變數（裁定 12 AI 樣本）
+    env_set = (_whitelist_miss(snip) is not None and _TMPENV_SET.search(snip)) or _TMPENV_SET.search(ctx.command or "")
+    if env_set and (_env_values(snip, base, ctx) or _env_values(ctx.command or "", base, ctx)):
+        pos = _TMPENV_SET.search(snip).start() if _TMPENV_SET.search(snip) else 0
+        return "deny", _line_of(snip, pos), None  # 暫存夾、家目錄被改成庫裡或來源的夾（裁定 9-2）
+    taint = _taint(snip)  # 裁定 10-2：反向判斷
+    if taint is not None and taint.changed:
+        hit = _env_literal_in(taint.statements, base, ctx)
+        if hit is not None:
+            lines = snip.split("\n")
+            return "deny", _line_of(snip, sum(len(x) + 1 for x in lines[:hit.lineno - 1])), None
+    changed = taint is not None and taint.changed
+    if _local_imports(snip, script_file, base):
+        changed = True  # 同夾或 cwd 的自家模組 import 時就能改環境變數、換目錄（review 10-H4）
+        base = None
+    if _CHDIR.search(snip) or (taint is not None and taint.os_value):
+        base = None  # 程式裡換了目錄（含 getattr(os, …) 這種看不到的）：相對路徑、Path.cwd() 都算不出來（review 9-3、10-中）
+    if argw and script_file:  # 命令列有旗標時 sys.argv 的位置對不上（review 10-H3）
+        at = (ctx.command or "").find(os.path.basename(script_file))
+        if at >= 0 and re.search(r"\s-", ctx.command[at:]):
+            argw = None
+    shadow = _shadowed(snip)
+    if changed:
+        shadow |= {"os.path", "tempfile", "sys.argv", "os.environ"}
+    e = _Eval(_assignments(snip), base, argw, shadow, bool(env_set) or changed, bool(_ARGV_SET.search(snip)) or changed,
+              script_file.replace("\\", "/") if script_file else None)
+    unknown, targets = None, []
+    for m in cmdparse.DESTRUCTIVE_CODE.finditer(snip):
+        zones = []
+        for raw in _call_targets(snip, m):
+            zones.append(_target_zone(raw, e, ctx, bool(_REMOVES.search(m.group(0))) and not _COPY_LIKE.search(m.group(0))))
+            p = _target_path(raw, e)
+            if p is not None:
+                targets.append(p)
+        if "inside" in zones:
+            return "deny", _line_of(snip, m.start()), None
+        if "unknown" in zones and unknown is None:
+            unknown = _line_of(snip, m.start())
+    hit = _excluded_literal(snip, base, ctx, targets)
+    if hit is not None:
+        return "excluded", _line_of(snip, hit[0]), hit[1:]
+    if unknown is not None:
+        return UNKNOWN_WRITE_DECISION, unknown, None
+    return "pass", "", None
+
+
+_INLINE_CODE_FLAG = re.compile(r"\s-(?:[a-z]*[cep]|-eval|-print|command)\b", re.IGNORECASE)  # -c、-e、-pe、-Ic、--eval…
+
+
+def _cd_then_run(info, vault_n=None, sources=None):
+    """裁定 6：整句只有切目錄與直譯器跑程式（python x.py、node -e …；殼包裝不算），沒有別的段。
+    裁定 7：寫在指令裡的程式碼（-c、-e）有相對路徑字面、接上那段的 cwd 落在不讀的夾（Z10）就不算。"""
+    stages = info["stages"]
+    runs = [p for p in stages if (p["verb"] or "").lower() not in cmdparse._CD | {"push-location"}]
+    if not (bool(runs) and len(runs) < len(stages) and all(
+            p.get("runs") in cmdparse.INTERPRETERS and p.get("runs") not in cmdparse.SHELL_WRAPPERS and not p.get("redirect")
+            for p in runs)):
+        return False
+    if sources is None:
+        return False
+    for p in runs:
+        text, base = p.get("text", ""), p.get("base")
+        if base is None or classify(base, vault_n, sources)[0] not in ("Z11", "Z10b"):
+            return False  # 裁定 9-1：只給 cd 到庫外、含不讀夾的上一層；cd 進知識庫或來源夾照舊判
+        if base is None or not _INLINE_CODE_FLAG.search(text):  # 只看寫在指令裡的（-c、-e）；.py 腳本照裁定 6 放行
+            continue
+        if classify(base, vault_n, sources)[0] == "Z10b":
+            return False  # review 9-7：寫在指令裡的程式在含不讀夾的夾跑，glob('*/*')、listdir 沒有路徑字面也讀得到，照擋
+        for lit in _REL_PATH_IN_CODE.findall(text):
+            q = _norm_py(lit, base)
+            if q is not None and classify(q, vault_n, sources)[0] in ("Z10", "Z10b"):
+                return False
+    return True
 
 
 def _arg_words(plan, inline, script_path):
@@ -2221,8 +3250,47 @@ def _interp_check(plan, ctx, recurse):
         if got is not None:
             return got
         argw = _arg_words(plan, inline, path)
-        if cmdparse.DESTRUCTIVE_CODE.search(snip) and _code_touches(snip, base, ctx, argw):
-            return ctx.deny("", "code", CODE_REASON)
+        if cmdparse.DESTRUCTIVE_CODE.search(snip) or (  # 裁定 15-1：原文比對漏掉的寫入（括號、註解）由 ast 補
+                _AST_WRITE_NAMES.search(snip) and _whitelist_miss(snip) is None and
+                _ast_write_verdict(snip, base, ctx, None)[0] != "pass"):
+            verdict, where, excl = _code_write_verdict(snip, base, ctx, argw,  # 第 9 節：逐個寫入判目標
+                                                       path if snip is script else None)
+            if verdict == "deny":  # 算得出寫進庫、刪庫或它的上層：沒有路徑字面也擋（裁定 10-1，__file__、'..'）
+                return ctx.deny("", "code", _with_line(CODE_REASON, where))
+            touches = _code_touches(snip, base, ctx, argw)
+            strict = _whitelist_miss(snip)  # 裁定 12：不在 ast 白名單裡就整支回改之前
+            if strict is None:
+                strict = _strict_at(snip, base, ctx, path if snip is script else None)  # 第二道：裁定 11 的觸發字
+            if strict is None:  # 裁定 15：放寬模式的寫入目標只從 ast 求值，原文切參數的結果不用
+                sf = path if snip is script else None
+                aw = argw
+                if aw:  # 命令列有旗標時 sys.argv 的位置對不上（review 10-H3；-c 也一樣，review 15-6）
+                    cmd = ctx.command or ""
+                    at_ = cmd.find(os.path.basename(sf)) if sf else cmd.rfind(snip[-20:]) + 20
+                    if at_ < 0 or re.search(r"\s-", cmd[at_:]):
+                        aw = None
+                old = verdict
+                verdict, w15 = _ast_write_verdict(snip, base, ctx, aw, sf.replace("\\", "/") if sf else None)
+                where = _line_of(snip, w15) if w15 is not None else where
+                if verdict == "deny":
+                    return ctx.deny("", "code", _with_line(CODE_REASON, where))
+                if old == "excluded" and verdict == "pass":
+                    verdict = "excluded"  # 讀不讀的夾照擋（寫入目標換成 ast 算，讀的判斷不變）
+            if strict is None and verdict == UNKNOWN_WRITE_DECISION and touches:
+                # 判不出來而改之前會擋（碰得到庫）：照擋，不放鬆成問（裁定 12-3、12-5，#21）
+                hit = cmdparse.DESTRUCTIVE_CODE.search(snip)  # 只靠 ast 認出的寫入時原文比對可能沒命中
+                strict = _literal_inside(snip, base, ctx) or (hit.start() if hit else (w15 or 0))
+            if strict is not None:  # 裁定 11：刪、覆蓋、搬，或有改過、內省字：整支回改之前的判法
+                if touches:
+                    return ctx.deny("", "code", _with_line(CODE_REASON, _line_of(snip, strict)))
+                verdict = "pass"
+            elif not touches:
+                verdict = "pass"  # 改之前不判的（碰不到庫）照舊不問、不擋讀
+            if verdict == "excluded":
+                _d, code, reason = _verdict(excl[0], "read", excl[1])
+                return ctx.deny(excl[0], code, _with_line(reason, where))
+            if verdict == "ask" and ctx.ask_reason is None:
+                ctx.ask_reason = ASK_PREFIX + CODE_ASK_REASON + where
         if nonconst and _code_touches(snip, base, ctx, argw):
             what = _u5_words({"text": snip, "code": ""}, ctx)
             if what:
@@ -2461,7 +3529,9 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
         scanned = list(trusted_dirs)
         for p, zone, _alias in classified + head_classified + extra:
             if p in scanned or p in writes or p in body_only or zone == "Z10" or not os.path.isdir(p) or (
-                    p in info["open_exempt"] and p not in info["read_dirs"]) or p in info["git_exempt"]:
+                    p in info["open_exempt"] and p not in info["read_dirs"]) or p in info["git_exempt"] or (
+                    p in info["cd_targets"] and _cd_then_run(info, vault_n, sources)):
+                # B-698 第 9 節第 4 點：cd 之後只跑程式的，cd 目標夾本身不走訪（交程式碼判斷）；接 git、grep -r 這類照走訪
                 continue  # 真正的磁碟根照走訪，撞上限就「範圍太大」（W2）；/c 這種開關 cmdparse 已不當路徑（V5）；開一個夾不走訪（D-514）
             scanned.append(p)
             scan_zone = _scan_zone(p, zone, vault_n, sources)
@@ -2513,7 +3583,9 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
         return None  # 使用者的區：照 _user_rules 判
 
     checked = set()
-    cd_only = info["list_only"]  # cd 的 Z10b 豁免只給整句只切目錄、列檔名的（cd 進去再跑程式照擋）
+    # cd 的 Z10b 豁免：整句只切目錄、列檔名的；或 cd 之後只跑程式（直譯器跑腳本或 -c，裁定 6：交第 9 節的程式碼判斷）。
+    # git、整夾列出或讀取照擋
+    cd_only = info["list_only"] or _cd_then_run(info, vault_n, sources)
     for p, zone, alias in classified:  # 照抽出的順序，每個路徑先讀、是寫的目標再寫（理由句跟第八輪以前一樣具體）
         decision, code, reason = _verdict(zone, "read", alias)
         if decision == "deny" and not (zone == "Z10b" and p not in writes and (
@@ -2556,6 +3628,8 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
     if ctx.ask:  # 一行程式改工具夾清單（裁定 9）：會擋的都判完了才問
         return Decision("ask", "", SECRET_ACTION, ASK_PREFIX + ASK_TOOLS_CODE,
                         [_row(tool, "ask", "", SECRET_ACTION, command)], vault)
+    if ctx.ask_reason:  # B-698 第 9 節（裁定 4）：程式碼寫入看不出目標
+        return Decision("ask", "", "code", ctx.ask_reason, [_row(tool, "ask", "", "code", command)], vault)
     return Decision("pass", "", TRUSTED_SCRIPT if ctx.trusted else "", "", rows, vault)
 
 

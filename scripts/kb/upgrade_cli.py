@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 
 from kb import guard, journal_cli
-from kb._lib import backup, skeleton, turn, upgrade
+from kb._lib import backup, ledger, schedule, skeleton, turn, upgrade
 from kb._lib import io as kio
 
 NOT_A_VAULT = backup.NOT_A_VAULT
@@ -65,11 +65,20 @@ def _finish_lines(got):
     return lines
 
 
+def _reset_schedule(vault):
+    """換了版：背景比對的排程改指新版（B-698 裁定 1）；回傳值不影響收尾，出錯只記 log。"""
+    try:
+        schedule.ensure(vault)
+    except Exception as e:  # noqa: BLE001
+        ledger.log_error(vault, f"升級後重設排程出錯：{type(e).__name__}: {e}", source="schedule")
+
+
 def _finish(vault, as_json, conversation):
     got = upgrade.finish(vault, turn.current(vault)["turn"])
     if got["already"]:
         _out(as_json, ALREADY.format(version=got["to"]), dict(got, ok=True, message=ALREADY.format(version=got["to"])))
         return 0
+    _reset_schedule(vault)
     lines = _finish_lines(got)
     changed = ([{"path": rel, "action": "modify"} for rel in got["migrated"] + got["skeleton_replaced"]]
                + [{"path": rel, "action": "create"} for rel in got["skeleton_created"]])

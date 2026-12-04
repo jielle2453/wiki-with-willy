@@ -33,6 +33,7 @@ from pathlib import Path
 
 from kb._lib import agenda, batches, cards, entities, inventory, pending, profile, rulings, turn
 from kb._lib.paths import plugin_root
+from kb._lib.shellarg import CURLY_QUOTES, shell_arg  # noqa: F401  搬到 shellarg（B-698），這裡照舊叫得到
 
 SYNC = "kb cards sync"
 CARDING = "references/carding.md"
@@ -87,8 +88,6 @@ UNREADABLE_ADVICE = (
 SKIPPED_TEXT = (("credential", "檔名像密碼或金鑰"), ("placeholder", "只在雲端"), ("too_large", "太大"),
                 ("error", "讀不到"))
 CLOUD_SENTENCE = "請在檔案上按右鍵選保留在這台電腦上，我再整理"
-_SAFE = re.compile(r"[\w./:@+=,\-]+")
-_ESCAPE = re.compile(r'(["\\$`])')
 
 
 class Slot(str):
@@ -98,20 +97,6 @@ class Slot(str):
         return str.__new__(cls, "{" + name + "}")
 
 
-CURLY_QUOTES = frozenset(chr(c) for c in range(0x2018, 0x2020))  # ‘’‚‛“”„‟：PowerShell 也當引號（第二輪修）
-
-
-def shell_arg(arg):
-    """指令參數：安全字元（含中文）照寫，有空白或特殊字元加雙引號、裡面的 " \\ 前面加反斜線；有 $ 或反引號改用單引號
-    （雙引號裡 PowerShell 會展開，manage 第二版測試）；同時又有單引號就給不出來，回 None。"""
-    arg = str(arg)
-    if CURLY_QUOTES & set(arg):  # 彎引號比照「有單引號」：單雙引號都包不住，不給指令
-        return None
-    if "$" in arg or "`" in arg:
-        return None if "'" in arg else f"'{arg}'"
-    if _SAFE.fullmatch(arg):
-        return arg
-    return '"' + _ESCAPE.sub(r"\\\1", arg) + '"'
 
 
 _URI_ENCODE = {'"': "%22", "$": "%24", "`": "%60", "\\": "%5C", "%": "%25"}

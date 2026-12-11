@@ -29,7 +29,13 @@ OFFICE_DIR = "office"
 LO_PROFILE = "_lo_profile"  # 舊位置（工作區底下），守門與 unpack 照樣不給寫
 READY_NAME = "ready.json"  # 工具夾裡的「裝好了」記號：{"python": true, "node": true}
 NODE_PACKAGES = ("docx", "pptxgenjs")
-PY_PACKAGES = ("defusedxml", "lxml", "openpyxl", "pypdfium2")
+PY_PACKAGES = ("defusedxml", "lxml", "openpyxl", "pypdfium2")  # 工具夾裡的套件夾名，認「裝了沒」用
+# setup 裝的版本釘在這裡（B-572 (a)）；python 連相依（et-xmlfile）都要列，--require-hashes 才裝得起來。
+# 升版：改這兩個表，再跑 python tools/office_pins.py 重產 config/office-requirements.txt 的 hash。
+# 已經裝好的（不管哪一版）照舊算裝好，不重裝。
+PY_PINS = {"defusedxml": "0.7.1", "et-xmlfile": "2.0.0", "lxml": "6.2.1", "openpyxl": "3.1.5", "pypdfium2": "5.15.2"}
+NODE_PINS = {"docx": "9.16.2", "pptxgenjs": "4.0.1"}
+PY_REQUIREMENTS = ("config", "office-requirements.txt")  # 相對 plugin 根目錄
 PY_IMPORTS = "import defusedxml, lxml.etree, openpyxl, pypdfium2"
 NODE_REQUIRE = "require('docx'); require('pptxgenjs')"
 VERIFY_TRIES = 4  # 第一次加重試三次
@@ -324,10 +330,19 @@ def setup(timeout=600):
         return out
     started = _clock()
     if need_py:
-        pylib().mkdir(parents=True, exist_ok=True)
+        # --target 沒有 --upgrade 時 pip 不蓋掉已有的套件夾：先清空，裝進來的才會是釘住的版本
+        if _is_reparse(pylib()):  # 是連結就不清（清了會刪到連過去的地方）
+            raise Unavailable(f"python 工具夾是連結，不清它：{pylib()}；刪掉這個連結再跑一次 kb office setup")
+        try:
+            if pylib().exists():
+                shutil.rmtree(pylib())
+            pylib().mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise Unavailable(f"python 工具夾清不掉：{_short(e)}；關掉正在做文件的程式再跑一次 kb office setup") from None
+        req = plugin_root().joinpath(*PY_REQUIREMENTS)
         try:
             code, text = _call([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
-                                "--target", str(pylib()), "--upgrade", *PY_PACKAGES], timeout)
+                                "--require-hashes", "--target", str(pylib()), "-r", str(req)], timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise Unavailable(f"python 套件裝不起來：{_short(e)}") from None
         if code != 0:
@@ -342,7 +357,7 @@ def setup(timeout=600):
         (tools_dir() / "node").mkdir(parents=True, exist_ok=True)
         try:
             code, text = _call([env["npm"], "install", "--prefix", str(tools_dir() / "node"), "--no-audit", "--no-fund",
-                                *NODE_PACKAGES], timeout)
+                                "--save-exact", *(f"{n}@{v}" for n, v in NODE_PINS.items())], timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise Unavailable(f"node 套件裝不起來：{_short(e)}") from None
         if code != 0:
@@ -561,7 +576,7 @@ def pack(vault, folder, to, like=None):
     return out
 
 
-# ---------- 改既有檔：解開給改、打包＋驗（簡化一，jacky 2026-11-05 准） ----------
+# ---------- 改既有檔：解開給改、打包＋驗（簡化一，2026-11-05 定） ----------
 
 EDITABLE = (".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm")  # 巨集檔的 vbaProject.bin 沒改，--like 打包逐位元留著
 META_SUFFIX = ".json"  # 解開的夾旁邊 <夾名>.json：{"like", "from", "name"}（不放夾裡，免得被打包進去）
@@ -629,7 +644,7 @@ def check_excel(vault, path):
 
 def pack_checked(vault, folder, meta):
     """照副本打包（--like）再驗：改過的 XML 能解析、Excel（xlsx）有公式就重算且沒有錯誤值。
-    Word 不用修訂（D-529，jacky 2026-11-05 定）。不過就刪掉打包出來的檔、丟 Refused。
+    Word 不用修訂（D-529，2026-11-05 定）。不過就刪掉打包出來的檔、丟 Refused。
     回 (檔, {"changed": [...], "recalc": {...} 或 None, "recalc_note": 句子或 None})；檔在工作區，檔名不重要（save 蓋回原檔）。"""
     import xml.etree.ElementTree as ET
     folder = resolve_arg(folder)

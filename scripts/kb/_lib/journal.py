@@ -19,7 +19,7 @@ import unicodedata
 from datetime import date, datetime
 from pathlib import Path
 
-from kb._lib import credentials, ledger, turn
+from kb._lib import credentials, ledger, turn, unlock
 from kb._lib import ledger as ledger_mod
 from kb._lib.areas import HOLD_DIR
 from kb._lib import io as kio
@@ -179,8 +179,11 @@ def _find_turn(items, turn_id):
 
 
 def _mask(text, vault=None):
-    """遮值；給了 vault 就把清冊裡的檔名當不遮的字（D-187 (c)）。"""
-    return credentials.mask_secrets(str(text or ""), credentials.known_names(vault))
+    """遮值；給了 vault 就把清冊裡的檔名當不遮的字（D-187 (c)），也先換掉存在憑證管理員的值（B-572 (e)，讀不到照舊）。"""
+    text = str(text or "")
+    if text and vault is not None:
+        text = unlock.mask_saved(text, unlock.values_for_mask(vault))
+    return credentials.mask_secrets(text, credentials.known_names(vault))
 
 
 def _mask_result(result, truncated, vault=None):
@@ -690,6 +693,48 @@ def scrub(vault, mask, mention=None, keep=()):
                 if (mention is not None and row.get("kind") == "turn" and row.get("turn") not in keep
                         and isinstance(row.get("prompt"), str) and mention(row["prompt"])):
                     row["prompt"] = PURGED_TEXT
+                if row != obj:
+                    items[i] = (None, row)
+                    hits.append(i)
+            return bool(hits)
+        _locked_edit(vault, p.stem, edit)
+        total += len(hits)
+    return total
+
+
+MASKED_FIELDS = ("prompt", "result", "note")
+
+
+def mask_saved(vault, values, session_id):
+    """kb unlock save 存好之後（B-572 (e)）：存之前寫進來的值（同一句「記住這組 4821」、這個對話前面說過的）在這個對話
+    各行的問、結果、做了換成 ███；別的對話不動（短值像 2026 會誤遮，不回頭改整本）。
+    檔裡沒有這個值的月不鎖不讀；改到的月重渲染（_locked_edit）。回改到幾行。"""
+    if not session_id:
+        return 0
+    root = Path(vault) / JOURNAL_REL
+    if not root.is_dir():
+        return 0
+    needles = [w for v in values for w in (str(v), json.dumps(str(v), ensure_ascii=False)[1:-1]) if w]
+    total = 0
+    for p in sorted(root.glob("*.jsonl")):
+        if not _MONTH_NAME.match(p.stem):
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not any(w in raw for w in needles):
+            continue
+        hits = []
+
+        def edit(items):
+            for i, (_raw, obj) in enumerate(items):
+                if obj is None or obj.get("session_id") != session_id:
+                    continue
+                row = dict(obj)
+                for k in MASKED_FIELDS:
+                    if isinstance(row.get(k), str):
+                        row[k] = unlock.mask_saved(row[k], values)
                 if row != obj:
                     items[i] = (None, row)
                     hits.append(i)

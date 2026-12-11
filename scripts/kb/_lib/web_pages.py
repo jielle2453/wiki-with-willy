@@ -11,9 +11,13 @@
 POST 一律要 X-Willy: 1、Origin（有的話）要是自己的網址、JSON 64 KB 上限（上傳另計 50 MB）；
 GET /api/open 會在主機上開檔，也要 X-Willy: 1（別的網站的 <img>、連結帶不了自訂標頭）。
 讀檔照守門的分區：.system、.claude、.obsidian、CLAUDE.md（Z7）與根目錄的 AGENTS.md、說不讀的夾（Z10、Z10b）、憑證樣式的檔名一律 404；
-在主機開檔（/api/open）也過同一套，且副檔名要在白名單 OPENABLE。
+在主機開檔（/api/open）也過同一套，且副檔名要在白名單 OPENABLE；程式檔（EXEC_EXTS，跟 Obsidian 同一份）另外說清楚不開，別台也不給下載。
 手機離線排隊（第 4 份，D-358）：/api/act 的 done、edit 可帶 expect（排隊時在首頁看到的 date、start、time、status），
 先用 kb agenda list --all --json 找那件，任一個不同或找不到 → 409「情況變了：…」不執行；
+「詳細」區塊（#94、D-575）：/api/agenda 照 D-289 只給看得到的（agenda.visible），多帶 members、me；
+/api/act 的 set（agenda edit，帶 expect 比 text、whose、owner、repeat、lead_days、note，不同 409；標籤只送加減不比）、
+check（agenda check 的 add／done／undo／remove／edit／move／comment／uncomment）、comment（agenda comment／uncomment）；
+後兩個逐筆、不比 expect、不給復原、不進離線排隊。多人庫拿掉留言只能拿掉自己的（by 要是 me）。
 /api/note 收 {"append": "<字>", "at": "<時間>"}：只在 系統/隨手記.md 檔尾加一行「<字>（手機離線時記的，<時間>）」，不比 base。
 """
 import hashlib
@@ -62,12 +66,26 @@ OPENABLE = {".pdf", ".txt", ".md", ".csv", ".rtf", ".doc", ".docx", ".docm", ".d
             ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".heic", ".tif", ".tiff", ".svg",
             ".mp3", ".m4a", ".wav", ".mp4", ".mov", ".avi",
             ".zip", ".dwg", ".dxf", ".skp"}
+# 點一下就會執行的副檔名（B-572）：跟 obsidian/main.js 的 EXEC_EXTS 同一份（test_lib_web_pages 比對）
+EXEC_EXTS = {".exe", ".bat", ".cmd", ".com", ".scr", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+             ".hta", ".lnk", ".url", ".msi", ".msp", ".msc", ".jar", ".reg", ".cpl", ".pif", ".chm", ".scf", ".appref-ms",
+             ".application", ".command", ".app"}
+IS_PROGRAM = "這份是程式檔，為了安全不從這裡開；確定要開請到檔案總管開：{path}"
+IS_PROGRAM_FAR = "這份是程式檔，為了安全不從這裡開；確定要開請到主機的檔案總管開"
 ROOT_HIDDEN = ("claude.md", "agents.md")  # 知識庫根目錄給 AI 的指示（Claude 版、Codex 版）：不給看
 NOTE_CONFLICT = "別的地方剛改過，已重新載入"
 NOTE_APPEND = "{text}（手機離線時記的，{at}）"
 NOTE_APPEND_MAX = 2000
-EXPECT_KEYS = ("date", "start", "time", "status")
-EXPECT_ACTIONS = ("done", "edit")
+EXPECT_KEYS = ("date", "start", "time", "status", "text", "whose", "owner", "repeat", "lead_days", "note")
+EXPECT_ACTIONS = ("done", "edit", "set")
+QUEUE_EXPECT = ("date", "start", "time", "status")  # done、edit（離線排隊）收的
+SET_EXPECT = ("text", "whose", "owner", "repeat", "lead_days", "note")  # set（「詳細」區塊，D-575）收的
+SET_LABEL = {"text": "說明", "whose": "誰的", "owner": "負責人", "repeat": "重複", "lead_days": "提前天數", "note": "註記"}
+REPEATS = ("每週", "每月", "每年", "不重複")
+LEAD_MAX = 365
+TEXT_MAX = 200
+COMMENT_MAX = 500
+CHECK_OPS = ("add", "done", "undo", "remove", "edit", "move", "comment", "uncomment")
 CHANGED = "情況變了：{}"
 STATUS_SAID = {"done": "已經做完了", "cancelled": "已經取消了", "open": "又打開了"}
 UPLOAD_OK = "已放進暫存區，AI 會接著整理"
@@ -80,6 +98,8 @@ _FID = re.compile(r"^f-[0-9A-Za-z]+$")
 _EID = re.compile(r"^e-[0-9A-Za-z]+$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_SUB = re.compile(r"^c-[0-9a-f]{1,12}$")
+_MID = re.compile(r"^m-[0-9a-f]{1,12}$")
 _BAD_NAME = re.compile(r'[<>:"|?*\x00-\x1f]')
 _lock = threading.Lock()
 
@@ -314,8 +334,30 @@ def _read_only(handler, vault, args, shape, wrap=None):
 
 
 def _agenda(handler, vault, params):
-    """日程頁（D-361）：kb agenda list --all --json（含過去、做完、取消的）。"""
-    _read_only(handler, vault, ["agenda", "list", "--all", "--json"], dict)
+    """日程頁（D-361）：kb agenda list --all --json（含過去、做完、取消的）；照 D-289 只給看得到的（D-575），
+    多帶 members（「詳細」區塊的負責人、誰的選單；單人庫 []）與 me（這台的人，單人 None）。"""
+    from kb._lib import agenda, people
+    code, out, err = run_kb(vault, ["agenda", "list", "--all", "--json"])
+    got = _parse(out) if code == 0 else None
+    if not isinstance(got, dict) or not isinstance(got.get("items"), list):
+        _json(handler, 502, {"error": outcome(code, out, err)[1] if code else "沒做成：回的看不懂"})
+        return
+    got["items"] = agenda.visible(vault, [i for i in got["items"] if isinstance(i, dict)])
+    seen = {i.get("id") for i in got["items"]}
+    for i in got["items"]:  # 前後關係、歷程會帶對方的字：看不到的拿掉（--all 時 kb 不過濾）；網頁不用歷程
+        i.pop("history", None)
+        links = i.get("links")
+        if isinstance(links, dict):
+            for k, v in list(links.items()):
+                if isinstance(v, list):
+                    links[k] = [x for x in v if not isinstance(x, dict) or x.get("id") in seen]
+                elif isinstance(v, dict) and v.get("id") not in seen or isinstance(v, str) and k == "duplicate_of" and v not in seen:
+                    links[k] = None
+    if isinstance(got.get("conflicts"), list):
+        got["conflicts"] = [c for c in got["conflicts"] if not isinstance(c, dict) or c.get("id") in seen]
+    got["members"] = people.members(vault) if people.multi(vault) else []
+    got["me"] = people.me(vault)  # 「詳細」區塊：自己的進度留言才給拿掉鈕（單人 None＝都是自己的）
+    _json(handler, 200, got)
 
 
 def _pending(handler, vault, params):
@@ -500,6 +542,14 @@ def open_file(target):
         subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", target])  # noqa: S603
 
 
+def is_executable(path):
+    """副檔名是可執行的嗎；Windows 會吃掉結尾的點與空白（「a.exe.」就是 a.exe），先去掉再看。"""
+    parts = [x for x in re.split(r"[\\/]", str(path or "")) if x]
+    name = (parts[-1] if parts else "").rstrip(". ")
+    dot = name.rfind(".")
+    return dot > 0 and name[dot:].lower() in EXEC_EXTS
+
+
 def _lookup(handler, vault, params):
     """id → kb lookup --id 的結果；id 不對送 400 回 None；kb 不成回 {"error": 句子}。"""
     fid = str(params.get("id") or "")
@@ -527,7 +577,9 @@ def _open(handler, vault, params):
     url, path = str(target.get("url") or ""), str(target.get("path") or "")
     web_url = url if re.match(r"^https?://", url, re.I) else ""
     if not _is_local(handler):
-        if path:
+        if path and is_executable(path):
+            _json(handler, 200, {"ok": False, "message": IS_PROGRAM_FAR})
+        elif path:
             _json(handler, 200, {"download": f"/api/file?id={quote(got['id'])}"})
         elif web_url:
             _json(handler, 200, {"url": web_url})
@@ -542,12 +594,18 @@ def _open(handler, vault, params):
         _json(handler, 200, {"ok": False, "message": NETWORK.format(path=native)})
         return
     if not web_url:
+        if is_executable(native):
+            _json(handler, 200, {"ok": False, "message": IS_PROGRAM.format(path=native)})
+            return
         if os.path.splitext(native)[1].lower() not in OPENABLE:
             _json(handler, 200, {"ok": False, "message": NO_KIND.format(path=native)})
             return
         real = resolve_file(vault, native)  # 跟 /api/file 同一套：說不讀的夾、憑證名、知識庫外沒登記的都不開
         if real is None:
             _json(handler, 200, {"ok": False, "message": NOT_FROM_WEB})
+            return
+        if is_executable(real):  # 連結解出來是程式檔
+            _json(handler, 200, {"ok": False, "message": IS_PROGRAM.format(path=real)})
             return
         if os.path.splitext(real)[1].lower() not in OPENABLE:  # 連結解出來是別種檔
             _json(handler, 200, {"ok": False, "message": NO_KIND.format(path=real)})
@@ -583,7 +641,7 @@ def _file(handler, vault, params):
         return
     target = got.get("open") if isinstance(got.get("open"), dict) else {}
     path = resolve_file(vault, target.get("path")) if not got.get("error") else None
-    if path is None:
+    if path is None or is_executable(path):  # 程式檔不給下載（開原檔那邊已說清楚）
         _error(handler, 404)
         return
     size = os.path.getsize(path)
@@ -608,7 +666,7 @@ def _file(handler, vault, params):
 
 def _id(body, key="id"):
     v = body.get(key)
-    if not isinstance(v, str) or not _ID.match(v):
+    if not isinstance(v, str) or not _ID.fullmatch(v):
         raise Bad(f"{key} 不對")
     return v
 
@@ -617,7 +675,7 @@ def _opt(body, key, rx):
     v = body.get(key)
     if v is None or v == "":
         return None
-    if not isinstance(v, str) or not rx.match(v):
+    if not isinstance(v, str) or not rx.fullmatch(v):
         raise Bad(f"{key} 格式不對")
     return v
 
@@ -649,6 +707,11 @@ def _act(handler, vault, params):
     try:
         if not isinstance(body, dict) or not isinstance(body.get("action"), str) or body["action"] not in ACTIONS:
             raise Bad("不認得的動作")
+        if body["action"] == "set":
+            _set_check(vault, body)
+            if "expect" in body:
+                _expect_shape(body)
+            _seen(vault, _id(body))
         changed = _expect(vault, body) if body["action"] in EXPECT_ACTIONS and "expect" in body else None
         if changed is not None:
             status, res = changed
@@ -657,16 +720,30 @@ def _act(handler, vault, params):
     except Bad as e:
         _error(handler, 400, str(e))
         return
+    except Hidden:
+        _json(handler, 404, {"ok": False, "message": NOT_FOUND, "undo": None})
+        return
     _json(handler, status, res)
+
+
+def _expect_shape(body):
+    """expect 的格式：不對丟 Bad（400），先於看不看得到的判斷。"""
+    exp = body.get("expect")
+    is_set = body.get("action") == "set"
+    keys = SET_EXPECT if is_set else QUEUE_EXPECT
+    if (not isinstance(exp, dict) or not exp or any(k not in keys for k in exp)
+            or any(not (v is None or isinstance(v, str) or (is_set and (
+                (isinstance(v, list) and all(isinstance(x, str) for x in v)) or (isinstance(v, int) and not isinstance(v, bool)))))
+                   for v in exp.values())):
+        raise Bad("expect 不對")
+    return exp
 
 
 def _expect(vault, body):
     """離線排隊送來的（第 4 份）：那件現在的 date、start、time、status 跟 expect 一樣才做；回 None（照做）或 (狀態碼, 回應)。
     日程讀不到回 503（排隊留著再送），那件不在或欄位不同回 409。"""
-    exp = body.get("expect")
-    if (not isinstance(exp, dict) or not exp or any(k not in EXPECT_KEYS for k in exp)
-            or any(v is not None and not isinstance(v, str) for v in exp.values())):
-        raise Bad("expect 不對")
+    exp = _expect_shape(body)
+    is_set = body.get("action") == "set"
     aid = _id(body)
     code, out, err = run_kb(vault, ["agenda", "list", "--all", "--json"])
     data = _parse(out) if code == 0 else None
@@ -677,7 +754,14 @@ def _expect(vault, body):
     if it is None:
         return 409, {"ok": False, "message": CHANGED.format("這件已經不在日程上了"), "undo": None}
     name = f"「{it.get('text') or aid}」"
-    for k in EXPECT_KEYS:
+    if is_set:
+        for k in SET_EXPECT:
+            if k in exp and _norm(k, exp[k]) != _norm(k, it.get(k)):
+                now = _show(k, it.get(k))
+                said = f"{name}的{SET_LABEL[k]}已經{'改成 ' + now if now else '拿掉了'}"
+                return 409, {"ok": False, "message": CHANGED.format(said), "undo": None}
+        return None
+    for k in QUEUE_EXPECT:
         if k not in exp or (exp[k] or "") == (it.get(k) or ""):
             continue
         now = it.get(k) or ""
@@ -814,7 +898,207 @@ def _inferred_move(vault, body):
     return 200, {"ok": ok, "message": msg, "undo": {"action": "edit", "id": aid, "date": back} if ok and back else None}
 
 
+# ---------- 「詳細」區塊（#94、D-575）：set、check、comment ----------
+
+def _norm(k, v):
+    """比對用的寫法：清單排序（whose 空、team 都算全隊）、數字與字照字串、空的都算 ""。"""
+    if k == "whose":
+        return ("team",) if v in (None, "", "team", []) else tuple(sorted(v)) if isinstance(v, list) else (str(v),)
+    if k == "owner":
+        return tuple(sorted(v)) if isinstance(v, list) else () if v in (None, "") else (str(v),)
+    if k == "repeat":
+        from kb._lib import agenda
+        v = agenda.show(v) if isinstance(v, dict) else v  # 存的是 {every, from}，網頁給的是 每月 之類
+        return "" if v in (None, "", agenda.NO_REPEAT) else str(v)
+    return "" if v is None else str(v)
+
+
+def _show(k, v):
+    n = _norm(k, v)
+    if k == "whose":
+        return "全隊" if n == ("team",) else "、".join(n)
+    return "、".join(n) if isinstance(n, tuple) else n
+
+
+def _free(v, key, lo, hi, flag=False):
+    """自由輸入的字：lo～hi 字；當位置參數傳的不以 - 開頭（不會被當成旗標），--旗標=值 傳的只擋 -- 開頭。"""
+    if not isinstance(v, str) or not lo <= len(v.strip()) <= hi or v.strip().startswith("--" if flag else "-"):
+        raise Bad(f"{key} 不對")
+    return v.strip()
+
+
+def _names(vault, v, key):
+    from kb._lib import people
+    members = people.members(vault) if people.multi(vault) else []
+    if not isinstance(v, list) or any(not isinstance(n, str) or n not in members for n in v) or len(set(v)) != len(v):
+        raise Bad(f"{key} 要從成員選")
+    return v
+
+
+def _tags(v, key):
+    from kb._lib import agenda
+    if not isinstance(v, list) or any(not isinstance(t, str) for t in v):
+        raise Bad(f"{key} 不對")
+    return [_free(t, key, 1, agenda.TAG_LEN, flag=True) for t in v]
+
+
+def _set_check(vault, body):
+    """set 的格式先驗（叫 kb 前、比 expect 前）；回 {欄: 值}。"""
+    from kb._lib import agenda
+    _id(body)
+    got = {}
+    if "text" in body:
+        got["text"] = _free(body["text"], "text", 1, TEXT_MAX, flag=True)
+    if "whose" in body:
+        w = body["whose"]
+        got["whose"] = "team" if w == "team" else _names(vault, w, "whose")
+        if got["whose"] == []:
+            raise Bad("whose 要勾成員或全隊")
+    if "owner" in body:
+        got["owner"] = _names(vault, body["owner"], "owner")
+    if "repeat" in body:
+        if body["repeat"] not in REPEATS:
+            raise Bad("repeat 不對")
+        got["repeat"] = body["repeat"]
+    if "lead_days" in body:
+        n = body["lead_days"]
+        if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n <= LEAD_MAX:
+            raise Bad("lead_days 不對")
+        got["lead_days"] = n
+    if "note" in body:
+        n = body["note"]
+        if not isinstance(n, str) or len(n) > agenda.NOTE_MAX or n.strip().startswith("--"):
+            raise Bad("note 不對")
+        got["note"] = n
+    for k in ("tag_add", "tag_remove"):
+        if k in body:
+            got[k] = _tags(body[k], k)
+    if not got:
+        raise Bad(NOTHING_TO_EDIT)
+    return got
+
+
+def _set(vault, body):
+    """「詳細」區塊按「存」：只送跟現在不同的欄位（標籤只送加減）；復原帶改之前的值，原本空的提前天數清不掉、不復原。"""
+    aid = _id(body)
+    got = _set_check(vault, body)
+    it = _item(vault, aid) or {}
+    from kb._lib import agenda
+    have = {agenda.tag_key(t) for t in it.get("tags") or []}
+    args, back = [], {}
+    for k in SET_EXPECT:
+        if k not in got or _norm(k, got[k]) == _norm(k, it.get(k)):
+            continue
+        v = got[k]
+        flag = "lead-days" if k == "lead_days" else k
+        if k == "whose":
+            v = "全隊" if v == "team" else ",".join(v)
+        elif k == "owner":
+            v = ",".join(v) or "無"
+        args.append(f"--{flag}={v}")
+        old = it.get(k)
+        if k == "lead_days" and old is None:
+            continue
+        back[k] = {"whose": old if isinstance(old, list) and old else "team", "owner": old if isinstance(old, list) else [],
+                   "repeat": _norm("repeat", old) or "不重複", "note": old or ""}.get(k, old)
+    add = [t for t in got.get("tag_add", []) if agenda.tag_key(t) not in have]
+    drop = [t for t in it.get("tags") or [] if agenda.tag_key(t) in {agenda.tag_key(x) for x in got.get("tag_remove", [])}]
+    args += [f"--tag={t}" for t in got.get("tag_add", [])] + [f"--untag={t}" for t in got.get("tag_remove", [])]
+    if add:
+        back["tag_remove"] = add
+    if drop:
+        back["tag_add"] = drop
+    if not args:
+        return 200, {"ok": False, "message": NOTHING_TO_EDIT, "undo": None}
+    ok, msg, _out = _run_act(vault, ["agenda", "edit", aid] + args)
+    return 200, {"ok": ok, "message": msg, "undo": dict({"action": "set", "id": aid}, **back) if ok and back else None}
+
+
+NOT_YOURS = "只能拿掉自己的留言"
+NOT_FOUND = "找不到這件"
+
+
+class Hidden(Exception):
+    """那件不在或這台的人看不到（D-289）：回 404「找不到這件」，不帶那件的內容（裁定 10）。"""
+
+
+def _seen(vault, aid):
+    from kb._lib import people
+    it = _item(vault, aid)
+    if it is None or not people.visible(it.get("whose"), people.me(vault)):
+        raise Hidden()
+
+
+def _own(vault, aid, mid, sub=None):
+    """多人庫只能拿掉自己的留言（#94 裁定 2）：那則的 by 不是這台的人 → 400；找不到交給 kb 說。單人庫不擋。"""
+    from kb._lib import agenda, people
+    me = people.me(vault)
+    it = _item(vault, aid)
+    if me is None or it is None:
+        return
+    pub = agenda.public(it)
+    rows = pub.get("comments") or []
+    if sub is not None:
+        rows = next((c.get("comments") or [] for c in pub.get("checklist") or [] if c.get("id") == sub), [])
+    hit = next((m for m in rows if m.get("id") == mid), None)
+    if hit is None or hit.get("by") not in (None, "", me):  # 沒寫作者的舊留言誰都能拿掉（裁定 8）；找不到完全相同的那則不交給 kb（裁定 9）
+        raise Bad(NOT_YOURS)
+
+
+def _check(vault, body):
+    """子項（D-552）：一個動作一次送，不比 expect、不給復原。"""
+    from kb._lib import agenda
+    aid, op = _id(body), body.get("op")
+    if op not in CHECK_OPS:
+        raise Bad("op 不對")
+    args = ["agenda", "check", op, aid]
+    if op != "add":
+        sub = body.get("sub")
+        if not isinstance(sub, str) or not _SUB.fullmatch(sub):
+            raise Bad("sub 不對")
+        args.append(sub)
+    if op in ("add", "edit"):
+        args.append(_free(body.get("text"), "text", 1, agenda.SUB_TEXT_MAX))
+    elif op == "comment":
+        args.append(_free(body.get("text"), "text", 1, COMMENT_MAX))
+    elif op == "uncomment":
+        mid = body.get("mid")
+        if not isinstance(mid, str) or not _MID.fullmatch(mid):
+            raise Bad("mid 不對")
+        _seen(vault, aid)
+        _own(vault, aid, mid, sub=args[-1])
+        args.append(mid)
+    elif op == "move":
+        to = body.get("to")
+        if not isinstance(to, int) or isinstance(to, bool) or not 1 <= to <= agenda.SUB_MAX:
+            raise Bad("to 不對")
+        args.append(f"--to={to}")
+    _seen(vault, aid)
+    ok, msg, _out = _run_act(vault, args)
+    return 200, {"ok": ok, "message": msg, "undo": None}
+
+
+def _comment(vault, body):
+    """進度留言（D-565）：加一則或拿掉一則；不給復原。"""
+    aid = _id(body)
+    if "remove" in body:
+        mid = body["remove"]
+        if not isinstance(mid, str) or not _MID.fullmatch(mid):
+            raise Bad("remove 不對")
+        _seen(vault, aid)
+        _own(vault, aid, mid)
+        args = ["agenda", "uncomment", aid, mid]
+    else:
+        args = ["agenda", "comment", aid, _free(body.get("text"), "text", 1, COMMENT_MAX)]
+        _seen(vault, aid)
+    ok, msg, _out = _run_act(vault, args)
+    return 200, {"ok": ok, "message": msg, "undo": None}
+
+
 ACTIONS = {
+    "set": _set,
+    "check": _check,
+    "comment": _comment,
     "done": _done,
     "reopen": _simple(["agenda", "reopen"]),
     "edit": _edit,

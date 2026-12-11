@@ -126,7 +126,7 @@ def _has_saved_value(vault, message, payload):
     try:
         from kb._lib import unlock
 
-        return any(value in message for value in unlock.saved_values(vault))
+        return any(value in message for value in unlock.saved_values_cached(vault))  # 跟寫日誌的遮值共用一次讀
     except BaseException as e:  # noqa: BLE001  比不到只少一層，照常寫日誌
         _log(e, payload)
         return False

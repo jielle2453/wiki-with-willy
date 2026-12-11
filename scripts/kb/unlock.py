@@ -4,12 +4,14 @@
 總資料夾只從 cwd 往上找，不收 --vault（同 kb convert 裁定 15：會把密碼帶給 AI 的子命令不准由參數指定總資料夾）。
 成功句與拒絕句一字不差，拒絕 exit 3，人讀輸出不印編號。對話裡跑 get 時回合記 secret_shown（Stop 不記那句回答）。
 終端機跑的 save、forget、authorize、revoke 記一段工作日誌程式段（不帶值），對話裡叫的併進回合；get、list 只讀不記。
+save 存好之後，存之前寫下的客戶原話（回合的問、工作日誌、網頁對話紀錄）裡的這個值換成 ███（B-572 (e)，turn_cli.mask_saved_value）。
 """
 import argparse
 import json
 import os
+import sys
 
-from kb import guard, journal_cli
+from kb import guard, journal_cli, turn_cli
 from kb._lib import io as kio
 from kb._lib import turn, unlock
 
@@ -55,6 +57,10 @@ def _out(as_json, lines, payload):
 def _save(vault, args, as_json, conversation, turn_id):
     name = unlock.check_name(args.name)
     replaced = unlock.save(vault, args.kind, name, args.value)
+    try:
+        turn_cli.mask_saved_value(vault, args.value)  # 存之前已寫下的客戶原話（同一句）也遮掉（B-572 (e)）
+    except Exception as e:  # noqa: BLE001  遮不到不擋存密碼
+        print(f"之前的紀錄沒遮到：{type(e).__name__}", file=sys.stderr)
     kind = unlock._kind(args.kind)
     journal_cli.record_program_or_warn(vault, f"存密碼：{name}（{kind}）", [], "unlock save", conversation)
     line = REPLACED.format(name=name) if replaced else SAVED.format(name=name, kind=kind)

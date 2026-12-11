@@ -857,6 +857,8 @@ class Chat:
         self.seq += 1
         self.state["seq"] = self.seq  # 紀錄被清光、寫不進去也不重用編號（開著的網頁認 seq）
         self._changed()
+        from kb._lib import unlock
+        unlock.values_for_mask(self.vault, fresh=True)  # 常駐程式：每則重讀一次存值（B-572 (e)），這則裡的 _mask 都用這份
         row = {"seq": self.seq, "t": _iso(_time()), "who": who, "text": self._mask(text) if text else ""}
         if card is not None:
             row["card"] = _mask_deep(card, self._mask)

@@ -5,6 +5,7 @@ note、redact 進來的字一律再過 mask_secrets（多遮不改）；工作�
 note、redact 先改 jsonl（永久紀錄優先）再改回合檔；鎖等 30 秒，等不到印一句 exit 3、什麼都沒寫（測試後修正 M4）。
 approve、note 收 --turn <回合>（card-maker，D-195）：改那個回合（整批整理的 job 回合，dispatch 給的指令帶它），
 回合不存在印「回合不存在：<代號>」exit 3。
+mask_saved_value 給 kb unlock save：存好後把存之前寫下的客戶原話裡的那個值換成 ███（B-572 (e)），跟 redact 共用改 versions 的那段。
 """
 import argparse
 import json
@@ -62,17 +63,43 @@ def _redact(vault, text):
     turn.set_prompt_head(vault, t.get("session_id"), head)
     # 原回合與接著它的每個回合（連退幾次就幾個），turn.json 都存著這句問：turn 或 journal_turn 等於 key 的都改（R3-L2）
     key = turn.journal_key(t)
+    _rewrite_heads(vault, lambda data, old: head if key in (data.get("turn"), data.get("journal_turn")) else old)
+    print(f"這一句的問已改成：「{head}」")
+    return 0
+
+
+def _rewrite_heads(vault, fn):
+    """versions/*/turn.json 的 prompt_head 換成 fn(data, 原來的)；沒變的不寫（redact 與存密碼後遮值共用）。"""
     root = Path(vault) / turn.VERSIONS_REL
     for meta in sorted(root.glob("*/turn.json")) if root.is_dir() else []:
         try:
             data = read_json(meta, {}) or {}
         except ValueError:
             continue
-        if key in (data.get("turn"), data.get("journal_turn")):
-            data["prompt_head"] = head
+        old = data.get("prompt_head")
+        new = fn(data, old)
+        if new != old:
+            data["prompt_head"] = new
             write_json_atomic(meta, data)
-    print(f"這一句的問已改成：「{head}」")
-    return 0
+
+
+def mask_saved_value(vault, value):
+    """kb unlock save 存好之後（B-572 (e)）：存之前寫下的客戶原話（同一句「記住這組 4821」）裡的這個值換成 ███：
+    這一句的回合檔；這個對話的 versions turn.json 與工作日誌各行（問／結果／做了）；網頁對話紀錄（只在本機、對不上回合，整份）。
+    別的對話不回頭改（短值會誤遮）。短於 SAVED_VALUE_MIN 不做。"""
+    from kb._lib import unlock, web_chat
+    values = [value]
+    mask = lambda s: unlock.mask_saved(s, values)  # noqa: E731
+    if mask(value) == value:
+        return
+    t = turn.last(vault)
+    sid = (t or {}).get("session_id")
+    if t is not None and isinstance(t.get("prompt_head"), str) and mask(t["prompt_head"]) != t["prompt_head"]:
+        turn.set_prompt_head(vault, sid, mask(t["prompt_head"]))
+    if sid:
+        _rewrite_heads(vault, lambda data, old: mask(old) if isinstance(old, str) and data.get("session_id") == sid else old)
+        journal.mask_saved(vault, values, sid)
+    web_chat.scrub(vault, mask)
 
 
 def run(args):

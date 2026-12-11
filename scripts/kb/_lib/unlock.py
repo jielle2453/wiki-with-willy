@@ -13,6 +13,7 @@ CRED_PERSIST_LOCAL_MACHINE），標準函式庫就做得到。每筆的 TargetNa
 import os
 import re
 import sys
+import time
 from datetime import date
 from pathlib import Path
 
@@ -215,6 +216,7 @@ def save(vault, kind, name, value):
     old = find(vault, name)
     target = f"{_base(vault)}{kind}/{name}"
     _backend().write(target, value, name)
+    _drop_cache()
     if old and old[1] != target:
         _backend().delete(old[1])
     return old is not None
@@ -250,12 +252,69 @@ def saved_values(vault):
     return values
 
 
+# 遮客戶打的字用（B-572 (e)）：同一個知識庫 SAVED_CACHE_SECONDS 秒內只讀一次憑證管理員，一次 hook、一次寫入不逐行讀；
+# 讀不到的例外也記著。key 帶 BACKEND，測試換替身不會讀到舊的；save、forget 清掉
+SAVED_CACHE_SECONDS = 60
+_SAVED_CACHE = {}
+
+
+def saved_values_cached(vault, fresh=False):
+    """同 saved_values，但照上面的快取；fresh 重讀（網頁伺服器常駐，每寫一則先重讀一次）。讀不到照樣丟。"""
+    key = (str(vault), id(BACKEND))
+    now = time.monotonic()
+    hit = _SAVED_CACHE.get(key)
+    if hit and not fresh and now - hit[0] < SAVED_CACHE_SECONDS:
+        if isinstance(hit[1], Exception):
+            raise hit[1]
+        return list(hit[1])
+    try:
+        values = saved_values(vault)
+    except Exception as e:
+        _SAVED_CACHE[key] = (now, e)
+        raise
+    _SAVED_CACHE[key] = (now, list(values))
+    return list(values)
+
+
+def values_for_mask(vault, fresh=False):
+    """遮值用的存值；沒 vault、不是 Windows、沒編號、憑證管理員壞了一律回空清單（照舊只遮關鍵詞，不擋）。"""
+    if vault is None:
+        return []
+    try:
+        return saved_values_cached(vault, fresh)
+    except Exception:  # noqa: BLE001  讀不到只少一層遮
+        return []
+
+
+def mask_saved(text, values):
+    """句子裡跟存值一模一樣的字串換成 ███（長的先換；值裡的空白也比壓成一格的寫法，prompt_head 壓過空白）。
+    短於 SAVED_VALUE_MIN 的值不比。沒命中原樣回。"""
+    if not text or not values:
+        return text
+    from kb._lib.credentials import MASK
+    keys = set()
+    for v in values:
+        v = str(v or "")
+        for w in (v, " ".join(v.split())):
+            if len(w) >= SAVED_VALUE_MIN:
+                keys.add(w)
+    if not keys:
+        return text
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(keys, key=len, reverse=True)))
+    return pattern.sub(MASK, str(text))
+
+
+def _drop_cache():
+    _SAVED_CACHE.clear()
+
+
 def forget(vault, name, turn_id):
     """刪那一筆，連用它授權的種類一起拿掉（unlock.json）。回拿掉的種類 label 清單。"""
     hit = find(vault, name)
     if hit is None:
         raise Refused(NOT_SAVED.format(check_name(name)))
     _backend().delete(hit[1])
+    _drop_cache()
     credential = f"{hit[0]}/{check_name(name)}"
 
     def fn(data):

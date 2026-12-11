@@ -3072,3 +3072,118 @@ details summary {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* 日程的新欄位（#94）：一列後面的小元件、「詳細」區塊；沿用 tag、avatar、input、btn */
+.todo > .bit,
+.todo > .more {
+  flex: none;
+}
+
+.bit.owners {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.more {
+  color: var(--gray-5, #8a8984);
+  font-size: var(--fs-small);
+}
+
+.detail {
+  flex-direction: column;
+}
+
+.detail-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.detail-label {
+  flex: none;
+  width: 4.5em;
+  color: #55544f;
+  font-size: var(--fs-small);
+}
+
+.detail-picks,
+.detail-pick,
+.detail-add,
+.detail-sub,
+.detail-talk {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+}
+
+.detail-list {
+  display: flex;
+  flex: 1 1 260px;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.detail-sub-notes {
+  width: 100%;
+  padding-left: 32px;
+}
+
+.icon-btn.tiny {
+  width: 24px;
+  height: 24px;
+}
+
+.row-bits {
+  display: contents;
+}
+
+/* 首頁「這週」的列也有「詳細」（#94 裁定 12） */
+.week-row {
+  flex-wrap: wrap;
+}
+
+@media (hover: hover) {
+  .week-row:hover .row-actions,
+  .week-row:focus-within .row-actions {
+    opacity: 1;
+  }
+}
+
+.week-row > .detail {
+  padding-left: 0;
+}
+
+/* 中間欄窄（<1200px）：小元件換到標題下面第二行，標題至少一行（#94 裁定 11） */
+@media (max-width: 1199px) {
+  .todo > .row-bits,
+  .week-row > .row-bits {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px var(--s1);
+    order: 1;
+    flex: 1 0 100%;
+    padding: 0 0 var(--s1) 44px;
+  }
+
+  .week-row > .row-bits {
+    padding-left: calc(64px + var(--s3));
+  }
+
+  .todo > .form-row,
+  .todo > .guess,
+  .week-row > .form-row {
+    order: 2;
+  }
+
+  .todo-text,
+  .week-row .linkish {
+    min-width: 6em;
+  }
+
+  .row-bits:empty {
+    display: none;
+  }
+}

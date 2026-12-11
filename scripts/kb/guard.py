@@ -2015,7 +2015,7 @@ def _code_touches(code, base, ctx, args=None):
 
 
 # ---- 第 9 節（B-698、裁定 4、5、D-574）：程式碼裡每個寫、刪、覆蓋呼叫各自判目標 ----
-UNKNOWN_WRITE_DECISION = "ask"  # 裁定 4（jacky 12-03「放寬吧」）：判不出寫到哪的要問；改成擋只改這一行（"deny"）
+UNKNOWN_WRITE_DECISION = "ask"  # 裁定 4（12-03 定）：判不出寫到哪的要問；改成擋只改這一行（"deny"）
 CODE_ASK_REASON = "這段程式會寫檔，看不出寫到哪裡，可能寫進知識庫或原檔。"
 LINE_TAIL = "第 {n} 行：「{line}」。"  # 那行包在「」裡（理由句「」外不放英文，test_guard_decide 守著）
 
@@ -3715,12 +3715,22 @@ def secret_action(command, tool, vault, cwd=None):
     登記工具夾 kb tools add（D-564，登記後那裡的程式不判內容）。是回理由句，不是回 None。參數照 kb 自己的 argparse 認（縮寫、--x=值、順序都一樣）；
     子命令那個字、或 unlock／ruling／convert 的參數裡有看不出實際值的字（變數、萬用字元），認不出來，照 ask。
     argparse 拆不過的不問：守門用的就是 kb.py 跑的那一份 argparse，拆不過 kb 就什麼都不做。
-    #50：後面接 # 註解時殼不會把註解傳給 kb：每個可能的註解開頭都截掉再認一次，任何一種是密碼動作就問。"""
+    #50：後面接 # 註解時殼不會把註解傳給 kb：每個可能的註解開頭都截掉再認一次，任何一種是密碼動作就問。
+    PowerShell 下整句拆不過（_PARSE_FAIL）先不下結論：截掉註解後有一種是密碼動作就用那句理由；有一種拆得過又不是，放行
+    （拆不過是因為帶了註解）；全都拆不過才照 ASK_UNKNOWN 問。"""
+    parse_fail = clean = False
     for cut in [None] + cmdparse.comment_cuts(command, tool):
         ask = _secret_action_one(command if cut is None else command[:cut].rstrip(), tool, vault, cwd)
-        if ask is not None:
+        if ask is _PARSE_FAIL:
+            parse_fail = True
+        elif ask is not None:
             return ask
-    return None
+        else:
+            clean = True
+    return ASK_UNKNOWN if parse_fail and not clean else None
+
+
+_PARSE_FAIL = object()  # _secret_action_one：PowerShell 下 argparse 拆不過（secret_action 再看截掉註解的版本）
 
 
 def _ps_quote_trick(parsed):
@@ -3763,7 +3773,7 @@ def _secret_action_one(command, tool, vault, cwd=None):
     except SystemExit:
         if tool == "Bash" or any(a in ("-h", "--help") for a in argv):
             return None  # --help 只印說明；Bash 傳參數跟這裡拆的一樣，拆不過的 kb 也拆不過，什麼都不做
-        return ASK_UNKNOWN  # PowerShell（或不知道哪個殼）：傳給 kb 的可能跟這裡拆的不一樣，照問（資安審查 #5，B-557）
+        return _PARSE_FAIL  # PowerShell（或不知道哪個殼）：傳給 kb 的可能跟這裡拆的不一樣，secret_action 照問（資安審查 #5，B-557）
     command_name = getattr(args, "command", None)
 
     def m(word):  # 只對代入的名稱遮值；固定句不過遮值，「可能」這類字才不會被當成值遮掉（B-424 (1)）

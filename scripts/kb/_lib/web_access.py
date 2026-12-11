@@ -16,7 +16,7 @@ wiki-with-willy/<知識庫編號>/網頁/Cloudflare）；kb unlock 只認密碼�
 → 只改 include 裡的信箱規則（{"email": {"email": …}}，其他規則原樣）→ PUT 同一網址整份寫回。
 每次讀到或寫回 policy，web_cli 用 allow_of 抄一份信箱與網域（{"email_domain": {"domain": …}}）記進這台的 web.json；
 其他種規則（群組、everyone 等）這台不認，那些人從手機進不來。
-API 底址 https://api.cloudflare.com/client/v4（環境變數 WIKI_WITH_WILLY_CF_API 可換，只給測試）。
+API 底址 https://api.cloudflare.com/client/v4（環境變數 WIKI_WITH_WILLY_CF_API 可換，只收 https://；請求帶權杖，http 的半路就被看光）。
 """
 import base64
 import binascii
@@ -314,6 +314,12 @@ def check_email(text):
     return email
 
 
+def api_base():
+    """Cloudflare API 底址；環境變數只收 https:// 開頭的（請求帶權杖，http 的半路就被看光）。"""
+    env = (os.environ.get(CF_API_ENV) or "").strip()
+    return (env if env.lower().startswith("https://") else CF_API).rstrip("/")
+
+
 def _policy_url(cfg, reusable=False):
     """應用底下那份 policy 的網址；reusable（Cloudflare 新版的共用 policy，應用那條路改不了）用帳號層級的
     /accounts/{a}/access/policies/{p}。"""
@@ -321,7 +327,7 @@ def _policy_url(cfg, reusable=False):
                if not cfg.get(key)]
     if missing:
         raise Refused(NOT_SET_UP.format("、".join(missing)))
-    base = (os.environ.get(CF_API_ENV) or CF_API).rstrip("/")
+    base = api_base()
     if reusable:
         return f"{base}/accounts/{cfg['cf_account']}/access/policies/{cfg['cf_policy']}"
     return f"{base}/accounts/{cfg['cf_account']}/access/apps/{cfg['cf_app']}/policies/{cfg['cf_policy']}"

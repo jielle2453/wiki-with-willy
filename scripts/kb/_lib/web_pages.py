@@ -203,7 +203,7 @@ def route(handler, method, path, query):
     """web.py 每個請求先叫這支（Host 已經檢查過）；處理了回 True。"""
     gets = {"/api/home": _home, "/api/find": _find, "/api/page": _page, "/api/latest-report": _latest,
             "/api/open": _open, "/api/file": _file, "/api/note": _note_get,
-            "/api/agenda": _agenda, "/api/pending": _pending, "/api/cards": _cards}
+            "/api/agenda": _agenda, "/api/entity-types": _entity_types, "/api/pending": _pending, "/api/cards": _cards}
     posts = {"/api/act": _act, "/api/upload": _upload, "/api/note": _note_post}
     table = gets if method == "GET" else posts if method == "POST" else {}
     vault = Path(handler.server.vault)
@@ -342,10 +342,36 @@ def _unassigned(vault):
     return [i["id"] for i in items if isinstance(i, dict) and i.get("id")] if isinstance(items, list) else []
 
 
+_agenda_gen = {}  # 知識庫 → /api/agenda 抓了幾次；型別快取跟著它失效
+_types_cache = {}  # 知識庫 → (抓日程的次數, {名字: 型別})
+
+
+def _entity_types(handler, vault, params):
+    """看板實體篩選的型別小字（#96 實作疑義 1、7）：kb entity list --json 的 {名字: 型別}，失敗回 {}；
+    看板畫完才來拿，不拖慢 /api/agenda。日程沒重抓就回上一次的，不重算；失敗不記。"""
+    key = str(vault)
+    gen = _agenda_gen.get(key, 0)
+    hit = _types_cache.get(key)
+    if hit and hit[0] == gen:
+        _json(handler, 200, hit[1])
+        return
+    code, out, _ = run_kb(vault, ["entity", "list", "--json"])
+    got = _parse(out) if code == 0 else None
+    rows = got.get("entities") if isinstance(got, dict) else None
+    if not isinstance(rows, list):
+        _json(handler, 200, {})
+        return
+    types = {e["name"]: e["type"] for e in rows
+             if isinstance(e, dict) and isinstance(e.get("name"), str) and isinstance(e.get("type"), str) and e["type"]}
+    _types_cache[key] = (gen, types)
+    _json(handler, 200, types)
+
+
 def _agenda(handler, vault, params):
     """日程頁（D-361）：kb agenda list --all --json（含過去、做完、取消的）；照 D-289 只給看得到的（D-575），
     多帶 members（「詳細」區塊的負責人、誰的選單；單人庫 []）、unassigned（沒指派的 id，單人庫 []）與 me（這台的人，單人 None）。"""
     from kb._lib import agenda, people
+    _agenda_gen[str(vault)] = _agenda_gen.get(str(vault), 0) + 1  # 日程重抓了：型別下次重算（#96 疑義 7）
     code, out, err = run_kb(vault, ["agenda", "list", "--all", "--json"])
     got = _parse(out) if code == 0 else None
     if not isinstance(got, dict) or not isinstance(got.get("items"), list):

@@ -342,7 +342,7 @@ def _parse_types(rows, max_chars):
         if len(name) > max_chars:
             _err(1, m, f"的型別名「{name[:NAME_SHOWN]}…」太長（最多 {max_chars} 字）")
         if category not in CATEGORIES:
-            _err(1, m, "的大類要是 對象、事、物、主題 之一")
+            _err(1, m, f"大類「{category}」不對，要是 對象、事、物、主題 之一")
         source, when = _source_date(1, m, extra)
         taken.add(_key(name))
         out.append({"name": name, "category": CATEGORIES[category], "note": note, "source": source, "date": when})
@@ -1635,7 +1635,7 @@ def _edit_types(out, op, f, today, absent, *_limits):
         rows[rows.index(row)] = _stamped(dict(row, note=f["一句說明"]), today)
         return f"已改型別「{row['name']}」：一句說明", True
     if f.get("大類") not in CATEGORIES:
-        _err(1, len(rows) + 1, "的大類要是 對象、事、物、主題 之一")
+        _err(1, len(rows) + 1, f"大類「{f.get('大類', '')}」不對，要是 對象、事、物、主題 之一")
     new = {"name": name, "category": CATEGORIES[f["大類"]], "note": f.get("一句說明", ""), "source": "corrected",
            "date": today}
     if f.get("夾名"):  # AI 照使用者現有夾的編排給的夾名；沒給照預設編號建（D-312(3)）

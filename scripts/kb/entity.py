@@ -513,7 +513,9 @@ def _list(vault, as_json, tag_args=None):
 
 def _row_line(vault, e):
     if entities.is_self(e):
-        return f"- {e['name']}（你自己）掛 {e['mounted']} 張"
+        from kb._lib import people
+        member = people.multi(vault) and e.get("self") == "person" and e["name"] != people.me(vault)  # D-579 (3)
+        return f"- {e['name']}（{'成員' if member else '你自己'}）掛 {e['mounted']} 張"
     kind = f"{e['type']}，{_state(e)}" + (f"，{entities.PROGRESS_TEXT.get(e['progress'], e['progress'])}"
                                             if e.get("progress") and entities.is_matter(vault, e) else "")  # D-143
     return f"- {e['name']}（{kind}）掛 {e['mounted']} 張" + ("，有綜合卡" if e["has_card"] else "")

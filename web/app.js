@@ -256,6 +256,10 @@
     return (n < 10 ? "0" : "") + n;
   }
 
+  function who(m) {  // 留言的人；代記的寫「乙（甲代記）」（D-579）
+    return m.entered_by ? m.by + "（" + m.entered_by + "代記）" : m.by;
+  }
+
   /** 「11/24 14:05」；relative 時今天的寫「今天 14:05」（畫面上用；寫進檔的不用相對的）。 */
   function clock(t, relative) {
     var d = t instanceof Date ? t : new Date(t);
@@ -786,8 +790,7 @@
       state.agendaFull = r.data;
       var slot = $("main").querySelector(".unassigned-slot");
       var bar = slot && unassignedBar(r.data, function () {
-        state.agendaOnlyUnassigned = true;
-        lsSet(AGENDA_KEY, "list");
+        state.agendaOnlyNext = true;  // 照上次選的檢視只看沒人負責的，不改使用者選的（D-577 第 4 點）
         location.hash = pageHash(AGENDA_PAGE);
       }, false);
       if (slot) slot.replaceChildren.apply(slot, bar ? [bar] : []);
@@ -1165,7 +1168,7 @@
       });
       var notes = arr(c.comments);
       var talk = h("div", { cls: "detail-sub-notes", attrs: { hidden: true } }, notes.map(function (m) {
-        return h("div", { cls: "muted" }, [h("span", { text: (m.by ? m.by + "：" : "") + (m.text || "") }),
+        return h("div", { cls: "muted" }, [h("span", { text: (m.by ? who(m) + "：" : "") + (m.text || "") }),
           off || (got.me && m.by && m.by !== got.me) ? null : iconButton("x", "拿掉這則", function () {
             detailSend({ action: "check", id: it.id, op: "uncomment", sub: c.id, mid: m.id }).then(after);
           }, "icon-btn tiny")]);
@@ -1193,7 +1196,7 @@
       return detailSend({ action: "comment", id: it.id, text: t }).then(after);
     })]).concat(talks.map(function (m) {
       var mine = !got.me || !m.by || m.by === got.me;
-      return h("div", { cls: "detail-talk" }, [h("span", { cls: "muted", text: clock(m.at) + (m.by ? " " + m.by : "") }),
+      return h("div", { cls: "detail-talk" }, [h("span", { cls: "muted", text: clock(m.at) + (m.by ? " " + who(m) : "") }),
         h("span", { text: m.text || "" }),
         mine && !off ? iconButton("x", "拿掉這則", function () { detailSend({ action: "comment", id: it.id, remove: m.id }).then(after); }, "icon-btn tiny") : null]);
     })));
@@ -1726,6 +1729,8 @@
   function specialView(r) {
     if (r.path === AGENDA_PAGE) {
       setPage(r.path);
+      state.agendaOnlyUnassigned = !!state.agendaOnlyNext;  // 只看沒人負責的只維持在這一趟：首頁點進來才開
+      state.agendaOnlyNext = false;
       return renderAgenda() || true;
     }
     if (r.path === PENDING_PAGE) {
@@ -1803,6 +1808,7 @@
     if (multi) views.push(["board", "square-kanban", "看板"]);
     var seg = segmented(views, mode, function (m) {
       lsSet(AGENDA_KEY, m);
+      state.agendaOnlyUnassigned = false;
       renderAgenda();
     });
     if (!quiet || !$("main").querySelector(".agenda-view")) main([h("div", { cls: "agenda-view" }, [viewHead("calendar", "日程", "blue", [seg]), body])]);
@@ -1818,19 +1824,21 @@
       state.agendaFull = a.data;
       state.agendaMulti = !!arr(a.data.members).length;
       if (multi !== state.agendaMulti || mode === "board" && !state.agendaMulti) return renderAgenda();  // 多人與否跟上次畫的不同：切換鈕重畫
-      if (!arr(a.data.unassigned).length) state.agendaOnlyUnassigned = false;  // 都指派了：不再只看沒指派的
+      if (!arr(a.data.unassigned).length) state.agendaOnlyUnassigned = false;  // 都有負責人了：不再只看沒人負責的
       var items = arr(a.data.items).map(function (it) { return agendaItem(it, today); });
       body.textContent = "";
-      var bar = unassignedBar(a.data, function () {
-        if (mode === "board") return goSection("board-unassigned");
-        state.agendaOnlyUnassigned = !(mode === "list" && state.agendaOnlyUnassigned);
-        lsSet(AGENDA_KEY, "list");
-        renderAgenda(mode === "list");
-      }, mode === "list" && state.agendaOnlyUnassigned);
+      var only = !!(state.agendaOnlyUnassigned && arr(a.data.members).length);
+      var bar = unassignedBar(a.data, function () {  // 不改使用者選的檢視（D-577 第 4 點）：月曆暫時列清單、看板只留那欄，再按一次恢復
+        state.agendaOnlyUnassigned = !only;
+        renderAgenda(true);
+      }, only);
       if (bar) body.appendChild(bar);
-      if (mode === "month") drawMonth(body, items, today);
-      else if (mode === "board") drawBoard(body, items, a.data, today);
-      else drawAgendaList(body, items, today, state.agendaOnlyUnassigned && bar ? arr(a.data.unassigned) : null);
+      if (mode === "board") {
+        drawBoard(body, items, a.data, today, only);
+        fillTypes(body);
+      }
+      else if (mode === "month" && !only) drawMonth(body, items, today);
+      else drawAgendaList(body, items, today, only ? arr(a.data.unassigned) : null);
     }).catch(function (e) {
       body.textContent = "";
       body.appendChild(emptyState("cloud-off", e && e.message ? e.message : "連不上主機"));
@@ -1862,7 +1870,7 @@
         h("div", { cls: "box" }, [h("div", { cls: "todo-list" }, g[3].map(function (it) { return todoRow(it, ctx, queued); }))])]));
     });
     if (!any) body.appendChild(emptyState("circle-check", "沒有要做的事", true));
-    if (only) return;  // 只看沒指派的：不列做完的
+    if (only) return;  // 只看沒人負責的：不列做完的
     var done = items.filter(function (it) { return (it.status || "open") !== "open"; }).sort(byDate).reverse();
     if (done.length) {
       body.appendChild(h("details", { cls: "section fold" }, [h("summary", {}, [icon("circle-check"), h("span", { text: "做完的、取消的" }),
@@ -1927,18 +1935,18 @@
         : emptyState("calendar-days", "這天沒排事", true)]));
   }
 
-  // ---------- 日程看板（#95、D-576）：照負責人分欄、拖曳換人、「沒指派 N 件」 ----------
+  // ---------- 日程看板（#95、D-576、#96 D-577）：照負責人分欄、「換人」鈕與拖曳換人、「沒人負責 N 件」 ----------
 
   var BOARD_CAP = 8;
 
-  /** 「沒指派 N 件」一行（多人庫才有；N 是 kb agenda list --unassigned 的件數，跟 AI 同一個算法）。 */
+  /** 「沒人負責 N 件」一行（多人庫才有；N 是 kb agenda list --unassigned 的件數，跟 AI 同一個算法）。 */
   function unassignedBar(data, onClick, on) {
     if (!arr(data.members).length) return null;
     var n = arr(data.unassigned).length;
     if (!n) return h("div", { cls: "unassigned-bar ok" }, [icon("circle-check"), h("span", { text: "全部都有負責人" })]);
     return h("button", { cls: "unassigned-bar" + (on ? " on" : ""), attrs: { type: "button", "aria-pressed": on ? "true" : "false",
-      title: on ? "再按一次看全部" : "只看沒指派的" }, on: { click: onClick } },
-    [icon("user"), h("span", { text: "沒指派 " + n + " 件" }), on ? icon("x") : null]);
+      title: on ? "再按一次看全部" : "只看沒人負責的" }, on: { click: onClick } },
+    [icon("user"), h("span", { text: "沒人負責 " + n + " 件" }), on ? icon("x") : null]);
   }
 
   /** 負責人換人的說法：空的寫「沒有負責人」。 */
@@ -1946,7 +1954,7 @@
     return list.length ? list.join("、") : "沒有負責人";
   }
 
-  /** 拖到某欄後的負責人：拿掉原本那欄的人（from 是名字陣列；未指派欄是 []），再加上 to（未指派是 null）。 */
+  /** 拖到某欄後的負責人：拿掉原本那欄的人（from 是名字陣列；沒人負責那欄是 []），再加上 to（沒人負責是 null）。 */
   function movedOwners(old, from, to) {
     if (to && from.indexOf(to) >= 0) return old.slice();  // 放回原本那欄：不變
     var out = old.filter(function (n) { return from.indexOf(n) < 0; });
@@ -1970,17 +1978,69 @@
       if (!d) return;
       var old = arr(d.it.owner);
       var members = arr(state.agendaFull && state.agendaFull.members);
+      if (!members.length) return toast(MEMBERS_LOADING, null, true);  // 名單還沒到：不送，免得把現任負責人當外人清掉（#96 裁定 3）
       var next = movedOwners(old, d.from, to).filter(function (n) { return members.indexOf(n) >= 0; });  // set 只收成員：不在名單的拿掉
       if (next.join("\n") === old.join("\n")) return;
-      confirmBox("改負責人：" + (d.it.text || ""), "原本：" + ownersText(old) + " → 之後：" + ownersText(next), function () {
-        detailSend({ action: "set", id: d.it.id, owner: next, expect: { owner: old } }).then(function (r) {
-          if (r.ok || r.status === 409) {  // 409＝別人剛改過：重抓顯示新的
-            state.agendaFull = null;
-            return loadHome().then(redrawSpecial);
-          }
-        });
-      });
+      confirmBox("改負責人：" + (d.it.text || ""), changeText(old, next, members), function () { sendOwner(d.it, old, next); });
     });
+  }
+
+  var MEMBERS_LOADING = "成員名單還在讀，稍等一下";
+
+  /** 換負責人的一句：原本 → 之後；拿掉的是成員、之後還有成員負責，多說一句（D-577 第 5 點、#96 裁定 5）。 */
+  function changeText(old, next, members) {
+    var mem = function (n) { return members.indexOf(n) >= 0; };
+    var gone = old.filter(function (n) { return mem(n) && next.indexOf(n) < 0; });
+    var stay = next.filter(function (n) { return mem(n) && old.indexOf(n) >= 0; });
+    var left = gone.length && stay.length ? stay.join("、") + "仍是負責人，這件會留在他那欄" : "";
+    return "原本：" + ownersText(old) + " → 之後：" + ownersText(next) + (left ? "。" + left : "");
+  }
+
+  /** 送 set（帶 expect）；成功或 409（別人剛改過）都重抓重畫。 */
+  function sendOwner(it, old, next) {
+    return detailSend({ action: "set", id: it.id, owner: next, expect: { owner: old } }).then(function (r) {
+      if (r.ok || r.status === 409) return loadHome().then(redrawSpecial);  // 不清 agendaFull：重抓完成前沿用舊的，成員名單一直在（#96 裁定 3）
+    });
+  }
+
+  /** 「換人」對話框（D-577 第 1 點）：成員勾選、不在名單的灰著、即時「原本 → 之後」；按好送 set，沒改不送。 */
+  function ownerPicker(it) {
+    var old = arr(it.owner);
+    var members = arr(state.agendaFull && state.agendaFull.members);
+    if (!members.length) return toast(MEMBERS_LOADING, null, true);
+    var dlg = h("dialog", { cls: "confirm-box owner-picker" });
+    var close = function () {
+      dlg.close();
+      dlg.remove();
+    };
+    var boxes = members.map(function (m) {
+      var cb = h("input", { attrs: { type: "checkbox", value: m } });
+      cb.checked = old.indexOf(m) >= 0;
+      return cb;
+    });
+    var say = h("p", { cls: "owner-change" });
+    var next = function () { return boxes.filter(function (cb) { return cb.checked; }).map(function (cb) { return cb.value; }); };
+    var update = function () { say.textContent = changeText(old, next(), members); };
+    boxes.forEach(function (cb) { cb.addEventListener("change", update); });
+    var gone = old.filter(function (n) { return members.indexOf(n) < 0; });
+    dlg.appendChild(h("h2", { text: "換負責人：" + (it.text || "") }));
+    dlg.appendChild(h("div", { cls: "owner-list" }, boxes.map(function (cb) {
+      return h("label", { cls: "owner-opt" }, [cb, avatar(cb.value, "sm"), h("span", { text: cb.value })]);
+    }).concat(gone.map(function (n) {
+      var cb = h("input", { attrs: { type: "checkbox", disabled: "disabled" } });
+      cb.checked = true;
+      return h("label", { cls: "owner-opt gone" }, [cb, h("span", { text: n }), h("span", { cls: "owner-note", text: "不在成員名單，存的時候會拿掉" })]);
+    }))));
+    dlg.appendChild(say);
+    update();
+    dlg.appendChild(h("div", { cls: "confirm-actions" }, [button("取消", close, "btn ghost"), button("好", function () {
+      var got = next();
+      close();
+      if (got.slice().sort().join("\n") !== old.slice().sort().join("\n")) sendOwner(it, old, got);  // 順序不算改
+    }, "btn primary")]));
+    dlg.addEventListener("cancel", function () { dlg.remove(); });
+    document.body.appendChild(dlg);
+    dlg.showModal();
   }
 
   /** 確認框：標題、一句、好／取消；按好才做。 */
@@ -2022,9 +2082,12 @@
       }, function (fresh) { patchRow(card, fresh); });
       card.appendChild(detail);
     };
+    var swap = h("button", { cls: "board-swap", attrs: { type: "button", "aria-label": "換負責人", title: "換負責人" },
+      on: { click: function () { ownerPicker(it); } } }, [icon("users"), h("span", { text: "換人" })]);
     card.appendChild(line1("button", it.text || "", "linkish board-text", { attrs: { type: "button" }, on: { click: open } }));
-    card.appendChild(h("div", { cls: "board-meta" }, [it.date ? h("span", { cls: "when " + (it.late ? "late" : it.date === today ? "today" : ""),
-      text: shortDay(it.date) + (it.time ? " " + it.time : "") }) : null, bitsEl(it)]));
+    card.appendChild(h("div", { cls: "board-meta" }, [arr(it.owner).length > 1 ? h("span", { cls: "tag board-shared", text: "共同" }) : null,
+      it.date ? h("span", { cls: "when " + (it.late ? "late" : it.date === today ? "today" : ""),
+        text: shortDay(it.date) + (it.time ? " " + it.time : "") }) : null, bitsEl(it), swap]));  // 「換人」在這行最右邊，不擠標題（#96 裁定 6）
     return card;
   }
 
@@ -2055,14 +2118,32 @@
     });
     var tags = uniq("tags");
     var ents = uniq("entities");
+    var types = state.entityTypes || {};
     return h("div", { cls: "board-filters" }, [h("label", { cls: "board-done" }, [done, h("span", { text: "含已完成" })]),
       tags.length ? h("span", { cls: "board-group" }, [icon("tag")].concat(tags.map(function (t) { return pick(f.tags, t, [h("span", { text: t })]); }))) : null,
-      ents.length ? h("span", { cls: "board-group" }, [icon("user")].concat(ents.map(function (n) {
-        return pick(f.ents, n, [avatar(n, "sm"), h("span", { text: n })]);
+      ents.length ? h("span", { cls: "board-group" }, [icon("folder")].concat(ents.map(function (n) {  // 實體不是人：不放頭像，放型別小字（D-577 第 3 點）
+        var type = types[n];
+        var b = pick(f.ents, n, [type ? h("span", { cls: "board-type", text: type }) : null, h("span", { text: n })]);
+        b.setAttribute("data-ent", n);
+        return b;
       }))) : null]);
   }
 
-  function drawBoard(body, items, data, today) {
+  /** 看板畫完才拿實體型別補上小字（#96 疑義 7）：/api/agenda 不等它；拿不到就只有名字。 */
+  function fillTypes(body) {
+    return api("/api/entity-types").then(function (r) {
+      var types = r.status === 200 && r.data && typeof r.data === "object" ? r.data : {};
+      state.entityTypes = types;
+      Array.prototype.forEach.call(body.querySelectorAll(".board-pick[data-ent]"), function (b) {
+        var t = types[b.getAttribute("data-ent")];
+        var had = b.querySelector(".board-type");
+        if (had) had.remove();
+        if (t) b.insertBefore(h("span", { cls: "board-type", text: t }), b.firstChild);
+      });
+    }).catch(function () {});
+  }
+
+  function drawBoard(body, items, data, today, only) {
     var members = arr(data.members);
     var f = state.boardFilter || (state.boardFilter = { done: false, tags: [], ents: [] });
     var expand = state.boardExpand || (state.boardExpand = {});
@@ -2077,15 +2158,15 @@
       return ((a.status || "open") === "open" ? 0 : 1) - ((b.status || "open") === "open" ? 0 : 1) || byDate(a, b);
     };
     var others = function (it) { return arr(it.owner).filter(function (n) { return members.indexOf(n) < 0; }); };
-    var cols = [{ key: "", name: "未指派", list: shown.filter(function (it) { return !arr(it.owner).length; }), from: function () { return []; }, to: null }];
+    var cols = [{ key: "", name: "沒人負責", list: shown.filter(function (it) { return !arr(it.owner).length; }), from: function () { return []; }, to: null }];
     var idle = members.filter(function (m) { return !openAll.some(function (it) { return arr(it.owner).indexOf(m) >= 0; }); });
-    members.forEach(function (m) {
+    if (!only) members.forEach(function (m) {
       var list = shown.filter(function (it) { return arr(it.owner).indexOf(m) >= 0; });
       if (idle.indexOf(m) >= 0 && !list.length) return;  // 沒有任何件的人放下方一排（D-576 第 7 點）；含已完成時有做完的照樣一欄
       cols.push({ key: m, name: m, list: list, from: function () { return [m]; }, to: m });
     });
     var rest = shown.filter(function (it) { return others(it).length; });
-    if (rest.length) cols.push({ key: "\u0000其他", name: "其他", list: rest, from: others, to: null, noDrop: true });
+    if (rest.length && !only) cols.push({ key: "\u0000其他", name: "其他", list: rest, from: others, to: null, noDrop: true });
     var wrap = h("div", { cls: "board" });
     cols.forEach(function (c) {
       var list = c.list.slice().sort(order);
@@ -2106,9 +2187,9 @@
     });
     body.appendChild(wrap);
     if (idle.length) {
-      body.appendChild(h("section", { cls: "section board-idle" }, [sectionHead("user", "沒有指派的事", idle.length),
+      body.appendChild(h("section", { cls: "section board-idle" }, [sectionHead("user", "手上沒事的人", idle.length, [h("span", { cls: "board-hint", text: "把卡拖到名字上＝交給他" })]),
         h("div", { cls: "board-idle-row" }, idle.map(function (m) {
-          var el = h("div", { cls: "board-idle-person", attrs: { title: "拖過來＝指派給 " + m } }, [avatar(m), h("span", { text: m })]);
+          var el = h("div", { cls: "board-idle-person", attrs: { title: "把卡拖到名字上＝交給 " + m } }, [avatar(m), h("span", { text: m })]);
           boardDrop(el, m);
           return el;
         }))]));

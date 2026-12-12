@@ -880,16 +880,37 @@ def doc_titles(vault, values):
     return out
 
 
+def _by_time(notes):
+    """沒拿掉的留言照時間、再照 id（流水檔重讀也是這樣排，D-579 裁定不改）。"""
+    return sorted((m for m in notes if isinstance(m, dict) and not m.get("del")),
+                  key=lambda m: (str(m.get("at") or ""), str(m.get("id"))))
+
+
 def _live_comments(it):
     cs = it.get("comments")
-    return sorted((c for c in cs if isinstance(c, dict) and not c.get("del")), key=lambda c: (str(c.get("at") or ""), str(c.get("id")))) \
-        if isinstance(cs, list) else []
+    return _by_time(cs) if isinstance(cs, list) else []
+
+
+def _proxy(vault, name):
+    """代記（D-579 (2)）：多人庫 --by 的人跟這台的人不同 → 這台的人；否則 None。"""
+    from kb._lib import people
+    mine = people.me(vault)
+    return mine if name and mine and name != mine else None
+
+
+def _may_drop(vault, note):
+    """拿掉留言（D-579 (1)）：多人庫只能拿這台的人留的與沒作者的；別人的丟 AgendaRefused。"""
+    from kb._lib import people
+    who = note.get("by")
+    if people.multi(vault) and who and who != people.me(vault):
+        raise AgendaRefused(f"這則是 {who} 留的，只有他能拿掉；要更正就再留一則")
 
 
 def comment(vault, aid, text, turn_id, by="ai", who=None):
     """一件加一則進度留言（m-…；誰、何時、內容；單人不記誰）。歷程只記「留言 +1」。回 {"item","comment","count"}。"""
     text = _short(text, COMMENT_EMPTY, COMMENT_MAX, COMMENT_LONG)
     name = _who(vault, who)
+    proxy = _proxy(vault, name) if who is not None else None
 
     def fn(data):
         it = _find(data, aid)
@@ -899,6 +920,8 @@ def comment(vault, aid, text, turn_id, by="ai", who=None):
         note = {"id": _new_ref(notes, "m")}
         if name:
             note["by"] = name
+        if proxy:
+            note["entered_by"] = proxy
         note.update(at=_now(), text=text)
         it["comments"] = notes + [note]
         _log(it, "留言 +1", by, turn_id)
@@ -923,6 +946,7 @@ def uncomment(vault, aid, mid, turn_id, by="ai"):
         note = hits[0]
         if note.get("del"):
             return {"item": it, "comment": note, "count": len(live), "changed": False}, False
+        _may_drop(vault, note)
         note["del"] = True
         _log(it, "留言 -1", by, turn_id)
         return {"item": it, "comment": note, "count": len(_live_comments(it)), "changed": True}, True
@@ -1070,8 +1094,7 @@ def _done(it, c):
 
 
 def _notes(c):
-    return sorted((m for m in c.get("comments") or [] if isinstance(m, dict) and not m.get("del")),
-                  key=lambda m: (str(m.get("at") or ""), str(m.get("id"))))
+    return _by_time(c.get("comments") or [])
 
 
 def public_checklist(it, restored=False):
@@ -1096,11 +1119,21 @@ def removed_checklist(it):
             for c in gone]
 
 
+def _with_proxy(rows, notes):
+    """list --json、網頁：代記的留言多帶 entered_by（D-579 (2)；匯出不帶）。"""
+    for row, m in zip(rows, notes):
+        if m.get("entered_by"):
+            row["entered_by"] = m["entered_by"]
+
+
 def public(it):
     """對外的條目：checklist 換成對外的形狀（沒有子項就不帶），有拿掉的多 checklist_removed，不帶 round。"""
     out = {k: v for k, v in it.items() if k not in ("checklist", "round", "_force")}
     out.update(public_fields(it))
+    _with_proxy(out["comments"], _live_comments(it))
     subs = public_checklist(it, restored=True)
+    for row, c in zip(subs, _live(it)):
+        _with_proxy(row["comments"], _notes(c))
     if subs:
         out["checklist"] = subs
     gone = removed_checklist(it)
@@ -1735,6 +1768,7 @@ def check_comment(vault, aid, cid, text, turn_id, by="ai", who=None):
     """子項底下留一則言（m-…，誰、何時、內容；單人不記誰）。歷程不記內容。回多帶 comment、count（現有幾則）。"""
     text = _short(text, COMMENT_EMPTY, COMMENT_MAX, COMMENT_LONG)
     name = _who(vault, who)
+    proxy = _proxy(vault, name) if who is not None else None
 
     def fn(it, _clash):
         sub = _sub(it, cid)
@@ -1744,6 +1778,8 @@ def check_comment(vault, aid, cid, text, turn_id, by="ai", who=None):
         note = {"id": _new_ref(notes, "m")}
         if name:
             note["by"] = name
+        if proxy:
+            note["entered_by"] = proxy
         note.update(at=_now(), text=text)
         notes.append(note)
         _log(it, f"check {sub['text']} 留言 {note['id']}", by, turn_id)
@@ -1752,7 +1788,7 @@ def check_comment(vault, aid, cid, text, turn_id, by="ai", who=None):
 
 
 def check_uncomment(vault, aid, cid, mid, turn_id, by="ai"):
-    """拿掉一則留言（標 del；誰寫的都能拿）：收完整編號或數字 N（那項目前第 N 則）。已經拿掉不改。"""
+    """拿掉一則留言（標 del；多人庫只能拿自己的與沒作者的，D-579）：收完整編號或數字 N（那項目前第 N 則）。已經拿掉不改。"""
     def fn(it, _clash):
         sub = _sub(it, cid)
         ref = str(mid).strip()
@@ -1765,6 +1801,7 @@ def check_uncomment(vault, aid, cid, mid, turn_id, by="ai"):
             raise AgendaRefused(f"「{sub['text']}」沒有留言 {ref}")
         if note.get("del"):
             return {"sub": sub, "comment": note}, False
+        _may_drop(vault, note)
         note["del"] = True
         _log(it, f"check {sub['text']} 拿掉留言 {note['id']}", by, turn_id)
         return {"sub": sub, "comment": note}, True
@@ -2367,6 +2404,7 @@ def export_payload(vault, data, everyone=False):
         fields = public_fields(it)  # #88（D-566）：都不進指紋
         row.update(priority=fields["priority"], comments=fields["comments"], refs=fields["refs"], track=fields["track"])
         row["created_at"], row["updated_at"] = item_times(it)
+        _export_row_times(row)  # #97（D-578）：時間欄補本機時區
         row["links"] = public_links(relations(data, it, shown_ids))  # #88 第 3 段：一律給、不進指紋
         items.append(row)
     names = [{"id": e.get("id"), "name": e.get("name"), "type": e.get("type")} for e in entities.load(vault)["entities"]
@@ -2375,6 +2413,29 @@ def export_payload(vault, data, everyone=False):
             "willy_version": (paths.read_manifest() or {}).get("version"),
             "fp": hashlib.sha256("".join(r["fp"] for r in items).encode("utf-8")).hexdigest()[:12],
             "items": items, "entities": names}
+
+
+def _export_time(s):
+    """#97（D-578）：有時間部分的值匯出成帶本機時區、到秒；已帶時區原樣，空值、只有日期、解析不了的原樣。"""
+    if not isinstance(s, str) or "T" not in s:
+        return s
+    try:
+        t = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return s
+    return s if t.tzinfo else t.astimezone().isoformat(timespec="seconds")
+
+
+def _export_row_times(row):
+    """匯出 row 的時間欄（created_at、updated_at、留言 at、子項 done_at 與子項留言 at）就地補時區；date、start 不動。"""
+    row["created_at"], row["updated_at"] = _export_time(row.get("created_at")), _export_time(row.get("updated_at"))
+    for c in row.get("comments") or []:
+        c["at"] = _export_time(c.get("at"))
+    for sub in row.get("checklist") or []:
+        sub["done_at"] = _export_time(sub.get("done_at"))
+        for m in sub.get("comments") or []:
+            m["at"] = _export_time(m.get("at"))
+    return row
 
 
 _TURN_TIME = re.compile(r"^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})")

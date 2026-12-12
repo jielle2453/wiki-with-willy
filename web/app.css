@@ -3381,3 +3381,58 @@ details summary {
   gap: var(--s2);
   margin-top: var(--s4);
 }
+
+/* #96 看板「換人」鈕、共同、實體型別小字、換人對話框 */
+.board-swap {
+  display: inline-flex;
+  flex: none;
+  margin-left: auto;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 6px;
+  border: 1px solid var(--gray-2);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--gray-4);
+  font-size: var(--fs-aux);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.board-swap svg {
+  width: 14px;
+  height: 14px;
+}
+
+.board-type {
+  margin-right: 4px;
+  font-size: var(--fs-aux);
+  color: var(--gray-4);
+}
+
+.board-hint {
+  font-size: var(--fs-aux);
+  color: var(--gray-4);
+}
+
+.owner-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  margin: var(--s3) 0;
+}
+
+.owner-opt {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  min-height: 36px;
+}
+
+.owner-opt.gone {
+  opacity: 0.5;
+}
+
+.owner-note {
+  font-size: var(--fs-aux);
+}

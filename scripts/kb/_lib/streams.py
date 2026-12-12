@@ -61,7 +61,7 @@ NESTED = {"agenda": ("checklist", "tags", "docs", "comments", "refs", "links")}
 # 逐項合併的欄裡用鍵比對的（D-553 標籤；#88 文件、留言、單號）：每個元素一個鍵，on 加的贏、其他欄各取最後一行，都不算撞到
 KEYED = ("tags", "docs", "comments", "refs", "links")
 KEY_FOLD = ("tags", "refs")  # 鍵轉小寫比對的（標籤 casefold、單號 <sys>:<key>）；文件（網址）、留言編號照原樣
-KEYED_VALS = {"comments": ("at", "by", "text"), "refs": ("sys", "key", "url", "label"),
+KEYED_VALS = {"comments": ("at", "by", "text", "entered_by"), "refs": ("sys", "key", "url", "label"),
               "links": ("type", "to", "gap")}  # 元素是物件的欄：合併的那幾欄
 KEY_PARTS = {"refs": ("sys", "key"), "links": ("type", "to")}  # 鍵由這兩欄接成 <a>:<b>；on 的改動一律帶這兩欄
 LINK_TYPES = ("after", "relates")
@@ -1103,7 +1103,8 @@ def _tag_list(field, state):
             vals = st["vals"]
             if not isinstance(vals.get("text"), str):
                 continue
-            c = {"id": key, **{f: vals[f] for f in ("by", "at") if vals.get(f) is not None}, "text": vals["text"]}
+            c = {"id": key, **{f: vals[f] for f in KEYED_VALS[field] if f != "text" and vals.get(f) is not None},
+                 "text": vals["text"]}  # entered_by 有才帶（D-579）
             if not _tag_on(st):
                 c["del"] = True
             out.append(c)

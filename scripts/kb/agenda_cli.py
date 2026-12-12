@@ -546,7 +546,7 @@ def _waits(rel):
 
 
 def _rank(it):
-    return {"high": "〔急〕", "low": "〔緩〕"}.get(it.get("priority"), "")
+    return {"high": "〔高〕", "low": "〔低〕"}.get(it.get("priority"), "")
 
 
 def _progress(it):

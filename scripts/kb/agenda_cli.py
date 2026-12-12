@@ -129,6 +129,7 @@ def add_arguments(sub):
     ls.add_argument("--priority", help="只列這一級：高、低")
     ls.add_argument("--waiting", action="store_true", help="只列在等別件（還沒完成的）的")
     ls.add_argument("--late", action="store_true", help="只列會來不及的（前一件比它晚）")
+    ls.add_argument("--unassigned", action="store_true", help="只列還開著、沒有負責人的（多人時只含看得到的）")
     rd = subs.add_parser("render", help="重寫日程.md", description="手動重寫 系統/日程.md。")
     ex = subs.add_parser("export", help="把日程放到指定資料夾",
                          description="不帶參數立刻匯出一次 willy-agenda.json；--set 設定資料夾並匯出、--off 停止匯出、--status 看設定與上次結果；"
@@ -667,6 +668,8 @@ def _list(vault, args, as_json):
     if args.priority:
         want = agenda._priority(args.priority)
         items = [i for i in items if i.get("priority") == want]
+    if args.unassigned:  # 日程看板「沒指派 N 件」（D-576）：跟 --all 一起也只留開著、看得到的
+        items = agenda.visible(vault, [i for i in items if i.get("status") == "open" and not i.get("owner")])
     items = sorted(items, key=lambda i: (i.get("start") or i.get("date", ""), i.get("date", ""), agenda.priority_rank(i),
                                          i.get("time") or "", i.get("id", "")))
     conflicts = streams.conflicts_of(vault, "agenda")

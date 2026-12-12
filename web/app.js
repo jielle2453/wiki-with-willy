@@ -768,6 +768,7 @@
       homeHint(),
       h("div", { cls: "hello" }, [h("p", { cls: "date" }, [icon("calendar"), h("span", { text: dayText(home.today) })]), h("h1", { text: greeting() })]),
       statsRow(home),
+      h("div", { cls: "unassigned-slot" }),
       searchBox(search),
       todaySection(home),
       confirmSection(home),
@@ -783,6 +784,13 @@
     api("/api/agenda").then(function (r) {
       if (r.status !== 200 || !r.data || state.view !== "home") return;
       state.agendaFull = r.data;
+      var slot = $("main").querySelector(".unassigned-slot");
+      var bar = slot && unassignedBar(r.data, function () {
+        state.agendaOnlyUnassigned = true;
+        lsSet(AGENDA_KEY, "list");
+        location.hash = pageHash(AGENDA_PAGE);
+      }, false);
+      if (slot) slot.replaceChildren.apply(slot, bar ? [bar] : []);
       var by = {};
       arr(r.data.items).forEach(function (x) { by[x.id] = x; });
       Array.prototype.forEach.call($("main").querySelectorAll("[data-agenda-id]"), function (row) {
@@ -1787,14 +1795,19 @@
   }
 
   function renderAgenda(quiet) {
-    var mode = lsGet(AGENDA_KEY) === "month" ? "month" : "list";
+    var saved = lsGet(AGENDA_KEY);
+    var multi = !!state.agendaMulti;  // 單人庫沒有看板（D-576）；記在 agendaMulti（agendaFull 存檔後會清掉），第一次載入前照上次選的
+    var mode = saved === "month" ? "month" : saved === "board" && (multi || state.agendaMulti === undefined) ? "board" : "list";
     var body = h("div", { cls: "view-body" }, [skeleton(["block", "line", "line", "line", "short", "line"])]);
-    var seg = segmented([["list", "list", "清單"], ["month", "calendar-days", "月曆"]], mode, function (m) {
+    var views = [["list", "list", "清單"], ["month", "calendar-days", "月曆"]];
+    if (multi) views.push(["board", "square-kanban", "看板"]);
+    var seg = segmented(views, mode, function (m) {
       lsSet(AGENDA_KEY, m);
       renderAgenda();
     });
     if (!quiet || !$("main").querySelector(".agenda-view")) main([h("div", { cls: "agenda-view" }, [viewHead("calendar", "日程", "blue", [seg]), body])]);
     else body = $("main").querySelector(".agenda-view .view-body");
+    $("main").querySelector(".agenda-view").classList.toggle("wide", mode === "board");  // 看板用整個內容區寬度（#95 測試第 1 輪裁定 2）
     if (state.offline) return offlineEmpty(body, "日程");
     return Promise.all([api("/api/agenda"), homeData()]).then(function (rs) {
       if (state.view !== "page" || state.page !== AGENDA_PAGE) return;
@@ -1803,10 +1816,21 @@
       if (a.status !== 200 || !a.data || !home) throw new Error((a.data && a.data.error) || "日程讀不到");
       var today = home.today;
       state.agendaFull = a.data;
+      state.agendaMulti = !!arr(a.data.members).length;
+      if (multi !== state.agendaMulti || mode === "board" && !state.agendaMulti) return renderAgenda();  // 多人與否跟上次畫的不同：切換鈕重畫
+      if (!arr(a.data.unassigned).length) state.agendaOnlyUnassigned = false;  // 都指派了：不再只看沒指派的
       var items = arr(a.data.items).map(function (it) { return agendaItem(it, today); });
       body.textContent = "";
+      var bar = unassignedBar(a.data, function () {
+        if (mode === "board") return goSection("board-unassigned");
+        state.agendaOnlyUnassigned = !(mode === "list" && state.agendaOnlyUnassigned);
+        lsSet(AGENDA_KEY, "list");
+        renderAgenda(mode === "list");
+      }, mode === "list" && state.agendaOnlyUnassigned);
+      if (bar) body.appendChild(bar);
       if (mode === "month") drawMonth(body, items, today);
-      else drawAgendaList(body, items, today);
+      else if (mode === "board") drawBoard(body, items, a.data, today);
+      else drawAgendaList(body, items, today, state.agendaOnlyUnassigned && bar ? arr(a.data.unassigned) : null);
     }).catch(function (e) {
       body.textContent = "";
       body.appendChild(emptyState("cloud-off", e && e.message ? e.message : "連不上主機"));
@@ -1817,8 +1841,8 @@
     return String(a.date || "9").localeCompare(String(b.date || "9")) || String(a.time || "").localeCompare(String(b.time || ""));
   }
 
-  function drawAgendaList(body, items, today) {
-    var open = items.filter(function (it) { return (it.status || "open") === "open"; }).sort(byDate);
+  function drawAgendaList(body, items, today, only) {
+    var open = items.filter(function (it) { return (it.status || "open") === "open" && (!only || only.indexOf(it.id) >= 0); }).sort(byDate);
     var weekEnd = addDays(today, 6);
     var groups = [
       ["alarm-clock", "過期", "late", open.filter(function (it) { return it.late; })],
@@ -1838,6 +1862,7 @@
         h("div", { cls: "box" }, [h("div", { cls: "todo-list" }, g[3].map(function (it) { return todoRow(it, ctx, queued); }))])]));
     });
     if (!any) body.appendChild(emptyState("circle-check", "沒有要做的事", true));
+    if (only) return;  // 只看沒指派的：不列做完的
     var done = items.filter(function (it) { return (it.status || "open") !== "open"; }).sort(byDate).reverse();
     if (done.length) {
       body.appendChild(h("details", { cls: "section fold" }, [h("summary", {}, [icon("circle-check"), h("span", { text: "做完的、取消的" }),
@@ -1900,6 +1925,194 @@
     body.appendChild(h("section", { cls: "section" }, [sectionHead(pick === today ? "sun" : "calendar", dayText(pick), dayItems.length),
       dayItems.length ? h("div", { cls: "box" }, [h("div", { cls: "todo-list" }, dayItems.map(function (it) { return todoRow(it, ctx, queued); }))])
         : emptyState("calendar-days", "這天沒排事", true)]));
+  }
+
+  // ---------- 日程看板（#95、D-576）：照負責人分欄、拖曳換人、「沒指派 N 件」 ----------
+
+  var BOARD_CAP = 8;
+
+  /** 「沒指派 N 件」一行（多人庫才有；N 是 kb agenda list --unassigned 的件數，跟 AI 同一個算法）。 */
+  function unassignedBar(data, onClick, on) {
+    if (!arr(data.members).length) return null;
+    var n = arr(data.unassigned).length;
+    if (!n) return h("div", { cls: "unassigned-bar ok" }, [icon("circle-check"), h("span", { text: "全部都有負責人" })]);
+    return h("button", { cls: "unassigned-bar" + (on ? " on" : ""), attrs: { type: "button", "aria-pressed": on ? "true" : "false",
+      title: on ? "再按一次看全部" : "只看沒指派的" }, on: { click: onClick } },
+    [icon("user"), h("span", { text: "沒指派 " + n + " 件" }), on ? icon("x") : null]);
+  }
+
+  /** 負責人換人的說法：空的寫「沒有負責人」。 */
+  function ownersText(list) {
+    return list.length ? list.join("、") : "沒有負責人";
+  }
+
+  /** 拖到某欄後的負責人：拿掉原本那欄的人（from 是名字陣列；未指派欄是 []），再加上 to（未指派是 null）。 */
+  function movedOwners(old, from, to) {
+    if (to && from.indexOf(to) >= 0) return old.slice();  // 放回原本那欄：不變
+    var out = old.filter(function (n) { return from.indexOf(n) < 0; });
+    if (to && out.indexOf(to) < 0) out.push(to);
+    return out;
+  }
+
+  /** 看板的卡片拖曳：拖起時記下那件與原本那欄的人。 */
+  function boardDrop(el, to) {
+    el.addEventListener("dragover", function (ev) {
+      if (!state.boardDrag) return;
+      ev.preventDefault();
+      el.classList.add("drop-on");
+    });
+    el.addEventListener("dragleave", function () { el.classList.remove("drop-on"); });
+    el.addEventListener("drop", function (ev) {
+      ev.preventDefault();
+      el.classList.remove("drop-on");
+      var d = state.boardDrag;
+      state.boardDrag = null;
+      if (!d) return;
+      var old = arr(d.it.owner);
+      var members = arr(state.agendaFull && state.agendaFull.members);
+      var next = movedOwners(old, d.from, to).filter(function (n) { return members.indexOf(n) >= 0; });  // set 只收成員：不在名單的拿掉
+      if (next.join("\n") === old.join("\n")) return;
+      confirmBox("改負責人：" + (d.it.text || ""), "原本：" + ownersText(old) + " → 之後：" + ownersText(next), function () {
+        detailSend({ action: "set", id: d.it.id, owner: next, expect: { owner: old } }).then(function (r) {
+          if (r.ok || r.status === 409) {  // 409＝別人剛改過：重抓顯示新的
+            state.agendaFull = null;
+            return loadHome().then(redrawSpecial);
+          }
+        });
+      });
+    });
+  }
+
+  /** 確認框：標題、一句、好／取消；按好才做。 */
+  function confirmBox(title, text, onOk) {
+    var dlg = h("dialog", { cls: "confirm-box" });
+    var close = function () {
+      dlg.close();
+      dlg.remove();
+    };
+    dlg.appendChild(h("h2", { text: title }));
+    dlg.appendChild(h("p", { text: text }));
+    dlg.appendChild(h("div", { cls: "confirm-actions" }, [button("取消", close, "btn ghost"), button("好", function () {
+      close();
+      onOk();
+    }, "btn primary")]));
+    dlg.addEventListener("cancel", function () { dlg.remove(); });
+    document.body.appendChild(dlg);
+    dlg.showModal();
+  }
+
+  function boardCard(it, from, today) {
+    var card = h("div", { cls: "board-card" + ((it.status || "open") !== "open" ? " done" : ""), attrs: { draggable: "true", "data-agenda-id": it.id } });
+    card.addEventListener("dragstart", function (ev) {
+      state.boardDrag = { it: it, from: from };
+      ev.dataTransfer.effectAllowed = "move";
+      ev.dataTransfer.setData("text/plain", it.id);
+    });
+    card.addEventListener("dragend", function () { state.boardDrag = null; });
+    var detail = null;
+    var open = function () {
+      if (detail) {
+        detail.remove();
+        detail = null;
+        return;
+      }
+      detail = detailForm(it, function () {
+        if (detail) detail.remove();
+        detail = null;
+      }, function (fresh) { patchRow(card, fresh); });
+      card.appendChild(detail);
+    };
+    card.appendChild(line1("button", it.text || "", "linkish board-text", { attrs: { type: "button" }, on: { click: open } }));
+    card.appendChild(h("div", { cls: "board-meta" }, [it.date ? h("span", { cls: "when " + (it.late ? "late" : it.date === today ? "today" : ""),
+      text: shortDay(it.date) + (it.time ? " " + it.time : "") }) : null, bitsEl(it)]));
+    return card;
+  }
+
+  /** 看板頂端：含已完成、標籤與實體篩選（多選，都要有）。 */
+  function boardFilters(items) {
+    var f = state.boardFilter || (state.boardFilter = { done: false, tags: [], ents: [] });
+    var uniq = function (key) {
+      var seen = [];
+      items.forEach(function (it) { arr(it[key]).forEach(function (x) { if (seen.indexOf(x) < 0) seen.push(x); }); });
+      return seen.sort();
+    };
+    var toggle = function (list, v) {
+      var i = list.indexOf(v);
+      if (i >= 0) list.splice(i, 1);
+      else list.push(v);
+      renderAgenda(true);
+    };
+    var pick = function (list, v, kid) {
+      var on = list.indexOf(v) >= 0;
+      return h("button", { cls: "board-pick" + (on ? " on" : ""), attrs: { type: "button", "aria-pressed": on ? "true" : "false" },
+        on: { click: function () { toggle(list, v); } } }, kid);
+    };
+    var done = h("input", { attrs: { type: "checkbox" } });
+    done.checked = f.done;
+    done.addEventListener("change", function () {
+      f.done = done.checked;
+      renderAgenda(true);
+    });
+    var tags = uniq("tags");
+    var ents = uniq("entities");
+    return h("div", { cls: "board-filters" }, [h("label", { cls: "board-done" }, [done, h("span", { text: "含已完成" })]),
+      tags.length ? h("span", { cls: "board-group" }, [icon("tag")].concat(tags.map(function (t) { return pick(f.tags, t, [h("span", { text: t })]); }))) : null,
+      ents.length ? h("span", { cls: "board-group" }, [icon("user")].concat(ents.map(function (n) {
+        return pick(f.ents, n, [avatar(n, "sm"), h("span", { text: n })]);
+      }))) : null]);
+  }
+
+  function drawBoard(body, items, data, today) {
+    var members = arr(data.members);
+    var f = state.boardFilter || (state.boardFilter = { done: false, tags: [], ents: [] });
+    var expand = state.boardExpand || (state.boardExpand = {});
+    body.appendChild(boardFilters(items));
+    var openAll = items.filter(function (it) { return (it.status || "open") === "open"; });
+    var shown = items.filter(function (it) {
+      var st = it.status || "open";
+      return (st === "open" || f.done && st === "done") && f.tags.every(function (t) { return arr(it.tags).indexOf(t) >= 0; })
+        && f.ents.every(function (n) { return arr(it.entities).indexOf(n) >= 0; });
+    });
+    var order = function (a, b) {
+      return ((a.status || "open") === "open" ? 0 : 1) - ((b.status || "open") === "open" ? 0 : 1) || byDate(a, b);
+    };
+    var others = function (it) { return arr(it.owner).filter(function (n) { return members.indexOf(n) < 0; }); };
+    var cols = [{ key: "", name: "未指派", list: shown.filter(function (it) { return !arr(it.owner).length; }), from: function () { return []; }, to: null }];
+    var idle = members.filter(function (m) { return !openAll.some(function (it) { return arr(it.owner).indexOf(m) >= 0; }); });
+    members.forEach(function (m) {
+      var list = shown.filter(function (it) { return arr(it.owner).indexOf(m) >= 0; });
+      if (idle.indexOf(m) >= 0 && !list.length) return;  // 沒有任何件的人放下方一排（D-576 第 7 點）；含已完成時有做完的照樣一欄
+      cols.push({ key: m, name: m, list: list, from: function () { return [m]; }, to: m });
+    });
+    var rest = shown.filter(function (it) { return others(it).length; });
+    if (rest.length) cols.push({ key: "\u0000其他", name: "其他", list: rest, from: others, to: null, noDrop: true });
+    var wrap = h("div", { cls: "board" });
+    cols.forEach(function (c) {
+      var list = c.list.slice().sort(order);
+      var all = !!expand[c.key];
+      var col = h("section", { cls: "board-col", attrs: c.key ? {} : { id: "board-unassigned" } }, [
+        h("div", { cls: "board-head" }, [c.key && c.name !== "其他" ? avatar(c.name) : h("span", { cls: "avatar none" }, [icon("user")]),
+          h("span", { cls: "board-name", text: c.name }), h("span", { cls: "count", text: String(list.length) })])]);
+      var cards = h("div", { cls: "board-cards" }, (all ? list : list.slice(0, BOARD_CAP)).map(function (it) { return boardCard(it, c.from(it), today); }));
+      col.appendChild(cards);
+      if (list.length > BOARD_CAP) {
+        col.appendChild(button(all ? "收起" : "看全部 " + list.length + " 件", function () {
+          expand[c.key] = !all;
+          renderAgenda(true);
+        }, "btn ghost board-more"));
+      }
+      if (!c.noDrop) boardDrop(col, c.to);
+      wrap.appendChild(col);
+    });
+    body.appendChild(wrap);
+    if (idle.length) {
+      body.appendChild(h("section", { cls: "section board-idle" }, [sectionHead("user", "沒有指派的事", idle.length),
+        h("div", { cls: "board-idle-row" }, idle.map(function (m) {
+          var el = h("div", { cls: "board-idle-person", attrs: { title: "拖過來＝指派給 " + m } }, [avatar(m), h("span", { text: m })]);
+          boardDrop(el, m);
+          return el;
+        }))]));
+    }
   }
 
   // ----- 待處理：跟首頁「要你確認的」同一種卡 -----

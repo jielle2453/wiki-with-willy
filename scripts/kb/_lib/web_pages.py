@@ -102,6 +102,7 @@ _SUB = re.compile(r"^c-[0-9a-f]{1,12}$")
 _MID = re.compile(r"^m-[0-9a-f]{1,12}$")
 _BAD_NAME = re.compile(r'[<>:"|?*\x00-\x1f]')
 _lock = threading.Lock()
+_act_lock = threading.Lock()  # /api/act 的 expect 比對＋叫 kb 寫，一次只做一個（#95 測試第 1 輪裁定 1）
 
 
 class Bad(ValueError):
@@ -333,9 +334,17 @@ def _read_only(handler, vault, args, shape, wrap=None):
     _json(handler, 200, {wrap: got} if wrap else got)
 
 
+def _unassigned(vault):
+    """日程看板「沒指派 N 件」（D-576）：跟 AI 同一個算法，kb agenda list --unassigned --json 的 id；讀不到回 []。"""
+    code, out, _ = run_kb(vault, ["agenda", "list", "--unassigned", "--json"])
+    got = _parse(out) if code == 0 else None
+    items = got.get("items") if isinstance(got, dict) else None
+    return [i["id"] for i in items if isinstance(i, dict) and i.get("id")] if isinstance(items, list) else []
+
+
 def _agenda(handler, vault, params):
     """日程頁（D-361）：kb agenda list --all --json（含過去、做完、取消的）；照 D-289 只給看得到的（D-575），
-    多帶 members（「詳細」區塊的負責人、誰的選單；單人庫 []）與 me（這台的人，單人 None）。"""
+    多帶 members（「詳細」區塊的負責人、誰的選單；單人庫 []）、unassigned（沒指派的 id，單人庫 []）與 me（這台的人，單人 None）。"""
     from kb._lib import agenda, people
     code, out, err = run_kb(vault, ["agenda", "list", "--all", "--json"])
     got = _parse(out) if code == 0 else None
@@ -356,6 +365,7 @@ def _agenda(handler, vault, params):
     if isinstance(got.get("conflicts"), list):
         got["conflicts"] = [c for c in got["conflicts"] if not isinstance(c, dict) or c.get("id") in seen]
     got["members"] = people.members(vault) if people.multi(vault) else []
+    got["unassigned"] = _unassigned(vault) if got["members"] else []
     got["me"] = people.me(vault)  # 「詳細」區塊：自己的進度留言才給拿掉鈕（單人 None＝都是自己的）
     _json(handler, 200, got)
 
@@ -712,11 +722,12 @@ def _act(handler, vault, params):
             if "expect" in body:
                 _expect_shape(body)
             _seen(vault, _id(body))
-        changed = _expect(vault, body) if body["action"] in EXPECT_ACTIONS and "expect" in body else None
-        if changed is not None:
-            status, res = changed
-        else:
-            status, res = ACTIONS[body["action"]](vault, body)
+        with _act_lock:
+            changed = _expect(vault, body) if body["action"] in EXPECT_ACTIONS and "expect" in body else None
+            if changed is not None:
+                status, res = changed
+            else:
+                status, res = ACTIONS[body["action"]](vault, body)
     except Bad as e:
         _error(handler, 400, str(e))
         return

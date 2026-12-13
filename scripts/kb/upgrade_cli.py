@@ -40,6 +40,7 @@ PROJECT_FAILED = "- {project} 另裝的外掛沒換成：{why}"
 OTHERS_ASK = ("要一起問她：下面這些骨架檔她改過、新版也改了，每個保留她的還是換新（可以全保留、全換新或逐個說）；"
               "照答案到那個庫的資料夾跑 kb upgrade skeleton \"<檔>\" --keep 或 --replace")
 OTHER_ASK_ITEM = "- {vault}：{rel}"
+CANDIDATES = "這台還有 {n} 個舊的知識庫排程，沒開過的不升；要一起升就到那個庫開一次對話"
 
 
 def add_arguments(sub):
@@ -79,9 +80,9 @@ def _finish_lines(got):
 
 def _others_lines(got):
     """kb upgrade 換版後一起收尾的其他庫與專案層級安裝（D-580）；都沒有回 []（輸出跟以前一樣）。"""
-    others, projects = got.get("others") or [], got.get("projects") or []
+    others, projects, n = got.get("others") or [], got.get("projects") or [], got.get("candidates") or 0
     if not others and not projects:
-        return []
+        return [CANDIDATES.format(n=n)] if n else []
     lines = [OTHERS_HEAD]
     for o in others:
         if o.get("ok"):
@@ -98,6 +99,8 @@ def _others_lines(got):
     if asks:
         lines.append(OTHERS_ASK)
         lines += [OTHER_ASK_ITEM.format(vault=v, rel=rel) for v, rel in asks]
+    if n:
+        lines.append(CANDIDATES.format(n=n))
     return lines
 
 

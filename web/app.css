@@ -2223,8 +2223,53 @@ a {
   background: var(--accent);
 }
 
+/* 過期：不用紅色填滿（紅色可能是庫色），點加一圈外框（#106 第 5 條） */
 .cal-marks i.late {
-  background: var(--red);
+  box-shadow: 0 0 0 1.5px var(--bg, #fff), 0 0 0 3px currentColor;
+}
+
+/* 寬螢幕格子裡寫標題（最多 2 件＋「+N」），窄螢幕只留點（#106 第 2 條） */
+.cal-marks {
+  display: none;
+}
+
+.cal-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: 0 4px;
+}
+
+.cal-title {
+  overflow: hidden;
+  padding-left: 4px;
+  border-left: 3px solid var(--accent);
+  font-size: 11px;
+  line-height: 15px;
+  text-align: left;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cal-title.late {
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px currentColor;  /* 寬螢幕過期也加外框（裁定 4） */
+  font-weight: var(--fw-bold);
+}
+
+.cal-title.more {
+  border-left-color: transparent;
+  color: var(--gray-4);
+}
+
+.cal-title.more.late {
+  color: var(--fg);  /* +N 裡有過期：不灰（裁定 4） */
+}
+
+.ghost-row {
+  opacity: .75;
 }
 
 .cal-more {
@@ -2239,8 +2284,19 @@ a {
 }
 
 .cal-day.late .cal-more {
-  background: var(--red-soft);
-  color: var(--red);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
+/* 送出到回應前（#106 裁定 6） */
+.saving {
+  opacity: .6;
+}
+
+.saving-tag {
+  flex: none;
+  color: var(--gray-4);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 /* 待處理 */
@@ -3048,6 +3104,14 @@ details summary {
   .cal-day {
     min-height: 52px;
     padding: 4px 0;
+  }
+
+  .cal-marks {
+    display: flex;
+  }
+
+  .cal-titles {
+    display: none;
   }
 
   .folders {

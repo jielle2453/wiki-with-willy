@@ -1,15 +1,19 @@
 """這台電腦的知識庫清單（D-580 之 1）：~/.wiki-with-willy/vaults.json，{"schema":1,"vaults":[{"path","seen"}],"seeded":true}。
 只記知識庫路徑與最後開的日期，不記外掛路徑（D-019）。開場 touch 加入或更新日期（不查排程）；kb upgrade 收尾其他庫前，沒有清單或壞了才 seed 從工作排程器的 --vault 補（裁定 14）。
 kb upgrade 換完程式後用 others 找要一起收尾的庫；B-783（網頁勾選知識庫）用同一份。
-WIKI_WITH_WILLY_HOME_DIR 有值就用那個夾（測試套件指到暫存夾，不碰這台真的家目錄）。"""
+WIKI_WITH_WILLY_HOME_DIR 有值就用那個夾（測試套件、自我檢查指到暫存夾，不碰這台真的家目錄；#103）。
+#103（D-586）：排程補的標 "from":"schedule"、不帶 seen，是「候選」：others、網頁都只收有 seen 的（開場登記過）；
+沒有 from 的舊格式有 seen 就當登記過。seed 時拿掉路徑不在、而且 90 天沒開過（或沒開過）的。"""
 import os
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from kb._lib.io import FileLock, read_json, write_json_atomic
 
 SCHEMA = 1
 HOME_ENV = "WIKI_WITH_WILLY_HOME_DIR"
+FROM_SCHEDULE = "schedule"
+GONE_DAYS = 90
 
 
 def path():
@@ -56,12 +60,40 @@ def _write(items, seeded):
 
 
 def _merge(items, vault, seen):
+    """seen 有值是開場登記（標成登記過）；None 是排程補的候選，已在清單的不動。"""
     k = _key(vault)
     for v in items:
         if _key(v["path"]) == k:
-            v["seen"] = seen or v.get("seen")
+            if seen:
+                v["seen"] = seen
+                v.pop("from", None)
             return
-    items.append({"path": str(Path(os.path.realpath(str(vault)))).replace("\\", "/"), "seen": seen})
+    item = {"path": str(Path(os.path.realpath(str(vault)))).replace("\\", "/")}
+    item.update({"seen": seen} if seen else {"from": FROM_SCHEDULE})
+    items.append(item)
+
+
+def _temp_dir():
+    """系統暫存夾（測試換成別的夾：測試的假庫都建在暫存夾）。"""
+    import tempfile
+    return tempfile.gettempdir()
+
+
+def _drop_gone(items):
+    """路徑不在、而且 GONE_DAYS 天沒開過（沒有 seen 的候選也算）的拿掉；90 天內開過的留著（外接碟短期拔掉）。
+    在系統暫存夾底下的不等，不在就拿掉（舊版自我檢查留下的，#103 裁定 6）。"""
+    cut = (date.today() - timedelta(days=GONE_DAYS)).isoformat()
+    temp = _key(_temp_dir())
+
+    def keep(v):
+        if os.path.isdir(v["path"]):
+            return True
+        k = _key(v["path"])
+        if k == temp or k.startswith(temp.rstrip(os.sep) + os.sep):
+            return False
+        seen = v.get("seen")
+        return isinstance(seen, str) and seen >= cut
+    items[:] = [v for v in items if keep(v)]
 
 
 def seed_from_schedule():
@@ -90,27 +122,36 @@ def touch(vault):
 
 
 def seed():
-    """還沒從排程補過（沒有清單、壞了、開場建的清單還沒補）就從工作排程器的 --vault 補一次，記 seeded；
-    kb upgrade 收尾其他庫之前叫。補過的不再查。"""
-    if not _load()[1]:
-        return
-
+    """還沒從排程補過（沒有清單、壞了、開場建的清單還沒補）就從工作排程器的 --vault 補一次（當候選），記 seeded；
+    每次都拿掉不在又太久沒開的。kb upgrade 收尾其他庫之前叫。補過的不再查排程。"""
     def fill(items, need):
         if need:
             for v in seed_from_schedule():
                 _merge(items, v, None)
+        _drop_gone(items)
     _update(fill, seeding=True)
 
 
+def registered():
+    """開場登記過的（有 seen）；排程補的候選不算。"""
+    return [v for v in load() if v.get("seen")]
+
+
 def others(vault):
-    """清單裡不是 vault 的其他庫路徑（照清單順序，同一個只算一次）。在不在由呼叫端判斷。"""
+    """清單裡開場登記過、不是 vault 的其他庫路徑（照清單順序，同一個只算一次）。在不在由呼叫端判斷。"""
     me, seen, out = _key(vault), set(), []
-    for v in load():
+    for v in registered():
         k = _key(v["path"])
         if k != me and k not in seen:
             seen.add(k)
             out.append(v["path"])
     return out
+
+
+def candidates(vault):
+    """排程補進來、還沒開過的庫幾個（不算 vault 自己）；kb upgrade 結果說一句用。"""
+    me = _key(vault)
+    return len({_key(v["path"]) for v in load() if not v.get("seen")} - {me})
 
 
 def key(p):
@@ -121,8 +162,8 @@ def key(p):
 
 
 def by_key(k):
-    """清單裡代碼是 k 的那個庫路徑；沒有回 None。在不在由呼叫端判斷。"""
-    for v in load():
+    """清單裡開場登記過、代碼是 k 的那個庫路徑；沒有回 None。在不在由呼叫端判斷。"""
+    for v in registered():
         if key(v["path"]) == k:
             return v["path"]
     return None

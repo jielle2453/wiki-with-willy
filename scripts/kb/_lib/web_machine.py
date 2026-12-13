@@ -74,6 +74,30 @@ def set_vault_on(vault, on):
     write_json_atomic(p, {"on": bool(on)})
 
 
+# ---------- 開給 Duet 的庫（#104，D-587 之 2）----------
+
+def mcp_keys(data=None):
+    """整台 web.json 的 "mcp": {代碼: true}：開給 Duet（/mcp）的庫，跟網頁的勾選無關。"""
+    got = (read() if data is None else data).get("mcp")
+    return {k for k, v in got.items() if v is True} if isinstance(got, dict) else set()
+
+
+def set_mcp(key, on):
+    def fn(d):
+        got = d.get("mcp") if isinstance(d.get("mcp"), dict) else {}
+        got.pop(key, None)
+        if on:
+            got[key] = True
+        d["mcp"] = got
+    update(fn)
+
+
+def mcp_vaults():
+    """[(代碼, Path)]：present() 裡開給 Duet 的（每次現讀，off 立即生效）。"""
+    keys = mcp_keys()
+    return [(k, p) for k, p in present() if k in keys] if keys else []
+
+
 def is_vault(p):
     """p 本身是知識庫（往上找到外層的庫不算）。"""
     from kb import guard
@@ -85,9 +109,9 @@ def is_vault(p):
 
 
 def present():
-    """[(代碼, Path)]：清單裡資料夾還在、是知識庫的（照清單順序，同一個只算一次）。"""
+    """[(代碼, Path)]：清單裡開場登記過、資料夾還在、是知識庫的（照清單順序，同一個只算一次；#103）。"""
     out, seen = [], set()
-    for item in vaults.load():
+    for item in vaults.registered():
         k = vaults.key(item["path"])
         if k in seen:
             continue
@@ -115,7 +139,7 @@ def unreachable(now=None):
     第一次看到沒接上記在 away_since；接回來就清；沒接上超過 AWAY_DAYS 天的不算（當 off，裁定 10）。"""
     now = time.time() if now is None else now
     gone, back = {}, []
-    for item in vaults.load():
+    for item in vaults.registered():
         p = Path(item["path"])
         if not p.drive:  # 沒有磁碟代號：不算沒接上
             continue

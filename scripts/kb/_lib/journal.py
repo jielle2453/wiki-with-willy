@@ -47,7 +47,8 @@ AUTO_LABELS = {"lint --background": "每週健檢（自動）"}
 
 OBSIDIAN_LABEL = "你在 Obsidian 按的"  # --via obsidian 的程式段（#22，D-255）
 WEB_LABEL = "你在網頁按的"  # --via web 的程式段（#74 網頁首頁與看卡，D-255 比照）
-VIA_LABELS = {"obsidian": OBSIDIAN_LABEL, "web": WEB_LABEL}  # 程式段的 source → 抬頭
+DUET_LABEL = "Duet 經 MCP 做的"  # --via duet（#104，D-587 之 6）
+VIA_LABELS = {"obsidian": OBSIDIAN_LABEL, "web": WEB_LABEL, "duet": DUET_LABEL}  # 程式段的 source → 抬頭
 
 
 def program_label(command, source=None):

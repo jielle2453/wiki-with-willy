@@ -26,6 +26,7 @@ from pathlib import Path
 # 只 import 標準函式庫：kb 的模組留到 import 那步之後才拿（某個模組壞了，這支照樣回 step import）
 ROOT_FROM_FILE = Path(__file__).resolve().parents[3]  # scripts/kb/_lib/selftest.py → plugin 根
 TEMP_PREFIX = "wiki-with-willy-selftest-"
+HOME_ENV = "WIKI_WITH_WILLY_HOME_DIR"  # 跟 vaults.HOME_ENV 同一個；import 步驟之前不載 kb._lib
 VAULT_NAME = "知識庫"
 SESSION = "selftest"
 STEPS = ("import", "version", "vault", "hooks", "upgrade", "obsidian")
@@ -364,6 +365,7 @@ def run():
     result = {"ok": False, "version": None, "step": None, "file": None, "line": None, "why": None}
     step = "import"
     base = None
+    home_was = os.environ.get(HOME_ENV)
     try:
         _step_import(ROOT_FROM_FILE)
         from kb._lib import config, paths
@@ -372,6 +374,7 @@ def run():
         result["version"] = _step_version()
         step = "vault"
         base = Path(os.path.realpath(tempfile.mkdtemp(prefix=TEMP_PREFIX)))
+        os.environ[HOME_ENV] = str(base / "home")  # 小知識庫的開場登記到暫存夾，不進這台的清單（#103）；子行程照抄 os.environ
         vault = _step_vault(base)
         seconds = config.get(vault, "selftest_hook_seconds")
         step = "hooks"
@@ -386,6 +389,10 @@ def run():
     except BaseException as e:  # noqa: BLE001  自己出錯也回 ok false，不丟 traceback
         result.update(step=step, why=type(e).__name__)
     finally:
+        if home_was is None:
+            os.environ.pop(HOME_ENV, None)
+        else:
+            os.environ[HOME_ENV] = home_was
         if base is not None:
             _remove(base)
     if result["ok"]:

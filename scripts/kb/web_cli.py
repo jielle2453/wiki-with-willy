@@ -16,6 +16,8 @@ token set：從 stdin 讀 Cloudflare 權杖（不收參數，免得進指令紀�
 access list：列 policy 的 include 裡的信箱；access add|remove <信箱>：GET 整份、改信箱、PUT 整份寫回；守門問（D-212、R-09）。
 三個都把讀到（或寫回）的名單記進整台的 web.json，網頁只放名單上的人進來；remove 另記移除時間，之前的登入馬上失效（B-558）。
 public 換了 team 或 policy 編號就拿掉記的名單，伺服器下一輪檢查去 Cloudflare 重讀。
+mcp on|off（要在庫裡）：這個庫開不開給 Claude Duet 的連接器（/mcp，#104 D-587），記在整台 web.json 的 "mcp"，跟網頁勾選無關；
+mcp status：列開給 Duet 的庫（不用在庫裡）。
 status 多回對外網址、Access 設好沒、加減名單的編號齊不齊、權杖有沒有存（只說有沒有）、這台記了幾個能登入的。拒絕與 Cloudflare 錯誤 exit 3。
 """
 import argparse
@@ -78,7 +80,12 @@ def add_arguments(sub):
     ac_rm = acs.add_parser("remove", help="讓一個信箱不能再從手機登入", description="先讀整份名單、拿掉、整份寫回。")
     for p in (ac_add, ac_rm):
         p.add_argument("email", help="信箱")
-    for p in (on, off, en, st, sv, pb, tk_set, tk_forget, ac_list, ac_add, ac_rm):
+    mc = subs.add_parser("mcp", help="讓 Claude Duet 也能用這個庫：on／off／status", description="開給 Duet 的連接器（/mcp）。")
+    mcs = mc.add_subparsers(dest="mcp_command", metavar="<動作>", required=True)
+    mc_on = mcs.add_parser("on", help="這個庫開給 Duet", description="記進整台的網頁設定，立即生效。")
+    mc_off = mcs.add_parser("off", help="這個庫不再開給 Duet", description="立即不能讀寫。")
+    mc_st = mcs.add_parser("status", help="列開給 Duet 的庫", description="只讀。")
+    for p in (on, off, en, st, sv, pb, tk_set, tk_forget, ac_list, ac_add, ac_rm, mc_on, mc_off, mc_st):
         p.add_argument("--vault", help="總資料夾；沒給就從目前目錄往上找")
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 輸出")
     for p in (on, sv):
@@ -261,6 +268,35 @@ def _access(args, as_json):
     return 0
 
 
+MCP_ON = "這個庫（{key}）開給 Duet 了"
+MCP_OFF = "這個庫（{key}）不再開給 Duet"
+MCP_NONE = "沒有開給 Duet 的庫"
+MCP_LIST = "開給 Duet 的庫：{keys}"
+MCP_SERVER_OFF = "網頁伺服器關著，Duet 現在連不到；要先在一個庫跑 kb web on"
+
+
+def _mcp(vault, args, as_json):
+    if args.mcp_command == "status":
+        keys = [k for k, _p in web_machine.mcp_vaults()]
+        _print(as_json, {"vaults": keys, "server": _current()["on"]},
+               MCP_LIST.format(keys="、".join(keys)) if keys else MCP_NONE)
+        return 0
+    if vault is None:
+        print(NOT_IN_VAULT)
+        return 3
+    on = args.mcp_command == "on"
+    if on:
+        vaults.touch(vault)  # 清單裡要有它，/mcp 才找得到
+    key = vaults.key(vault)
+    web_machine.set_mcp(key, on)
+    line = (MCP_ON if on else MCP_OFF).format(key=key)
+    server = _current()["on"]
+    if on and not server:
+        line += "\n" + MCP_SERVER_OFF
+    _print(as_json, {"key": key, "mcp": on, "server": server}, line)
+    return 0
+
+
 def run(args):
     vault = find_vault(args)
     as_json = getattr(args, "json", False)
@@ -288,6 +324,8 @@ def run(args):
         return _token(args, as_json)
     if cmd == "access":
         return _access(args, as_json)
+    if cmd == "mcp":
+        return _mcp(vault, args, as_json)
     if vault is None:
         print(NOT_IN_VAULT)
         return 3

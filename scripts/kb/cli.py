@@ -14,7 +14,7 @@ import sys
 
 NO_SUCH_TURN = "回合不存在：{}"
 NOT_THIS_TURN = "這個回合不是這個對話的：{}"
-BAD_VIA = "--via 只收 obsidian、web"
+BAD_VIA = "--via 只收 obsidian、web、duet"
 
 # 名稱: (模組, 一句說明)
 COMMANDS = {

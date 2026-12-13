@@ -419,7 +419,8 @@ def verify(vault, latest, source):
             return fail("selftest", f"超過 {seconds} 秒", transient=True)
         child_tmp = tmp / "temp"
         child_tmp.mkdir()
-        child_env = dict(os.environ, PYTHONIOENCODING="utf-8", TMP=str(child_tmp), TEMP=str(child_tmp), TMPDIR=str(child_tmp))
+        child_env = dict(os.environ, PYTHONIOENCODING="utf-8", TMP=str(child_tmp), TEMP=str(child_tmp), TMPDIR=str(child_tmp),
+                         WIKI_WITH_WILLY_HOME_DIR=str(tmp / "home"))  # 新版開場登記到這裡，不進這台的清單（#103）
         argv = [sys.executable, str(root / "scripts" / "kb.py"), "selftest", "--json"]
         try:
             code, out = _call(argv, left, env=child_env, cwd=str(tmp))
@@ -786,7 +787,7 @@ def upgrade(vault):
     others = finish_others(vault, identity, latest, seconds)
     return {"sentence": SUCCESS.format(version=latest), "kind": k, "to": latest,
             "snapshot": snapshot.name if snapshot else None,
-            "others": others["vaults"], "projects": others["projects"]}
+            "others": others["vaults"], "projects": others["projects"], "candidates": others["candidates"]}
 
 
 # ---------- 換完程式後收尾這台其他的庫（D-580） ----------
@@ -869,9 +870,10 @@ def finish_others(vault, identity, latest, seconds):
     try:
         vaults.seed()  # 清單還沒從排程補過才補（開場不查排程，D-580 裁定 14）
         paths_ = vaults.others(vault)
+        candidates = vaults.candidates(vault)  # 排程補的、沒開過的不升（#103）
     except Exception as e:  # noqa: BLE001
         ledger.log_error(vault, f"讀知識庫清單出錯：{type(e).__name__}: {e}", source="upgrade")
-        paths_ = []
+        paths_, candidates = [], 0
     root = _installed_root(identity) if paths_ else None
     others_seconds = config.get(vault, "upgrade_others_seconds")
     done = []
@@ -897,7 +899,7 @@ def finish_others(vault, identity, latest, seconds):
             projects.append({"project": name, "scope": ident["scope"], "ok": got == latest, **({} if got == latest else {"why": NOT_YET})})
         except UpdateError as e:
             projects.append({"project": name, "scope": ident["scope"], "ok": False, "why": str(e)})
-    return {"vaults": done, "projects": projects}
+    return {"vaults": done, "projects": projects, "candidates": candidates}
 
 
 def downgrade(vault, conversation=False):

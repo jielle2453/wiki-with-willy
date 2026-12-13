@@ -333,6 +333,7 @@
           } catch (e) {
             data = null;
           }
+          if (data && data.error === "no_vault") data.error = "找不到這個知識庫，重新整理再試";  // 錯誤句不露 vault（#106 第 4 條）
           return { status: r.status, data: data, saved: r.headers.get("X-Willy-Saved") };
         });
       });
@@ -393,7 +394,13 @@
   }
 
   /** 清單來了：主要的庫不在了換第一個；勾選第一次全勾、不見的拿掉；有變才重畫清單（下拉打開時不被關掉）。 */
+  /** 資料夾叫 vault 的庫，畫面上寫「知識庫」（#106 第 4 條：「vault 是哪個？」）。 */
+  function shownName(name) {
+    return /^\s*vault\s*$/i.test(String(name || "")) ? "知識庫" : name;
+  }
+
   function setVaults(list, fromServer) {
+    list = list.map(function (x) { return x && shownName(x.name) !== x.name ? Object.assign({}, x, { name: shownName(x.name) }) : x; });
     var keys = list.map(function (x) { return x.v; });
     var server = list.filter(function (x) { return x.main; })[0];  // ★ 記在主機（#105 第 8 條）：每台裝置打開時照主機的
     var main = state.v || lsGet(MAIN_KEY) || lsGet(VAULT_PICK_KEY);
@@ -547,12 +554,25 @@
           var list = state.vaults.map(function (y) { return y.v === x.v ? Object.assign({}, y, { color: c }) : y; });
           lsSet(VAULTS_KEY, JSON.stringify(list));
           setVaults(list);
-          if (mergedView()) drawView(parseHash());
+          recolor();
         }).catch(function () { toast("連不上主機", null, true); });
       });
       pop.appendChild(b);
     });
     anchor.parentNode.parentNode.insertBefore(pop, anchor.parentNode.nextSibling);
+  }
+
+  /** 換了庫色：日程用剛抓的那份重畫，不重抓 /api/agenda（#106 第 6 條）；其他合併的頁照舊重畫。 */
+  function recolor() {
+    var pre = agendaHave();
+    if (pre) return renderAgenda(true, pre);
+    if (mergedView()) drawView(parseHash());
+  }
+
+  /** 日程頁剛抓過、還能沿用的那份（勾的庫沒變、沒存過檔）；沒有回 null。換色、月曆翻月與點日子用它重畫，不重抓（#106 第 6 條、裁定 4）。 */
+  function agendaHave() {
+    var pre = state.agendaPre;
+    return state.view === "page" && state.page === AGENDA_PAGE && pre && state.agendaFull && pre[0].key === mergeKey() ? pre : null;
   }
 
   /** 合在一起看的頁，每件前面一個所屬庫的色點；只有一個庫勾著時不畫。 */
@@ -722,6 +742,7 @@
   /** 左上與手機頁首放知識庫名稱，方塊放第一個字；記在這台，主機沒開時也照樣顯示上次的名稱。 */
   function showVault(name) {
     if (!name || typeof name !== "string") return;
+    name = shownName(name);
     lsSet(VAULT_KEY, name);
     Array.prototype.forEach.call(document.querySelectorAll(".vault-name"), function (el) { el.textContent = name; });
     Array.prototype.forEach.call(document.querySelectorAll(".brand-mark"), function (el) { el.textContent = Array.from(name)[0].toUpperCase(); });
@@ -1312,6 +1333,20 @@
     return shortDay(it.date) + (it.time ? " " + it.time : "");
   }
 
+  /** 照卡的編號開那張卡；別的庫的卡要先設成主要的庫（看卡只看主要的庫）。 */
+  function openCardId(fid, v) {
+    if (v && v !== state.v) {
+      var x = vaultOf(v);
+      toast("這份在「" + (x ? x.name : "別的庫") + "」：點那個庫的 ☆ 設成主要的庫再看", null, true);
+      return;
+    }
+    cardsData().then(function (d) {
+      var c = arr(d && d.cards).filter(function (y) { return y.id === fid; })[0];
+      if (c && c.path) location.hash = pageHash(c.path);
+      else toast("找不到這份的卡", null, true);
+    }, function () { toast("卡讀不到", null, true); });
+  }
+
   function openItem(it) {
     var fid = it.origin && it.origin.card;
     if (!(it.card && it.card.path) && /^f-/.test(fid || "")) {
@@ -1382,7 +1417,7 @@
       iconButton("external-link", "打開這件的卡", function () { openItem(it); })
     ]));
     if (it.inferred) row.appendChild(guessRow(it));
-    return withDot(row, it);
+    return row;  // 庫色點上面已經加過（#106 測試：一列兩個點）
   }
 
   function editForm(it, close) {
@@ -1482,18 +1517,58 @@
   }
 
   /** 寫入「詳細」區塊的動作：要連上才送（不排隊）；409 照訊息提示。回 {ok, status, data}。 */
+  /** 送出到回應前：畫面上這件的每一列（data-agenda-id）標「存檔中…」、鈕與欄位暫時不能按；回還原的函式（#106 裁定 6）。
+   *  原本就停用的不動，還原時也不打開。 */
+  function markSaving(id, root) {
+    if (!id) return function () {};
+    var sel = "[data-agenda-id=\"" + String(id).replace(/["\\]/g, "\\$&") + "\"]";
+    var rows = Array.prototype.slice.call((root || document).querySelectorAll(sel));
+    rows.forEach(function (row) {
+      row.savingN = (row.savingN || 0) + 1;  // 同一件連送兩次：最後一個回來才還原
+      if (row.savingN > 1) return;
+      var drag = row.draggable;
+      row.draggable = false;  // 看板卡片存檔中不能拖
+      var ctl = Array.prototype.filter.call(row.querySelectorAll("button, input, select, textarea"), function (el) { return !el.disabled; });
+      ctl.forEach(function (el) { el.disabled = true; });
+      var tag = h("span", { cls: "saving-tag", text: "存檔中…", attrs: { role: "status" } });
+      row.appendChild(tag);
+      row.classList.add("saving");
+      row.setAttribute("aria-busy", "true");
+      row.savingUndo = function () {
+        row.draggable = drag;
+        ctl.forEach(function (el) { el.disabled = false; });
+        if (tag.parentNode) tag.parentNode.removeChild(tag);
+        row.classList.remove("saving");
+        row.removeAttribute("aria-busy");
+      };
+    });
+    var once = false;  // act 的 .then 與 catch 可能各叫一次
+    return function () {
+      if (once) return;
+      once = true;
+      rows.forEach(function (row) {
+        if (--row.savingN > 0) return;
+        if (row.savingUndo) row.savingUndo();
+        row.savingUndo = null;
+      });
+    };
+  }
+
   function detailSend(body) {
     if (state.offline) {
       toast(DETAIL_OFFLINE, null, true);
       return Promise.resolve({ ok: false });
     }
     var v = bodyVault(body) || state.v;
+    var unmark = markSaving(body.id);
     return api("/api/act", { method: "POST", body: body }).then(function (r) {
+      unmark();
       var d = r.data || {};
       var ok = r.status === 200 && d.ok;
       toast(d.message || d.error || (ok ? "好了" : "沒做成"), ok && d.undo ? function () { act(Object.assign({}, d.undo, { _v: v }), true); } : null, !ok);
       return { ok: ok, status: r.status, data: d };
     }).catch(function () {
+      unmark();
       toast("連不上主機", null, true);
       return { ok: false };
     });
@@ -2019,7 +2094,9 @@
   function act(body, isUndo, it) {
     // 判沒開時也先真的送一次，送不到（下面 catch）才排隊（裁定 21）
     var v = bodyVault(body) || state.v;  // 退回也送回同一個庫
+    var unmark = markSaving(body.id);
     return api("/api/act", { method: "POST", body: body }).then(function (r) {
+      unmark();  // 回來了：還原，接著照常重畫
       if (r.busy) {  // 再試三次還忙：主機開著，不排隊、不說主機沒開（裁定 15）
         toast("主機正忙，等一下再按一次", null, true);
         return { ok: false, error: "主機正忙，等一下再按一次" };
@@ -2037,6 +2114,7 @@
       redrawSpecial();  // 日程、待處理先重抓（新增的那件立刻出現，測試 #4），不等首頁
       return loadHome().then(function () { return d; });
     }).catch(function () {
+      unmark();
       state.offline = true;
       showConn(false);
       checkStatus();
@@ -2394,11 +2472,13 @@
       body.appendChild(emptyState("square", "沒勾任何知識庫：在左邊勾要看的"));
       return Promise.resolve();
     }
+    if (!pre) state.agendaPre = null;  // 重抓中：舊的那份不給翻月、換色沿用
     return (pre ? Promise.resolve(pre) : Promise.all([fetchEach("/api/agenda"), homeData()])).then(function (rs) {
       if (state.view !== "page" || state.page !== AGENDA_PAGE || rs[0].key !== mergeKey()) return;
       var m = rs[0];
       var home = rs[1];
       if (!m.ok.length || !home) throw new Error(m.busy.length ? "主機正忙，稍後重新整理" : m.bad.length ? m.bad.join("、") + " 讀不到" : "日程讀不到");
+      state.agendaPre = rs;  // 換色時拿這份重畫（#106 第 6 條）
       var a = { data: mergeAgenda(m.ok) };  // 勾著的庫合成一份（題二）
       var today = home.today;
       state.agendaFull = a.data;
@@ -2468,6 +2548,62 @@
       iconButton("undo-2", "打開回來", function () { act({ action: "reopen", id: it.id }); })])), it);
   }
 
+  /** 錨點加 n 期（照 kb agenda._shift：月底與 2/29 夾到當月最後一天）。 */
+  function shiftRepeat(anchor, every, n) {
+    if (every === "week") return addDays(anchor, 7 * n);
+    var t = +anchor.slice(5, 7) - 1 + n * (every === "year" ? 12 : 1);
+    var y = +anchor.slice(0, 4) + Math.floor(t / 12);
+    var m = t % 12 + 1;
+    return y + "-" + pad(m) + "-" + pad(Math.min(+anchor.slice(8, 10), new Date(Date.UTC(y, m, 0)).getUTCDate()));
+  }
+
+  /** 一件在 [from, to] 裡要畫的日子：記的那次（it.date），重複的再加之後每一期（跟清單算下一期同一個規則，#106 第 1 條）。 */
+  function repeatDates(it, from, to) {
+    if (!it.date) return [];
+    var out = it.date >= from && it.date <= to ? [it.date] : [];
+    var rep = it.repeat || {};
+    if (!/^(week|month|year)$/.test(rep.every || "") || !/^\d{4}-\d\d-\d\d$/.test(rep.from || "")) return out;
+    for (var n = 0; n < 6000; n++) {
+      var d = shiftRepeat(rep.from, rep.every, n);
+      if (d > to) break;
+      if (d > it.date && d >= from) out.push(d);
+    }
+    return out;
+  }
+
+  /** 這個月每天要畫的：{日子: [件]}；之後的期數是 ghost（不算過期、動作不從這裡按）。 */
+  function monthEntries(open, ym) {
+    var out = {};
+    open.forEach(function (it) {
+      repeatDates(it, ym + "-01", ym + "-31").forEach(function (d) {
+        (out[d] = out[d] || []).push(d === it.date ? it : Object.assign({}, it, { date: d, late: false, passed: false, ghost: true }));
+      });
+    });
+    Object.keys(out).forEach(function (d) { out[d].sort(function (a, b) { return (b.late ? 1 : 0) - (a.late ? 1 : 0) || byDate(a, b); }); });  // 過期排前，寬螢幕前 2 件看得到
+    return out;
+  }
+
+  /** 月曆的點：庫色；過期不用紅色填滿，改外框（#106 第 5 條，免得跟紅色的庫撞色）。 */
+  function calDot(it) {
+    var x = it.v ? vaultOf(it.v) : null;
+    return { color: (x && x.color) || PALETTE[0], late: !!it.late };
+  }
+
+  function calMark(it) {
+    var c = calDot(it);
+    var dot = h("i", { cls: c.late ? "late" : "" });
+    dot.style.backgroundColor = c.color;
+    if (c.late) dot.style.color = c.color;
+    return dot;
+  }
+
+  /** 之後的期數：只列字與重複，點了開那件（動作在記的那次上按）。 */
+  function ghostRow(it) {
+    return withDot(h("div", { cls: "todo ghost-row" }, [h("span", { cls: "done-mark" }, [icon("repeat")]),
+      line1("button", it.text || "", "linkish todo-text", { attrs: { type: "button" }, on: { click: function () { openItem(it); } } }),
+      chip("repeat", repeatText(it.repeat), "bit", "重複")]), it);
+  }
+
   function drawMonth(body, items, today) {
     var open = items.filter(function (it) { return (it.status || "open") === "open" && it.date; });
     var ym = state.agendaMonth || today.slice(0, 7);
@@ -2480,41 +2616,48 @@
       var d = new Date(Date.UTC(y, m - 1 + n, 1));
       state.agendaMonth = d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1);
       state.agendaDay = null;
-      renderAgenda(true);
+      renderAgenda(true, agendaHave());
     };
     var nav = h("div", { cls: "cal-nav" }, [iconButton("chevron-left", "上個月", function () { go(-1); }),
       h("h2", { text: y + " 年 " + m + " 月" }), iconButton("chevron-right", "下個月", function () { go(1); }), h("span", { cls: "spacer" }),
       button("今天", function () {
         state.agendaMonth = null;
         state.agendaDay = null;
-        renderAgenda(true);
+        renderAgenda(true, agendaHave());
       }, "btn")]);
+    var byDay = monthEntries(open, ym);
     var grid = h("div", { cls: "cal-grid", attrs: { role: "grid" } }, Array.from(WEEKDAY).map(function (w) { return h("span", { cls: "cal-wd", text: w }); }));
     for (var i = 0; i < lead; i++) grid.appendChild(h("span", { cls: "cal-pad" }));
     for (var d = 1; d <= days; d++) {
       (function (day) {
-        var list = open.filter(function (it) { return it.date === day; });
+        var list = byDay[day] || [];
         var late = list.some(function (it) { return it.late; });
-        var marks = list.length > 3 ? [h("span", { cls: "cal-more", text: String(list.length) })]
-          : list.map(function (it) { return h("i", { cls: it.late ? "late" : "" }); });
+        var marks = list.length > 3 ? [h("span", { cls: "cal-more", text: String(list.length) })] : list.map(calMark);
+        // 寬螢幕寫標題（最多 2 件，其餘 +N）；窄螢幕 CSS 只留點（#106 第 2 條）
+        var titles = list.slice(0, 2).map(function (it) {
+          var t = h("span", { cls: "cal-title" + (it.late ? " late" : ""), text: (it.late ? "! " : "") + (it.text || "") });
+          t.style.borderLeftColor = calDot(it).color;
+          return t;
+        });
+        if (list.length > 2) titles.push(h("span", { cls: "cal-title more" + (list.slice(2).some(function (it) { return it.late; }) ? " late" : ""), text: "+" + (list.length - 2) }));
         grid.appendChild(h("button", {
           cls: "cal-day" + (day === today ? " today" : "") + (day === pick ? " on" : "") + (list.length ? " has" : "") + (late ? " late" : ""),
           attrs: { type: "button", "aria-pressed": day === pick ? "true" : "false", "aria-label": shortDay(day) + " " + list.length + " 件" },
           on: { click: function () {
             state.agendaMonth = ym;
             state.agendaDay = day;
-            renderAgenda(true);
+            renderAgenda(true, agendaHave());
           } }
-        }, [h("span", { cls: "cal-num", text: String(+day.slice(8)) }), h("span", { cls: "cal-marks" }, marks)]));
+        }, [h("span", { cls: "cal-num", text: String(+day.slice(8)) }), h("span", { cls: "cal-marks" }, marks), h("span", { cls: "cal-titles" }, titles)]));
       })(ym + "-" + pad(d));
     }
     body.appendChild(h("div", { cls: "cal box" }, [nav, grid]));
     if (!pick) return;
-    var dayItems = open.filter(function (it) { return it.date === pick; }).sort(byDate);
+    var dayItems = byDay[pick] || [];
     var ctx = { today: today };
     var queued = queuedActs();
     body.appendChild(h("section", { cls: "section" }, [sectionHead(pick === today ? "sun" : "calendar", dayText(pick), dayItems.length),
-      dayItems.length ? h("div", { cls: "box" }, [h("div", { cls: "todo-list" }, dayItems.map(function (it) { return todoRow(it, ctx, queued); }))])
+      dayItems.length ? h("div", { cls: "box" }, [h("div", { cls: "todo-list" }, dayItems.map(function (it) { return it.ghost ? ghostRow(it) : todoRow(it, ctx, queued); }))])
         : emptyState("calendar-days", "這天沒排事", true)]));
   }
 
@@ -2885,6 +3028,12 @@
     }
     var btns = [];
     if (it.kind === "report") btns.push(button("看報告", openReport, "btn primary", "heart-pulse"));
+    if (it.kind === "conflict") arr(it.file_ids).slice(0, 2).forEach(function (fid, i) {  // 兩份打開來自己對（#106 第 3 條）
+      var title = arr(it.titles)[i];
+      var b = button(i ? "看 B" : "看 A", function () { openCardId(fid, it.v); }, "btn", "file-text");
+      if (title) b.title = title;
+      btns.push(b);
+    });
     if (canDismiss) btns.push(button("知道了", function () { act({ action: "dismiss", id: it.id, _v: it.v }); }, "btn", "check"));
     btns.push(button("問 AI", function () { askAi("待處理這件要怎麼處理：" + text); }, "btn" + (btns.length ? "" : " primary-soft"), "sparkles"));
     btns.forEach(function (b) { if (state.offline) b.disabled = true; });

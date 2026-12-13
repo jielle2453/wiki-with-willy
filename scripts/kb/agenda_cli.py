@@ -68,6 +68,8 @@ def add_arguments(sub):
     ed.add_argument("--date", help="新日期 YYYY-MM-DD")
     ed.add_argument("--start", help="新的開始日期")
     ed.add_argument("--time", help="新時間 HH:MM")
+    ed.add_argument("--clear-time", action="store_true", help="拿掉時間")
+    ed.add_argument("--clear-start", action="store_true", help="拿掉開始日")
     ed.add_argument("--text", help="新的一句話")
     ed.add_argument("--entity", action="append", help="換成這些實體，可以重複")
     ed.add_argument("--lead-days", type=int, help="提前幾天提醒")
@@ -280,7 +282,7 @@ def _changes(before, after):
     for key, label in FIELD_LABEL:
         old, new = agenda.show(before.get(key), key), agenda.show(after.get(key), key)
         if old != new:
-            parts.append(f"{label}{' ' + old if old else ''} → {new}")
+            parts.append(f"{label}{' ' + old if old else ''} → {new or '沒有' + label}")  # 拿掉了寫「沒有時間」（#104 裁定 9）
             labels.append(label)
     if before.get("note") != after.get("note"):  # 註記不唸內容（D-553）
         parts.append("註記 改了" if after.get("note") else "註記 清掉")
@@ -294,18 +296,20 @@ def _edit(vault, args, as_json, conversation, turn_id):
               "owner": args.owner}
     before = copy.deepcopy(agenda.get(vault, args.id))
     tagged = bool(args.tag or args.untag or args.clear_tags) or args.note is not None
+    cleared = args.clear_time or args.clear_start
     extra = args.priority is not None or args.track is not None or bool(args.doc or args.undoc)  # #88 的欄
     linked = bool(args.after or args.not_after or args.relates or args.not_relates) or args.gap is not None
     if linked:  # #88 第 3 段：前後關係自己一句
-        if any(v is not None for v in fields.values()) or tagged or extra or args.card:
+        if any(v is not None for v in fields.values()) or tagged or extra or args.card or cleared:
             raise agenda.AgendaRefused(LINK_MIX)
         return _links(vault, args, as_json, conversation, turn_id)
-    if all(v is None for v in fields.values()) and not tagged and not extra and not args.card and before.get("source") != "inferred":
+    if all(v is None for v in fields.values()) and not tagged and not extra and not cleared and not args.card and before.get("source") != "inferred":
         print("沒有給要改的欄位")  # 推測的那條不帶欄位是「記成確認」（lint 桌面版確認後）
         return 3
     after = agenda.edit(vault, args.id, turn_id, by="ai" if conversation else "program", card=args.card, tags_add=args.tag,
                         tags_remove=args.untag, tags_clear=args.clear_tags, note=args.note, priority=args.priority,
-                        docs_add=args.doc, docs_remove=args.undoc, track=args.track, **fields)
+                        docs_add=args.doc, docs_remove=args.undoc, track=args.track, clear_time=args.clear_time,
+                        clear_start=args.clear_start, **fields)
     parts, labels = _changes(before, after)
     said = _said(vault, before, after, args)
     if said:

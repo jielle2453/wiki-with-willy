@@ -220,6 +220,9 @@ def parse_date(text):
         raise AgendaRefused(DATE_MSG) from None
 
 
+CLEAR_BOTH = "--{key} 跟 --clear-{key} 只能給一個"
+
+
 def parse_time(text):
     """只收 HH:MM（00:00～23:59）；回原字串。"""
     if not isinstance(text, str) or not _TIME.fullmatch(text):
@@ -725,14 +728,18 @@ def _edit_fields(vault, aid, it, want, changes):
 
 
 def edit(vault, aid, turn_id, by="ai", card=None, tags_add=None, tags_remove=None, tags_clear=False, note=None, priority=None,
-         docs_add=None, docs_remove=None, track=None, **fields):
+         docs_add=None, docs_remove=None, track=None, clear_time=False, clear_start=False, **fields):
     """改 date、start、time、text、entities、lead_days、repeat（None 當沒給；repeat「不重複」是拿掉；改日期錨點跟著換）。來源是 inferred 而這次不是帶 card 的重對 → corrected；
     card 給了（只能是出處那張卡）= 照新版重對：來源不變、origin.fp 更新。有 proposal 一律清掉。回條目。
-    來源是 inferred、沒有改任何欄（她說推測的那條是對的）→ 記成 confirmed、歷程記一筆（lint 桌面版確認後）。"""
+    來源是 inferred、沒有改任何欄（她說推測的那條是對的）→ 記成 confirmed、歷程記一筆（lint 桌面版確認後）。
+    clear_time、clear_start：拿掉時間、開始日（#104 裁定 8，Duet 退回用；跟同一欄的新值一起給是拒絕）。"""
     unknown = set(fields) - set(EDITABLE)
     if unknown:
         raise ValueError(f"edit 不收這些欄位：{sorted(unknown)}")
     new = {k: v for k, v in fields.items() if v is not None}
+    for key, clear in (("time", clear_time), ("start", clear_start)):
+        if clear and key in new:
+            raise AgendaRefused(CLEAR_BOTH.format(key=key))
     if "date" in new:
         new["date"] = parse_date(new["date"]).isoformat()
     if "start" in new:
@@ -751,6 +758,12 @@ def edit(vault, aid, turn_id, by="ai", card=None, tags_add=None, tags_remove=Non
         new["entities"] = _names(vault, new["entities"])
         if not new["entities"]:
             del new["entities"]
+    if clear_time or clear_start:  # 本來就空的不算改（推測的那條不會因此被記成確認）
+        now = get(vault, aid)
+        if clear_time and now.get("time"):
+            new["time"] = None
+        if clear_start and now.get("start"):
+            new["start"] = None
     if "owner" in new:
         new["owner"] = _owner(vault, new["owner"])
         if card and new["owner"] == []:

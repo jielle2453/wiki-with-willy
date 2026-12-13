@@ -34,7 +34,7 @@ from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from kb._lib import web_access, web_chat, web_machine, web_pages
+from kb._lib import web_access, web_chat, web_machine, web_mcp, web_pages
 from kb._lib.io import read_json, write_json_atomic
 
 APP = "wiki-with-willy"
@@ -402,6 +402,10 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._host_ok():
                 return
             url = urlsplit(self.path)
+            if url.path == "/mcp":  # Duet 連接器只用 POST（不開 SSE）
+                if self._mcp_ok():
+                    self._not_allowed()
+                return
             if self._foreign(url.path):
                 return
             if web_pages.route(self, "GET", url.path, url.query):
@@ -425,6 +429,10 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             url = urlsplit(self.path)
             path = url.path
+            if path == "/mcp":
+                if self._mcp_ok():
+                    web_mcp.handle(self)
+                return
             if self._foreign(path):
                 return
             if path not in POST_ROUTES:
@@ -470,6 +478,30 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
         except Exception as e:  # noqa: BLE001
             self._failed(e)
+
+    def _mcp_ok(self):
+        """/mcp（#104，D-587）：沒有庫開給 Duet 回 404。其餘一律要 Access 簽章、email 在這台記的名單上，
+        127.0.0.1 也不放（cloudflared 進來也是本機；裁定 2）；瀏覽器從網頁送的（帶 Origin 或 Sec-Fetch-Site）回 403。過了回 True。"""
+        code = 404 if not web_machine.mcp_keys() else None if self._mcp_signed() else 403
+        if code is None:
+            return True
+        if self.command == "POST":
+            web_pages._drain(self)
+        web_pages._error(self, code)
+        return False
+
+    def _mcp_signed(self):
+        if self.headers.get("Origin") is not None or self.headers.get("Sec-Fetch-Site") is not None:
+            return False
+        data = web_machine.read()
+        cfg, allow = read_public(data), read_allow(data)
+        if not cfg["access_team"] or not cfg["access_aud"] or allow is None:
+            return False
+        try:
+            claims = web_access.verify(self.headers.get(web_access.HEADER), cfg["access_team"], cfg["access_aud"])
+        except web_access.Denied:
+            return False
+        return web_access.allowed(claims, allow)
 
     def _vault(self, query):
         """?v=<庫代碼> 要是出現在網頁的庫（D-581 之 2）：對了記在 self.v、self.vault 回 True；

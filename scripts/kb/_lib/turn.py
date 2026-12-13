@@ -162,7 +162,7 @@ def _latest_turn_time(vault, session_id, now):
 OVERRIDE = None  # kb.py --turn 給的回合代號（cli 設，一次呼叫一個行程）
 SESSION = None  # kb.py --session 給的 session（守門替主對話的每個單一 kb 呼叫插的，D-506；兩個視窗不會串）
 VIA = None  # kb.py --via 給的來源（"obsidian"：Obsidian 外掛帶的，#22 D-255；"web"：網頁小伺服器帶的，#74）：這次呼叫自己開一個回合，不碰 current.json 與 turns/
-VIA_SOURCES = {"obsidian": "obsd", "web": "webp"}  # --via 收的值 → 回合代號的尾（各自一組，退回不互碰）
+VIA_SOURCES = {"obsidian": "obsd", "web": "webp", "duet": "duet"}  # --via 收的值 → 回合代號的尾（各自一組，退回不互碰）
 _VIA_TURNS = {}  # 知識庫 → 這個行程裡 --via 的回合（同一次呼叫內沿用同一個）
 
 

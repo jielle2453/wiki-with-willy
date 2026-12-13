@@ -140,8 +140,10 @@ _slots = threading.BoundedSemaphore(KB_PARALLEL)
 
 
 def run_kb(vault, args, via=False):
+    """via：True 是 --via web；給字串（"duet"）就帶那個來源。"""
     from kb._lib import paths
-    argv = [_python(), str(paths.plugin_root() / "scripts" / "kb.py")] + (["--via", "web"] if via else []) + list(args)
+    src = via if isinstance(via, str) else "web" if via else None
+    argv = [_python(), str(paths.plugin_root() / "scripts" / "kb.py")] + (["--via", src] if src else []) + list(args)
     if not _slots.acquire(timeout=KB_WAIT):  # 別的網頁一直打也不會開出一堆 python
         raise Busy()
     try:
@@ -776,7 +778,7 @@ _acting = threading.local()
 
 
 def _run_act(vault, args):
-    code, out, err = run_kb(vault, args, via=True)
+    code, out, err = run_kb(vault, args, via=getattr(_acting, "via", None) or True)
     _acting.wrote = True  # 這個動作已經寫過一次：之後搶不到名額不能回 503（網頁會重試，前面那個會做兩次，裁定 17）
     ok, msg = outcome(code, out, err)
     return ok, msg, out
@@ -795,25 +797,40 @@ def _guard_partial(fn):
         _acting.wrote = False
 
 
+def act(vault, body, via=None, check=None, after=None, do=None):
+    """/api/act 的本體（網頁與 MCP 共用，#104）：回 (狀態碼, {ok, message, undo})；格式不對丟 Bad、看不到丟 Hidden、
+    還沒寫就忙丟 Busy。via：kb 的來源（None＝web）。check(vault)：拿到鎖之後、寫之前再看一次，回 (狀態碼, 回應) 就不做。
+    after(vault, res)：寫成了、還在鎖裡叫（MCP 記退回單的快照，別人改不進來）。
+    do(vault, body)：不照 ACTIONS、改跑這個（MCP 的退回改日期要帶 --clear-time，網頁不用；#104 裁定 8）。"""
+    if not isinstance(body, dict) or not isinstance(body.get("action"), str) or (do is None and body["action"] not in ACTIONS):
+        raise Bad("不認得的動作")
+    if body["action"] == "set":
+        _set_check(vault, body)
+        if "expect" in body:
+            _expect_shape(body)
+        _seen(vault, _id(body))
+    with _act_lock:
+        changed = _expect(vault, body) if body["action"] in EXPECT_ACTIONS and "expect" in body else None
+        if changed is None and check is not None:
+            changed = check(vault)
+        if changed is not None:
+            return changed
+        _acting.via = via
+        try:
+            status, res = _guard_partial(lambda: (do or ACTIONS[body["action"]])(vault, body))
+        finally:
+            _acting.via = None
+        if after is not None and res.get("ok"):
+            after(vault, res)
+        return status, res
+
+
 def _act(handler, vault, params):
     got = _body(handler)
     if got is None:
         return
-    body = got["data"]
     try:
-        if not isinstance(body, dict) or not isinstance(body.get("action"), str) or body["action"] not in ACTIONS:
-            raise Bad("不認得的動作")
-        if body["action"] == "set":
-            _set_check(vault, body)
-            if "expect" in body:
-                _expect_shape(body)
-            _seen(vault, _id(body))
-        with _act_lock:
-            changed = _expect(vault, body) if body["action"] in EXPECT_ACTIONS and "expect" in body else None
-            if changed is not None:
-                status, res = changed
-            else:
-                status, res = _guard_partial(lambda: ACTIONS[body["action"]](vault, body))
+        status, res = act(vault, got["data"])
     except Bad as e:
         _error(handler, 400, str(e))
         return

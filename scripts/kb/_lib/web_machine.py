@@ -164,6 +164,19 @@ def set_color(v, color):
     update(fill)
 
 
+def main_vault():
+    """★ 主要的庫的代碼（#105 第 8 條，D-588 待決 4：存整台網頁設定）；沒記過 None。"""
+    v = read().get("main")
+    return v if isinstance(v, str) and v else None
+
+
+def set_main(v):
+    """她換了 ★：呼叫端已確認 v 是出現在網頁的庫。"""
+    def fill(data):
+        data["main"] = v
+    update(fill)
+
+
 # ---------- 搬家（決策 8） ----------
 
 def _valid_port(port):

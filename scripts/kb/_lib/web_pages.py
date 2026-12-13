@@ -150,6 +150,12 @@ def run_kb(vault, args, via=False):
         _slots.release()
 
 
+def read_kb(vault, args, cache=True):
+    """只讀的 kb 子命令在伺服器裡直接跑（#105，web_read）；回 (結束碼, stdout, stderr)，同 run_kb。"""
+    from kb._lib import web_read
+    return web_read.run(vault, args, cache)
+
+
 def _first(text):
     for line in str(text or "").splitlines():
         if line.strip():
@@ -209,12 +215,14 @@ def route(handler, method, path, query):
     if path == "/api/vaults" and method == "GET":
         _vaults(handler)
         return True
-    if path == "/api/vaults/color":
+    if path in ("/api/vaults/color", "/api/vaults/main"):
         if method != "POST":
             handler.close_connection = True
             _send(handler, 405, b"", "text/plain; charset=utf-8", {"Allow": "POST"})
-        else:
+        elif path.endswith("/color"):
             _vault_color(handler)
+        else:
+            _vault_main(handler)
         return True
     params = {k: v[0] for k, v in parse_qs(query or "", keep_blank_values=True).items()}
     if path in table:
@@ -328,7 +336,7 @@ def _remember(vault, fid):
 
 def _home(handler, vault, params):
     opened = _read_opened(vault)
-    code, out, err = run_kb(vault, ["home", "--json"] + (["--opened", ",".join(opened)] if opened else []))
+    code, out, err = read_kb(vault, ["home", "--json"] + (["--opened", ",".join(opened)] if opened else []))
     if code != 0:
         _json(handler, 502, {"error": outcome(code, out, err)[1]})
         return
@@ -338,7 +346,7 @@ def _home(handler, vault, params):
 def _read_only(handler, vault, args, shape, wrap=None):
     """只讀的 kb 指令（不帶 --via web）的 --json 原樣轉給網頁（D-361）；回的不是 shape（dict／list）就 502。
     wrap：list 包成 {wrap: list}。"""
-    code, out, err = run_kb(vault, args)
+    code, out, err = read_kb(vault, args)
     got = _parse(out) if code == 0 else None
     if not isinstance(got, shape):
         _json(handler, 502, {"error": outcome(code, out, err)[1] if code else "沒做成：回的看不懂"})
@@ -348,7 +356,7 @@ def _read_only(handler, vault, args, shape, wrap=None):
 
 def _unassigned(vault):
     """日程看板「沒指派 N 件」（D-576）：跟 AI 同一個算法，kb agenda list --unassigned --json 的 id；讀不到回 []。"""
-    code, out, _ = run_kb(vault, ["agenda", "list", "--unassigned", "--json"])
+    code, out, _ = read_kb(vault, ["agenda", "list", "--unassigned", "--json"])
     got = _parse(out) if code == 0 else None
     items = got.get("items") if isinstance(got, dict) else None
     return [i["id"] for i in items if isinstance(i, dict) and i.get("id")] if isinstance(items, list) else []
@@ -367,7 +375,7 @@ def _entity_types(handler, vault, params):
     if hit and hit[0] == gen:
         _json(handler, 200, hit[1])
         return
-    code, out, _ = run_kb(vault, ["entity", "list", "--json"])
+    code, out, _ = read_kb(vault, ["entity", "list", "--json"])
     got = _parse(out) if code == 0 else None
     rows = got.get("entities") if isinstance(got, dict) else None
     if not isinstance(rows, list):
@@ -384,7 +392,7 @@ def _agenda(handler, vault, params):
     多帶 members（「詳細」區塊的負責人、誰的選單；單人庫 []）、unassigned（沒指派的 id，單人庫 []）與 me（這台的人，單人 None）。"""
     from kb._lib import agenda, people
     _agenda_gen[str(vault)] = _agenda_gen.get(str(vault), 0) + 1  # 日程重抓了：型別下次重算（#96 疑義 7）
-    code, out, err = run_kb(vault, ["agenda", "list", "--all", "--json"])
+    code, out, err = read_kb(vault, ["agenda", "list", "--all", "--json"])
     got = _parse(out) if code == 0 else None
     if not isinstance(got, dict) or not isinstance(got.get("items"), list):
         _json(handler, 502, {"error": outcome(code, out, err)[1] if code else "沒做成：回的看不懂"})
@@ -415,7 +423,7 @@ def _pending(handler, vault, params):
 
 def _cards(handler, vault, params):
     """總目錄頁（D-361）：kb cards list --json（全部的檔案卡：標題、卡型、日期、路徑…），每張補 ext（原檔副檔名，圖示上色用）。"""
-    code, out, err = run_kb(vault, ["cards", "list", "--json"])
+    code, out, err = read_kb(vault, ["cards", "list", "--json"])
     got = _parse(out) if code == 0 else None
     if not isinstance(got, dict):
         _json(handler, 502, {"error": outcome(code, out, err)[1] if code else "沒做成：回的看不懂"})
@@ -452,7 +460,7 @@ def _find(handler, vault, params):
     if not q:
         _json(handler, 200, {"q": "", "parsed": [], "entities": [], "files": [], "total": 0, "more": False})
         return
-    code, out, err = run_kb(vault, ["find", "--json", "--", q] if q.startswith("-") else ["find", "--json", q])
+    code, out, err = run_kb(vault, ["find", "--json", "--", q] if q.startswith("-") else ["find", "--json", q])  # 找卡可能很慢：另開 kb、不佔讀鎖（#105 裁定 1）
     got = _parse(out) if code == 0 else None
     if not isinstance(got, dict):
         _json(handler, 502, {"error": outcome(code, out, err)[1] if code else "沒做成：找卡回的看不懂"})
@@ -561,7 +569,7 @@ def _page(handler, vault, params):
     panel = None
     if _EID.match(fid) and not rel.startswith(NO_PANEL_DIRS):
         try:
-            code, out, _err = run_kb(vault, ["entity", "panel", fid, "--json"])
+            code, out, _err = read_kb(vault, ["entity", "panel", fid, "--json"])
         except Busy:  # 忙的時候卡照樣給，只是少了旁邊那塊
             code, out = 1, ""
         panel = _parse(out) if code == 0 else None
@@ -604,7 +612,7 @@ def _lookup(handler, vault, params):
     if not _FID.match(fid):
         _error(handler, 400, "檔案編號不對")
         return None
-    code, out, err = run_kb(vault, ["lookup", "--id", fid, "--json"])
+    code, out, err = read_kb(vault, ["lookup", "--id", fid, "--json"])
     got = _parse(out) if code == 0 else None
     if not isinstance(got, dict):
         return {"id": fid, "error": outcome(code, out, err)[1] if code else "沒做成：查原檔回的看不懂"}
@@ -719,13 +727,35 @@ def _id(body, key="id"):
     return v
 
 
+OPT_BAD = {"date": "日期要寫成 2026-12-17 這樣", "start": "開始日要寫成 2026-12-17 這樣",
+           "time": "時間要寫成 14:30 這樣"}  # 給她看的中文（#105 第 7 條）
+OPT_LABEL = {"date": "日期", "start": "開始日"}
+
+
 def _opt(body, key, rx):
     v = body.get(key)
     if v is None or v == "":
         return None
     if not isinstance(v, str) or not rx.fullmatch(v):
-        raise Bad(f"{key} 格式不對")
+        raise Bad(OPT_BAD.get(key, f"{key} 格式不對"))
+    if rx is _DATE:
+        _year_ok(v, OPT_LABEL.get(key, key))
     return v
+
+
+YEAR_SPAN = 5  # 日期的年份只收今年前後 5 年（#105 裁定 6：鍵盤打進年份的 0231 之類）
+
+
+def _year_ok(v, label):
+    """YYYY-MM-DD 的年份在今年前後 YEAR_SPAN 年、而且是真的日期；不是丟 Bad（中文）。"""
+    import datetime as dt
+    this = dt.date.today().year
+    try:
+        y = dt.date.fromisoformat(v).year
+    except ValueError:
+        raise Bad(f"{label}不是真的日期") from None
+    if not this - YEAR_SPAN <= y <= this + YEAR_SPAN:
+        raise Bad(f"{label}的年份要在 {this - YEAR_SPAN}～{this + YEAR_SPAN} 之間")
 
 
 def _item(vault, aid):
@@ -812,7 +842,7 @@ def _expect(vault, body):
     exp = _expect_shape(body)
     is_set = body.get("action") == "set"
     aid = _id(body)
-    code, out, err = run_kb(vault, ["agenda", "list", "--all", "--json"])
+    code, out, err = read_kb(vault, ["agenda", "list", "--all", "--json"], cache=False)
     data = _parse(out) if code == 0 else None
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         # 503：排隊那邊當主機暫時不行、留著下次再送（回 200 ok:false 會被當成沒套上而丟掉）
@@ -890,6 +920,10 @@ def _add(vault, body):
     args += [f"--start={start}"] if start else []
     args += [f"--time={time}"] if time else []
     args += [f"--entity={entity.strip()}"] if entity and entity.strip() else []
+    if body.get("owner") not in (None, []):  # 新增時就給負責人、標籤（#105 第 7 條）
+        args += ["--owner=" + ",".join(_names(vault, body["owner"], "負責人"))]
+    if body.get("tags") not in (None, []):
+        args += [f"--tag={t}" for t in _tags(body["tags"], "標籤")]
     ok, msg, out = _run_act(vault, args + ["--json"])
     if not ok:
         return 200, {"ok": False, "message": msg, "undo": None}
@@ -908,7 +942,7 @@ def _answer(vault, body):
     key, n = body.get("key"), body.get("result")
     if not isinstance(key, str) or not key or not isinstance(n, int) or isinstance(n, bool) or n < 0:
         raise Bad("key 或 result 不對")
-    code, out, err = run_kb(vault, ["home", "--json"])
+    code, out, err = read_kb(vault, ["home", "--json"], cache=False)
     home = _parse(out) if code == 0 else None
     if not isinstance(home, dict):
         return 200, {"ok": False, "message": outcome(code, out, err)[1] if code else "沒做成：首頁回的看不懂", "undo": None}
@@ -933,6 +967,8 @@ def _answer(vault, body):
         value = value.strip()
         if fill.get("input") == "date" and not _DATE.match(value):
             raise Bad("日期格式不對")
+        if fill.get("input") == "date":
+            _year_ok(value, "日期")
         options = fill.get("options")
         if isinstance(options, list) and options and value not in [o.get("value") for o in options if isinstance(o, dict)]:
             raise Bad("要從選單選")
@@ -1243,17 +1279,19 @@ def _upload(handler, vault, params):
 
 
 def _vaults(handler):
-    """GET /api/vaults（D-581 之 3）：[{v, name（資料夾名）, color, me}]，只列出現在網頁的庫，照清單順序；顏色沒記過的照色盤給。"""
+    """GET /api/vaults（D-581 之 3）：[{v, name（資料夾名）, color, me, main}]，只列出現在網頁的庫，照清單順序；顏色沒記過的照色盤給；
+    main：★ 記在主機的那個（#105 第 8 條；沒記過或不在清單上都是 false，網頁照瀏覽器存的）。"""
     from kb._lib import people, web_machine
     found = handler.server.vaults()
     cols = web_machine.colors(list(found))
+    star = web_machine.main_vault()
     out = []
     for v, vault in found.items():
         try:
             me = people.me(vault)
         except Exception:  # noqa: BLE001  讀不到 null
             me = None
-        out.append({"v": v, "name": Path(vault).name, "color": cols[v], "me": me})
+        out.append({"v": v, "name": Path(vault).name, "color": cols[v], "me": me, "main": v == star})
     _json(handler, 200, out)
 
 
@@ -1273,6 +1311,24 @@ def _vault_color(handler):
         _error(handler, 404, "no_vault")
         return
     web_machine.set_color(v, color)
+    _json(handler, 200, {"ok": True})
+
+
+def _vault_main(handler):
+    """POST /api/vaults/main {v}（#105 第 8 條）：★ 記到整台網頁設定；庫要是出現在網頁的，不然 404 no_vault。"""
+    from kb._lib import web_machine
+    got = _body(handler)
+    if got is None:
+        return
+    body = got["data"]
+    v = body.get("v") if isinstance(body, dict) else None
+    if not isinstance(v, str) or not v:
+        _error(handler, 400, "要帶 v")
+        return
+    if v not in handler.server.vaults():
+        _error(handler, 404, "no_vault")
+        return
+    web_machine.set_main(v)
     _json(handler, 200, {"ok": True})
 
 

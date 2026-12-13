@@ -30,6 +30,8 @@
   var picks = {};
   var pendingBox = null;
   var vault = null;
+  var vaultName = "";
+  var vaultLabel = null;
   var source = null;
   var poller = null;
 
@@ -579,6 +581,8 @@
     head.appendChild(avatar());
     var title = el("div", "wc-head-text");
     title.appendChild(el("span", "wc-head-title", "跟 AI 說"));
+    vaultLabel = el("span", "wc-head-vault", vaultName ? "在「" + vaultName + "」" : "");  // 現在跟哪個庫的 AI 說（#105 第 8 條）
+    title.appendChild(vaultLabel);
     head.appendChild(title);
     root.appendChild(head);
     list = el("div", "wc-list");
@@ -641,7 +645,13 @@
     });
   }
 
-  function setVault(v) {
+  function setVault(v, name) {
+    if (name !== undefined) {
+      vaultName = name || "";
+      if (vaultLabel) {
+        vaultLabel.textContent = vaultName ? "在「" + vaultName + "」" : "";
+      }
+    }
     if (!v || v === vault) {
       return;
     }

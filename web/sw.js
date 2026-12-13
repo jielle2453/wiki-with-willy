@@ -102,9 +102,10 @@ function networkFirst(event) {
     if (res.status === 404) {  // 卡被刪、被排除：舊的那份也不留
       return forget(req).then(function () { return res; });
     }
-    if (res.status >= 500 || !isJson(res)) {  // Cloudflare 的錯誤頁：用存著的
+    if (!isJson(res)) {  // Cloudflare 的錯誤頁（主機連不上，不是 JSON）：用存著的
       return saved(req).then(function (hit) { return hit || res; });
     }
+    // 主機自己回的 5xx（JSON：讀不到、正忙）照實交給頁面，不拿舊的蓋掉（#105 裁定 8）
     return res;
   }, function () {
     return saved(req).then(function (hit) {

@@ -28,6 +28,8 @@ BROKEN = "Google 收件的紀錄壞了，已先停收；跟服務人員說"
 BROKEN_KEY = "google-pull-ledger-broken"
 EDIT_FLAGS = {"--text", "--date", "--start", "--time", "--owner"}
 KEEP_DAYS = 7
+DELETED_WHY = "在 Google 刪掉了，等你確認"
+DELETED_CHECK = "google-deleted"  # 不用 "google"：帳本壞了那件關掉時不連帶關掉這些（_clear_broken）
 
 
 def configured(vault):
@@ -63,6 +65,14 @@ def read_list(path):
     except (OSError, ValueError):
         return []
     return [x for x in got if isinstance(x, dict)] if isinstance(got, list) else []
+
+
+def _readable(path):
+    """清單讀得到、是一張表（空的也算）；讀不到、寫到一半回 False。"""
+    try:
+        return isinstance(json.loads(Path(path).read_text(encoding="utf-8")), list)
+    except (OSError, ValueError):
+        return False
 
 
 def _result(code, msg, ok):
@@ -150,8 +160,6 @@ def _change_args(c):
     if op == "edit" and c.get("flag") in EDIT_FLAGS and c.get("value") is not None:
         return (["edit", c["id"], f"{c['flag']}={c['value']}"],
                 f"在 Google {where} 改了{c.get('what', '')}：{c.get('old', '')} → {c['value']}")
-    if op == "cancel":
-        return ["cancel", c["id"]], f"在 Google {where} 刪掉了，記成取消；要救回：kb agenda reopen {c['id']}"
     if op == "done":
         return ["done", c["id"]], f"在 Google {where} 打勾完成"
     if op == "reopen":
@@ -170,6 +178,9 @@ def apply_changes(vault, key, changes, done, run=run_agenda):
         k = "變動|" + ckey(c)
         if k in done:
             continue
+        if c.get("op") == "cancel":  # D-585：不取消，回報拒絕（同步程式把事件補回）、開待處理問她
+            _record(done, out, k, _ask_deleted(vault, c), c.get("text"))
+            continue
         args, note = _change_args(c)
         if not args:
             _record(done, out, k, "沒寫：看不懂這個改動", c.get("text"))
@@ -182,13 +193,92 @@ def apply_changes(vault, key, changes, done, run=run_agenda):
     return out
 
 
+def _ask_deleted(vault, c):
+    """「在 Google 〇〇刪掉了」一件待處理，結果「取消」「留著」各帶指令；回帳本的結果。
+    willy 找不到那件：拒絕、不開件；已經不是開著的：兩邊一致、不開件；待處理記不了：None（不記帳本，下一輪再試）。"""
+    from kb._lib import agenda, pending, plan, turn
+    try:
+        it = agenda.get(vault, c["id"])
+    except Exception as e:  # noqa: BLE001
+        return REJECTED + str(e)[-300:]
+    if it.get("status") != "open":
+        return "已一致：willy 這邊已經不是開著的"
+    try:
+        from kb._lib import people
+        if people.multi(vault) and it.get("whose") not in (None, "team", [], ""):  # 私人件：待處理全隊看得到，不帶標題日期（裁定 7）
+            head = f"一件私人事項（編號 {c['id']}）"
+        else:
+            when = agenda.md_of(it["date"]) + " " if it.get("date") else ""
+            head = f"「{when}{it.get('text') or c.get('text') or ''}」（{c['id']}）"
+        text = (f"{head}在 Google {c.get('where') or ''}被刪掉了，willy 先留著、Google 那邊會補回來："
+                "要取消就說「取消」，不是就說「留著」")
+        key, tid = "google-deleted|" + c["id"], turn.current(vault)["turn"]
+        old = next((i for i in pending.load(vault).get("items", []) if i.get("kind") == "lint" and i.get("key") == key
+                    and i.get("status") == "open"), None)
+        keys = sorted(set((old.get("data") or {}).get("keys") or []) | {ckey(c)}) if old else [ckey(c)]  # 日曆、Tasks 各刪一次：鍵都記著
+        pid, _ = pending.add_lint(vault, key, text, {"id": c["id"], "keys": keys}, tid, check=DELETED_CHECK, fp=ckey(c))
+        data = {"id": c["id"], "keys": keys, "results": [
+            {"label": "取消", "do": [plan.cmd("agenda", "cancel", c["id"]), plan.cmd("pending", "resolve", pid, "--how", "取消")]},
+            {"label": "留著", "do": [plan.cmd("pending", "resolve", pid, "--how", "留著")]}]}
+        pending.add_lint(vault, key, text, data, tid, check=DELETED_CHECK, fp=ckey(c))
+    except Exception as e:  # noqa: BLE001
+        from kb._lib import ledger
+        ledger.log_error(vault, f"Google 刪掉的沒記成待處理：{type(e).__name__}: {str(e)[:200]}", source="scan")
+        return None
+    return REJECTED + DELETED_WHY
+
+
+def _release_kept(vault, done, changes):  # changes 是 None＝清單讀不到，這輪不放
+    """她答過（取消、留著、不用管、到期關掉）的那件：帳本拿掉那個鍵、那件記 cleared，之後在 Google 再刪同一件會再問（裁定 4）。
+    清單上那筆刪除還在（同步程式還沒補回、這輪還沒重寫清單）先不放，免得同一次刪除又問一次。"""
+    if changes is None:
+        return
+    try:
+        from kb._lib import pending, turn
+        listed = {ckey(c) for c in changes if c.get("op") == "cancel"}
+
+        def keys(i):
+            return set((i.get("data") or {}).get("keys") or []) | {str(i.get("fp") or "")}
+
+        def change(items):  # 只記放回的那幾件 cleared（她答過、到期關掉的都算）
+            kept = [i for i in items if i.get("kind") == "lint" and i.get("check") == DELETED_CHECK
+                    and i.get("status") in ("done", "dismissed", "closed") and not i.get("cleared")
+                    and not keys(i) & listed]  # 答「取消」的也放：拒絕不再一直留在回寫結果（裁定 9）
+            for i in kept:
+                for k in keys(i):
+                    done.pop("變動|" + k, None)
+                i["cleared"] = pending._today()
+            return bool(kept)
+        pending._edit(vault, turn.current(vault)["turn"], change)
+    except Exception as e:  # noqa: BLE001
+        from kb._lib import ledger
+        ledger.log_error(vault, f"Google 刪掉留著的沒放回：{type(e).__name__}: {str(e)[:200]}", source="scan")
+
+
+def _close_deleted_done(vault):
+    """問刪除的那件、日程已經不是開著的（她直接取消了）：關掉。"""
+    try:
+        from kb._lib import agenda, pending, turn
+        items = pending.load(vault).get("items", [])
+        opened = [i for i in items if i.get("kind") == "lint" and i.get("check") == DELETED_CHECK and i.get("status") == "open"]
+        if not opened:
+            return
+        status = {a.get("id"): a.get("status") for a in agenda.load(vault).get("items", [])}
+        gone = [i["id"] for i in opened if status.get((i.get("data") or {}).get("id")) != "open"]  # 找不到的也關
+        if gone:
+            pending.close_ids(vault, gone, "日程已經不是開著的", turn.current(vault)["turn"])
+    except Exception as e:  # noqa: BLE001
+        from kb._lib import ledger
+        ledger.log_error(vault, f"Google 刪掉的那件沒關掉：{type(e).__name__}: {str(e)[:200]}", source="scan")
+
+
 def fails(done, days=KEEP_DAYS):
     """7 天內 willy 拒絕的變動與新增，給同步程式讀。"""
     since = f"{datetime.datetime.now() - datetime.timedelta(days=days):%Y-%m-%d %H:%M:%S}"
     return [{"key": k[3:] if k.startswith("變動|") else k, "why": v["結果"][len(REJECTED):][:200], "at": v["時間"]}
             for k, v in done.items()
             if (k.startswith("變動|") or k.startswith("新增/")) and str(v.get("結果", "")).startswith(REJECTED)
-            and str(v.get("時間", "")) >= since]
+            and (str(v.get("時間", "")) >= since or str(v["結果"]).endswith(DELETED_WHY))]  # 刪除的不過期：同一個鍵再送來帳本會跳過
 
 
 class LedgerBroken(ValueError):
@@ -241,8 +331,11 @@ def migrate(vault, key, news, legacy=None):
 def summary(got):
     """「Google 回寫：打勾 N、新增 N、改 N、沒收 N」。"""
     counts = {"打勾": 0, "新增": 0, "改": 0, "沒收": 0}
+    asked = 0
     for k, r in got:
-        if not r.startswith("已"):
+        if r.endswith(DELETED_WHY):
+            asked += 1
+        elif not r.startswith("已"):
             counts["沒收"] += 1
         elif k.startswith("新增/"):
             counts["新增"] += 1
@@ -250,7 +343,7 @@ def summary(got):
             counts["改"] += 1
         else:
             counts["打勾"] += 1
-    return "Google 回寫：" + "、".join(f"{n} {c}" for n, c in counts.items())
+    return "Google 回寫：" + "、".join(f"{n} {c}" for n, c in counts.items()) + (f"、刪掉待確認 {asked}" if asked else "")
 
 
 def pull(vault, legacy=None, run=run_agenda, today=None):
@@ -266,15 +359,18 @@ def pull(vault, legacy=None, run=run_agenda, today=None):
         _report_broken(vault, str(e))
         return {"got": [], "migrated": 0, "summary": "", "broken": BROKEN}
     _clear_broken(vault)
+    _close_deleted_done(vault)
     migrated = 0
     if done is None:
         done = migrate(vault, key, news, legacy)
         migrated = len(done)
     got, before = [], json.dumps(done, ensure_ascii=False, sort_keys=True)
+    changes = read_list(folder / CHANGES)
+    _release_kept(vault, done, changes if _readable(folder / CHANGES) else None)
     try:  # 中途出錯也把寫過的記進帳本，下一輪才不會重寫
         got += collect(vault, key, read_list(folder / TICKS), done, run)
         got += add_new(vault, key, news, done, run, today)
-        got += apply_changes(vault, key, read_list(folder / CHANGES), done, run)
+        got += apply_changes(vault, key, changes, done, run)
     finally:
         if json.dumps(done, ensure_ascii=False, sort_keys=True) != before or migrated or not ledger_path(vault).exists():
             ledger_path(vault).parent.mkdir(parents=True, exist_ok=True)

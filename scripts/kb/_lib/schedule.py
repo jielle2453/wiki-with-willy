@@ -5,8 +5,8 @@
 筆電用電池也照跑（排程器預設用電池不跑，背景比對就停了）。
 ensure 回 created｜updated｜ok｜off｜unsupported｜failed，不丟例外；failed 記一件待處理（同一件不重開），之後設好了關掉。
 
-網頁小伺服器（#74，D-356）：工作 wiki-with-willy\\網頁-<同一個 8 碼>，同一個樣板，執行上限 PT0S（不設上限）、每 1 分鐘重複；
-指令 kb.py web serve --vault <庫> --task <名稱>；開關看 .system/local/web.json（web.read_switch）。ensure_web 回傳值同 ensure，
+網頁小伺服器（#74，D-356；#100 題一 D-581 改整台一個）：工作 wiki-with-willy\\網頁，同一個樣板，執行上限 PT0S（不設上限）、每 1 分鐘重複；
+指令 kb.py web serve --task <名稱>（不帶庫）；開關看 ~/.wiki-with-willy/web.json（web.read_switch）。0.57 以前的 網頁-<8 碼> 由 ensure_web 刪。ensure_web 回傳值同 ensure，
 失敗記待處理（check web）。每天第一句不查網頁排程：換版由伺服器自己交棒，建置時 kb web on 建。
 """
 import getpass
@@ -23,7 +23,8 @@ WINDOWS = os.name == "nt"
 NO_SCHEDULE_ENV = "WIKI_WITH_WILLY_NO_SCHEDULE"  # 測試套件一律設（tests/__init__.py）：不碰這台真的排程（裁定 11）
 FOLDER = "wiki-with-willy"
 TASK_PREFIX = FOLDER + "\\變動比對-"
-WEB_PREFIX = FOLDER + "\\網頁-"
+WEB_PREFIX = FOLDER + "\\網頁-"  # 0.57 以前一個庫一個
+WEB_TASK = FOLDER + "\\網頁"  # 整台一個（#100 題一）
 PENDING_KEY = "schedule_failed"
 PENDING_TEXT = "背景比對的排程設不起來（{reason}）；新放的檔要等 AI 當場比才看得到，請服務人員看一下"
 WEB_PENDING_KEY = "web_schedule_failed"
@@ -136,12 +137,9 @@ def _legacy_of(vault, name, legacy):
     return _settings_enabled(old)
 
 
-def web_task_name(vault):
-    return WEB_PREFIX + task_name(vault).removeprefix(TASK_PREFIX)
-
-
-def legacy_web_task_name(vault):
-    return WEB_PREFIX + legacy_task_name(vault).removeprefix(TASK_PREFIX)
+def web_task_name():
+    """整台一個（#100 題一，D-581 之 1）；0.57 以前一個庫一個 網頁-<8 碼>，ensure_web 看到就刪。"""
+    return WEB_TASK
 
 
 def _exp(vault, minutes, name, argv, limit, description, root=None):
@@ -150,9 +148,9 @@ def _exp(vault, minutes, name, argv, limit, description, root=None):
     if not pyw:
         raise Failed(f"{Path(sys.executable).parent} 找不到 pythonw.exe")
     kb = Path(root or paths.plugin_root()) / "scripts" / "kb.py"
-    vault = str(Path(vault))
+    where = ["--vault", str(Path(vault))] if vault is not None else []
     # list2cmdline 照 Windows 的引號、反斜線規則（裁定 14：手寫 "D:\" 會吞掉後面的參數）
-    args = subprocess.list2cmdline([str(kb)] + argv + ["--vault", vault, "--task", name])
+    args = subprocess.list2cmdline([str(kb)] + argv + where + ["--task", name])
     return {"command": pyw, "arguments": args, "interval": f"PT{minutes}M", "minutes": minutes, "limit": limit,
             "description": description.format(minutes=minutes)}
 
@@ -163,9 +161,9 @@ def expected(vault, minutes, name, root=None):
     return _exp(vault, minutes, name, ["changes", "--background"], BACKGROUND_LIMIT, BACKGROUND_DESCRIPTION, root)
 
 
-def web_expected(vault, name):
-    """網頁小伺服器的排程：每 1 分鐘、不設執行上限（D-356）；其他同 expected。"""
-    return _exp(vault, 1, name, ["web", "serve"], WEB_LIMIT, WEB_DESCRIPTION)
+def web_expected(name=None):
+    """網頁小伺服器的排程：每 1 分鐘、不設執行上限（D-356）、不帶 --vault（整台一個，D-581）；其他同 expected。"""
+    return _exp(None, 1, name or WEB_TASK, ["web", "serve"], WEB_LIMIT, WEB_DESCRIPTION)
 
 
 def _field(xml, tag):
@@ -217,7 +215,7 @@ def _delete(name, timeout=None):
 
 def forget(name):
     """背景比對或網頁找不到庫（裁定 12、12a）：照排程帶來的 --task 刪掉自己。不是本 plugin 的名稱不刪；回 True 是刪了。"""
-    if not WINDOWS or not name or not name.startswith((TASK_PREFIX, WEB_PREFIX)):
+    if not WINDOWS or not name or not (name.startswith((TASK_PREFIX, WEB_PREFIX)) or name == WEB_TASK):
         return False
     try:
         _delete(name)
@@ -298,56 +296,77 @@ def ensure(vault, root=None):
     return got
 
 
-def _web_on(vault):
+def _web_on():
     from kb._lib import web
-    return bool((web.read_switch(vault) or {}).get("on"))
+    return bool((web.read_switch() or {}).get("on"))
 
 
-def ensure_web(vault):
-    """網頁的排程：開關 on 而排程不在或不對就重設；off（或沒有 web.json）有就刪。回傳值與失敗處理照 ensure，待處理 check web。"""
+def _old_web_tasks():
+    """0.57 以前一個庫一個的 網頁-<8 碼>；列不出來回 []（下次 ensure 再刪）。"""
+    try:
+        names = _names()
+    except (Skipped, Failed, OSError, subprocess.SubprocessError):
+        return []
+    return [n.lstrip("\\") for n in names if n.lstrip("\\").startswith(WEB_PREFIX)]
+
+
+def _web_pending_vault(vault):
+    """機器層的待處理記在清單裡第一個還在的庫（裁定 2）；清單是空的才用給的庫。"""
+    from kb._lib import web_machine
+    return web_machine.first_vault() or vault
+
+
+def ensure_web(vault=None):
+    """整台一個網頁排程：機器開關 on 而排程不在或不對就重設；off（或沒有設定）有就刪。看到舊的 網頁-* 都刪掉。
+    回傳值與失敗處理照 ensure，待處理 check web 記在 vault（沒給是清單裡第一個還在的庫）。"""
     if not WINDOWS:
         return "unsupported"
+    name = WEB_TASK
     try:
-        name = web_task_name(vault)
-        legacy = legacy_web_task_name(vault)
-        moved = _legacy_of(vault, name, legacy)
+        olds = _old_web_tasks()
         current = _query(name)
-        if not _web_on(vault):
+        if not _web_on():
             if current is not None:
                 _delete(name)
             got = "off"
         else:
-            exp = web_expected(vault, name)
-            enabled = _settings_enabled(current) if current is not None else moved is not False
+            exp = web_expected(name)
+            enabled = _settings_enabled(current) if current is not None else True
             if current is not None and _same(current, exp):
                 got = "ok"
             else:
                 _create(name, exp, enabled)
-                got = "updated" if current is not None or moved is not None else "created"
-        if moved is not None:
-            _delete(legacy)  # 新的建好才刪舊的（review 9r-M2）
+                got = "updated" if current is not None or olds else "created"
+        for old in olds:
+            _delete(old)  # 新的建好（或關掉）才刪舊的（review 9r-M2）
     except Skipped:
         return "unsupported"
     except Exception as e:  # noqa: BLE001
         reason = str(e.args[0] if isinstance(e, Failed) and e.args else f"{type(e).__name__}: {e}")[:120]
-        record_pending(vault, WEB_PENDING_KEY, WEB_PENDING_TEXT.format(reason=reason), {"reason": reason}, "web")
+        where = _web_pending_vault(vault)
+        if where is not None:
+            record_pending(where, WEB_PENDING_KEY, WEB_PENDING_TEXT.format(reason=reason), {"reason": reason}, "web")
+        else:
+            from kb._lib import ledger
+            ledger.log_error(None, WEB_PENDING_TEXT.format(reason=reason), source="web")
         return "failed"
     try:
-        resolve_pending(vault, WEB_PENDING_KEY)
+        where = _web_pending_vault(vault)
+        if where is not None:
+            resolve_pending(where, WEB_PENDING_KEY)
     except Exception as e:  # noqa: BLE001
         from kb._lib import ledger
         ledger.log_error(vault, f"關「網頁的排程設不起來」出錯：{type(e).__name__}: {e}", source="web")
     return got
 
 
-def web_task_state(vault):
+def web_task_state():
     """kb web status 用，只查不改：ok 有且指令對；missing 沒有；stale 有但指的不是這一版或設定不同；
     unsupported 不是 Windows 或測試環境（設了 NO_SCHEDULE_ENV）。"""
     if not WINDOWS:
         return "unsupported"
     try:
-        name = web_task_name(vault)
-        current = _query(name)
+        current = _query(WEB_TASK)
     except Skipped:
         return "unsupported"
     except (Failed, OSError, subprocess.SubprocessError):
@@ -355,7 +374,7 @@ def web_task_state(vault):
     if current is None:
         return "missing"
     try:
-        return "ok" if _same(current, web_expected(vault, name)) else "stale"
+        return "ok" if _same(current, web_expected()) else "stale"
     except Failed:
         return "stale"
 
@@ -449,7 +468,7 @@ def _list_tasks():
         vault = _vault_arg(xml)
         last_run, last_result = _last_run(name)
         out.append({"name": short,
-                    "kind": "changes" if short.startswith(TASK_PREFIX) else "web" if short.startswith(WEB_PREFIX) else "other",
+                    "kind": "changes" if short.startswith(TASK_PREFIX) else "web" if short.startswith(WEB_PREFIX) or short == WEB_TASK else "other",
                     "enabled": _settings_enabled(xml), "vault": vault,
                     "exists": bool(vault) and Path(vault).is_dir(),
                     "drive": bool(vault) and Path(Path(vault).anchor or vault).exists(), "is_vault": bool(vault) and is_vault(vault),

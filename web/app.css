@@ -3436,3 +3436,184 @@ details summary {
 .owner-note {
   font-size: var(--fs-aux);
 }
+
+/* ---------- 這台的知識庫（#100 題二）：勾選、色點、★ 主要的庫 ---------- */
+
+.vault-box {
+  margin: var(--s2) 0 var(--s3);
+}
+
+.vault-head {
+  margin: 0 var(--s2) var(--s1);
+  font-size: var(--fs-small);
+  color: var(--gray-4);
+}
+
+.vault-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s1) var(--s2);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-aux);
+}
+
+.vault-row:hover {
+  background: var(--gray-1);
+}
+
+.vault-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+  flex: none;
+}
+
+.vault-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.vault-row.main .vault-label {
+  font-weight: var(--fw-medium);
+}
+
+.vdot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: var(--r-full);
+  flex: none;
+  vertical-align: middle;
+  margin-right: var(--s2);
+}
+
+button.vdot {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+}
+
+.vdot.pick {
+  width: 14px;
+  height: 14px;
+}
+
+.vstar {
+  border: 0;
+  background: none;
+  color: var(--gray-3);
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px;
+  cursor: pointer;
+}
+
+.vstar.on {
+  color: #d4a000;
+}
+
+.vcolors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  padding: var(--s2);
+  margin: 0 var(--s2) var(--s2);
+  background: var(--bg);
+  border: 1px solid var(--gray-2);
+  border-radius: var(--r-md);
+}
+
+.vdot.swatch {
+  width: 22px;
+  height: 22px;
+}
+
+.vdot.swatch.on {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+
+.vault-bad {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3);
+  margin-bottom: var(--s3);
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-line);
+  border-radius: var(--r-md);
+  color: var(--amber);
+  font-size: var(--fs-aux);
+}
+
+.in-vault {
+  display: flex;
+  align-items: center;
+  margin: 0 0 var(--s2);
+  font-size: var(--fs-small);
+  color: var(--gray-4);
+}
+
+.detail-vault {
+  width: 100%;
+}
+
+.todo > .vdot,
+.board-card > .vdot,
+.done-row > .vdot {
+  align-self: center;
+}
+
+.ask.pend > .vdot {
+  position: absolute;
+  top: var(--s3);
+  right: var(--s3);
+  margin: 0;
+}
+
+.ask.pend {
+  position: relative;
+}
+
+.vault-menu {
+  position: relative;
+  margin: 0 0 0 auto;
+  font-size: var(--fs-aux);
+}
+
+.vault-menu summary {
+  cursor: pointer;
+  list-style: none;
+  padding: var(--s1) var(--s2);
+  border: 1px solid var(--gray-2);
+  border-radius: var(--r-full);
+  color: var(--gray-4);
+}
+
+.vault-menu summary::-webkit-details-marker {
+  display: none;
+}
+
+.vault-menu[open] .vault-list {
+  position: absolute;
+  right: 0;
+  top: calc(100% + var(--s1));
+  z-index: 30;
+  min-width: 220px;
+  padding: var(--s2);
+  background: var(--bg);
+  border: 1px solid var(--gray-2);
+  border-radius: var(--r-md);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
+}
+
+.in-vault + .page-bar {
+  margin-top: 0;
+}

@@ -111,3 +111,18 @@ def others(vault):
             seen.add(k)
             out.append(v["path"])
     return out
+
+
+def key(p):
+    """網頁用的庫代碼（D-581 之 2）：路徑的 sha1 前 8 碼，跟 schedule._path_key 同算法。"""
+    import hashlib
+    from kb._lib import schedule
+    return hashlib.sha1(schedule._path_key(p).encode("utf-8")).hexdigest()[:8]
+
+
+def by_key(k):
+    """清單裡代碼是 k 的那個庫路徑；沒有回 None。在不在由呼叫端判斷。"""
+    for v in load():
+        if key(v["path"]) == k:
+            return v["path"]
+    return None

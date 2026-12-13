@@ -8,6 +8,7 @@
   "use strict";
 
   var STATUS_EVERY = 30000;
+  var RECOVER_EVERY = 5000;  // 判成主機沒開後多久試一次（裁定 21）
   var STATUS_TIMEOUT = 5000;
   var HOME_EVERY = 60000;
   var TOAST_MS = 10000;
@@ -45,6 +46,15 @@
   var HINT_KEY = "willy.homeHint";
   var HINT_DAYS = 30;
   var VAULT_KEY = "willy.vaultName";
+  var VAULT_PICK_KEY = "willy.vault";  // 題一記的那個庫（題二改叫主要的庫，讀一次搬過去）
+  var MAIN_KEY = "willy.vaults.main";  // ★ 主要的庫（#100 題二：搜尋、看卡、隨手記、上傳、對話、新增預設都對它）
+  var CHECKED_KEY = "willy.vaults.checked";  // 勾了哪些庫（日程、看板、待處理合在一起看），每台各記各的
+  var SEEN_KEY = "willy.vaults.seen";  // 看過哪些庫：新出現的自動勾，她自己取消勾的不勾回（裁定 12）
+  var ADD_KEY = "willy.vaults.addTo";
+  var BUSY_WAITS = [800, 1600, 3200];  // 503 再試的間隔（裁定 15）
+  var MERGE_AT_ONCE = 2;  // 合併頁各庫的請求同時最多幾個（裁定 15；伺服器的 kb 子程序上限另見 B-795）  // 新增日程上次放哪個庫
+  var PALETTE = ["#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899", "#14b8a6", "#64748b"];  // 同 web_machine.PALETTE
+  var VAULTS_KEY = "willy.vaults.list";  // 上次抓到的 /api/vaults（主機沒開時照樣列）
   var REPEATS = ["不重複", "每週", "每月", "每年"];
   var DETAIL_OFFLINE = "要連上才能改";
   var QUEUE_ACTIONS = { done: "打勾", edit: "改日期", add: "新增" };
@@ -54,7 +64,7 @@
     ["別名", "別名", "user"], ["更新日", "更新", "clock"]];
 
   var state = { home: null, homeSeq: 0, view: null, page: null, pageCache: null, chat: false, toastTimer: null, note: null, drawn: false,
-    offline: false, login: false, homeSaved: null, homeAt: null, queue: [], flushing: false, swVersion: null, bar: null, weekDay: null, agendaMonth: null, agendaDay: null, cardsP: null, cardsAt: 0 };
+    offline: false, login: false, v: null, vaults: [], checked: [], itemV: {}, waiting: 0, homeSaved: null, homeAt: null, queue: [], flushing: false, swVersion: null, bar: null, weekDay: null, agendaMonth: null, agendaDay: null, cardsP: null, cardsAt: 0 };
   var queue = window.WillyQueue ? window.WillyQueue.open() : null;
 
   // ---------- 小工具 ----------
@@ -290,21 +300,338 @@
   function api(path, opts) {
     var o = opts || {};
     var init = { method: o.method || "GET", cache: "no-store", headers: { "X-Willy": "1" } };
-    if (o.body !== undefined) {
-      init.headers["Content-Type"] = o.raw ? "application/octet-stream" : "application/json";
-      init.body = o.raw ? o.body : JSON.stringify(o.body);
+    var body = o.body;
+    var v = o.v || null;
+    if (body && !o.raw && typeof body === "object") {  // 動作送回那件所屬的庫（題二）：帶的 _v，或抓的時候記下的 id → 庫
+      v = v || bodyVault(body);
+      if (body._v !== undefined) {
+        body = Object.assign({}, body);
+        delete body._v;
+      }
     }
-    return fetch(path, init).then(function (r) {
-      return r.text().then(function (t) {
-        var data = null;
-        try {
-          data = t ? JSON.parse(t) : null;
-        } catch (e) {
-          data = null;
+    if (body !== undefined) {
+      init.headers["Content-Type"] = o.raw ? "application/octet-stream" : "application/json";
+      init.body = o.raw ? body : JSON.stringify(body);
+    }
+    if (o.signal) init.signal = o.signal;
+    var sentV = state.v;
+    var url = withV(path, v || state.v);
+    state.waiting = (state.waiting || 0) + 1;  // 還在等的請求數：/api/status 逾時時看它（裁定 18）
+    var done = function () { state.waiting--; };
+    // 伺服器忙（503）照 BUSY_WAITS 再試，還忙回 busy（說「忙」，不說主機沒開，裁定 15）
+    return window.WillyQueue.retryBusy(function () {
+        return fetch(url, init).then(function (r) {
+        // 回來時已經換了主要的庫：這份是上一個庫的，不交給畫面（不 resolve，免得蓋掉新庫的）
+        if (!v && sentV !== state.v) {
+          done();  // 這份不交給畫面，也不再算在等
+          return new Promise(function () {});
         }
-        return { status: r.status, data: data, saved: r.headers.get("X-Willy-Saved") };
+        return r.text().then(function (t) {
+          var data = null;
+          try {
+            data = t ? JSON.parse(t) : null;
+          } catch (e) {
+            data = null;
+          }
+          return { status: r.status, data: data, saved: r.headers.get("X-Willy-Saved") };
+        });
       });
+    }, BUSY_WAITS).then(function (r) { done(); return r; }, function (e) { done(); throw e; });
+  }
+
+  /** /api/ 的路徑帶 ?v=<庫代碼>（#100 題一）；/api/status、/api/vaults 與已經帶了的不動。 */
+  function withV(path, v) {
+    var parts = String(path).split("?");
+    if (!v || parts[0].indexOf("/api/") !== 0 || parts[0] === "/api/status" || parts[0].indexOf("/api/vaults") === 0) return path;
+    if (parts[1] && ("&" + parts[1]).indexOf("&v=") >= 0) return path;
+    return path + (parts.length > 1 ? "&" : "?") + "v=" + encodeURIComponent(v);
+  }
+
+  /** 動作的本文該送哪個庫：帶的 _v，或那件（id、待處理的 key）抓的時候記下的庫；都沒有回 null（用主要的庫）。 */
+  function bodyVault(body) {
+    return body._v || (body.id && state.itemV[body.id]) || (body.key && state.itemV["key:" + body.key]) || null;
+  }
+
+  // ---------- 這台的知識庫（#100：勾選、色點、★ 主要的庫） ----------
+
+  function lsJson(key) {
+    try {
+      return JSON.parse(lsGet(key) || "null");
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function cachedVaults() {
+    var got = lsJson(VAULTS_KEY);
+    return Array.isArray(got) ? got.filter(function (x) { return x && typeof x.v === "string"; }) : [];
+  }
+
+  /** 抓 /api/vaults；連不上照上次記的。回 Promise（不 reject）。 */
+  var vaultsP = null;
+
+  /** 同時只抓一份：開頁的 start 與 checkStatus 一起叫時共用（裁定 22）。 */
+  function loadVaults() {
+    if (!vaultsP) vaultsP = fetchVaults().then(function () { vaultsP = null; });
+    return vaultsP;
+  }
+
+  function fetchVaults() {
+    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, STATUS_TIMEOUT) : null;
+    return fetch("/api/vaults", { cache: "no-store", redirect: "manual", signal: ctrl ? ctrl.signal : undefined }).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).catch(function () { return null; }).then(function (list) {
+      if (timer) clearTimeout(timer);
+      if (Array.isArray(list)) {
+        lsSet(VAULTS_KEY, JSON.stringify(list));
+        setVaults(list);
+      } else if (!state.vaults.length) {
+        setVaults(cachedVaults());
+      }
     });
+  }
+
+  /** 清單來了：主要的庫不在了換第一個；勾選第一次全勾、不見的拿掉；有變才重畫清單（下拉打開時不被關掉）。 */
+  function setVaults(list) {
+    var keys = list.map(function (x) { return x.v; });
+    var main = state.v || lsGet(MAIN_KEY) || lsGet(VAULT_PICK_KEY);
+    if (keys.indexOf(main) < 0 && list.length) main = keys[0];
+    var stored = lsJson(CHECKED_KEY);
+    var seen = lsJson(SEEN_KEY);
+    seen = Array.isArray(seen) ? seen : (Array.isArray(stored) ? stored : []);
+    var checked = Array.isArray(stored) ? stored.filter(function (k) { return keys.indexOf(k) >= 0; }) : [];
+    keys.forEach(function (k) { if (seen.indexOf(k) < 0 && checked.indexOf(k) < 0) checked.push(k); });
+    checked = keys.filter(function (k) { return checked.indexOf(k) >= 0; });
+    var listChanged = JSON.stringify(list) !== JSON.stringify(state.vaults);
+    var checkedChanged = JSON.stringify(checked) !== JSON.stringify(state.checked);
+    var was = state.v;
+    state.vaults = list;
+    state.checked = checked;
+    state.v = main;
+    if (list.length) {
+      lsSet(MAIN_KEY, main);
+      lsSet(CHECKED_KEY, JSON.stringify(checked));
+      lsSet(SEEN_KEY, JSON.stringify(keys));
+    }
+    if (listChanged || checkedChanged || was !== main) drawVaultList();
+    var cur = vaultOf(state.v);
+    if (cur) showVault(cur.name);
+    chatCall("setVault", state.v);
+    if (!state.drawn) return;
+    if (was && was !== main) redrawForVault();
+    else if (checkedChanged && mergedView()) drawView(parseHash());  // 只有勾的庫變了才重抓；名字、顏色變了下次畫就跟上（裁定 22：開頁不重抓兩次）
+  }
+
+  function vaultOf(v) {
+    for (var i = 0; i < state.vaults.length; i++) if (state.vaults[i].v === v) return state.vaults[i];
+    return null;
+  }
+
+  function currentVault() {
+    return vaultOf(state.v);
+  }
+
+  function manyVaults() {
+    return state.vaults.length > 1;
+  }
+
+  /** 勾著的庫（照清單順序）；還不知道有哪些庫時就是主要的那個。 */
+  function checkedVaults() {
+    if (!state.vaults.length) return state.v ? [{ v: state.v, name: "" }] : [];
+    return state.vaults.filter(function (x) { return state.checked.indexOf(x.v) >= 0; });
+  }
+
+  function mergedView() {
+    return state.view === "page" && (state.page === AGENDA_PAGE || state.page === PENDING_PAGE);
+  }
+
+  /** 側欄（電腦）與頂端「看哪些庫」（手機）的庫清單：勾選框、色點、名字、★。只有一個庫時不顯示（畫面跟以前一樣）。 */
+  function drawVaultList() {
+    var many = manyVaults();
+    document.body.classList.toggle("many-vaults", many);
+    Array.prototype.forEach.call(document.querySelectorAll(".vault-box"), function (box) { box.hidden = !many; });
+    Array.prototype.forEach.call(document.querySelectorAll(".vault-list"), function (box) {
+      box.textContent = "";
+      if (many) state.vaults.forEach(function (x) { box.appendChild(vaultRow(x)); });
+    });
+  }
+
+  function vaultRow(x) {
+    var main = x.v === state.v;
+    var check = h("input", { attrs: { type: "checkbox", "aria-label": "日程、待處理看 " + x.name } });
+    check.checked = state.checked.indexOf(x.v) >= 0;
+    check.addEventListener("change", function () { toggleChecked(x.v, check.checked); });
+    var dot = h("button", { cls: "vdot pick", attrs: { type: "button", title: "換顏色", "aria-label": "換 " + x.name + " 的顏色" } });
+    dot.style.backgroundColor = x.color || PALETTE[0];
+    dot.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      colorPicker(dot, x);
+    });
+    var name = h("span", { cls: "vault-label", text: x.name, attrs: { title: x.name } });
+    name.addEventListener("click", function () {
+      check.checked = !check.checked;
+      toggleChecked(x.v, check.checked);
+    });
+    var star = h("button", { cls: "vstar" + (main ? " on" : ""), text: main ? "★" : "☆",
+      attrs: { type: "button", title: main ? "主要的庫（搜尋、看卡、隨手記、對話對它）" : "設成主要的庫", "aria-pressed": main ? "true" : "false",
+               "aria-label": (main ? "主要的庫：" : "設成主要的庫：") + x.name } });
+    star.addEventListener("click", function () { setMain(x.v); });
+    return h("div", { cls: "vault-row" + (main ? " main" : "") }, [check, dot, name, star]);
+  }
+
+  function toggleChecked(v, on) {
+    var keys = state.checked.filter(function (k) { return k !== v; });
+    if (on) keys.push(v);
+    state.checked = state.vaults.map(function (x) { return x.v; }).filter(function (k) { return keys.indexOf(k) >= 0; });
+    lsSet(CHECKED_KEY, JSON.stringify(state.checked));
+    drawVaultList();
+    redrawMerged();
+  }
+
+  // 連點勾選框：停 300ms 沒再變才重抓（裁定 18）
+  var redrawMerged = window.WillyQueue.debounce(function () {
+    if (mergedView()) drawView(parseHash());
+  }, 300);
+  var mergeAbort = window.WillyQueue.latest();
+
+  function setMain(v) {
+    if (!v || v === state.v) return;
+    flushNote();  // 隨手記沒存的先存回原本的庫
+    state.v = v;
+    lsSet(MAIN_KEY, v);
+    drawVaultList();
+    var cur = currentVault();
+    if (cur) showVault(cur.name);
+    chatCall("setVault", v);
+    redrawForVault();
+  }
+
+  /** 點色點：八個顏色挑一個，寫回這台（電腦、手機都換）。 */
+  function colorPicker(anchor, x) {
+    var old = document.querySelector(".vcolors");
+    if (old) {
+      old.remove();
+      if (old.getAttribute("data-v") === x.v) return;
+    }
+    var pop = h("div", { cls: "vcolors", attrs: { role: "dialog", "aria-label": "換 " + x.name + " 的顏色", "data-v": x.v } });
+    PALETTE.forEach(function (c) {
+      var b = h("button", { cls: "vdot swatch" + (c === x.color ? " on" : ""), attrs: { type: "button", "aria-label": c, title: c } });
+      b.style.backgroundColor = c;
+      b.addEventListener("click", function () {
+        pop.remove();
+        if (c === x.color) return;
+        api("/api/vaults/color", { method: "POST", body: { v: x.v, color: c } }).then(function (r) {
+          if (r.status !== 200) {
+            toast("顏色沒換成", null, true);
+            return;
+          }
+          var list = state.vaults.map(function (y) { return y.v === x.v ? Object.assign({}, y, { color: c }) : y; });
+          lsSet(VAULTS_KEY, JSON.stringify(list));
+          setVaults(list);
+          if (mergedView()) drawView(parseHash());
+        }).catch(function () { toast("連不上主機", null, true); });
+      });
+      pop.appendChild(b);
+    });
+    anchor.parentNode.parentNode.insertBefore(pop, anchor.parentNode.nextSibling);
+  }
+
+  /** 合在一起看的頁，每件前面一個所屬庫的色點；只有一個庫勾著時不畫。 */
+  function vaultDot(it) {
+    if (!it || !it.v || checkedVaults().length < 2) return null;
+    var x = vaultOf(it.v);
+    if (!x) return null;
+    var dot = h("span", { cls: "vdot", attrs: { title: x.name, "aria-label": x.name, role: "img" } });
+    dot.style.backgroundColor = x.color || PALETTE[0];
+    return dot;
+  }
+
+  function withDot(el, it) {
+    var dot = vaultDot(it);
+    if (dot) el.insertBefore(dot, el.firstChild);
+    return el;
+  }
+
+  /** 勾著的每個庫各抓一次（並行）；回 {ok: [{x, data}], bad: [庫名]}，一個庫讀不到只少那個庫。 */
+  var mergeRun = null;
+
+  function fetchEach(path) {
+    var key = mergeKey();
+    if (!mergeRun) mergeRun = window.WillyQueue.limit(MERGE_AT_ONCE);
+    var ctrl = path === "/api/home" ? null : mergeAbort();  // 重抓前 abort 舊的（待處理一次抓兩組，home 那組跟著 pending 那組）
+    return Promise.all(checkedVaults().map(function (x) {
+      return mergeRun(function () {
+        if (ctrl && ctrl.signal.aborted) return Promise.reject(new Error("aborted"));
+        return api(path, { v: x.v, signal: ctrl ? ctrl.signal : undefined });
+      }).then(function (r) {
+        return r.status === 200 && r.data ? { x: x, data: r.data } : { x: x, bad: true, busy: !!r.busy };
+      }, function () { return { x: x, bad: true }; });
+    })).then(function (rs) {
+      if (ctrl && ctrl.signal.aborted) return new Promise(function () {});  // 被新的一輪取代：不畫
+      var name = function (r) { return r.x.name || "主機"; };
+      return { key: key, ok: rs.filter(function (r) { return !r.bad; }),
+               bad: rs.filter(function (r) { return r.bad && !r.busy; }).map(name),
+               busy: rs.filter(function (r) { return r.busy; }).map(name) };
+    });
+  }
+
+  /** 一個庫的日程：每件帶 v，記下 id → 庫（動作送回那個庫）。 */
+  function tagItems(items, v) {
+    return arr(items).map(function (it) {
+      if (it && it.id) state.itemV[it.id] = v;
+      return Object.assign({}, it, { v: v });
+    });
+  }
+
+  /** 各庫的 /api/agenda 合成一份：items 帶 v、members 聯集、unassigned 接起來、me 用主要的庫的；parts 留各庫原本的（「詳細」用那件自己庫的成員）。 */
+  function mergeAgenda(parts) {
+    var out = { items: [], members: [], unassigned: [], me: null, parts: {} };
+    parts.forEach(function (p) {
+      out.parts[p.x.v] = p.data;
+      out.items = out.items.concat(tagItems(p.data.items, p.x.v));
+      arr(p.data.members).forEach(function (m) { if (out.members.indexOf(m) < 0) out.members.push(m); });
+      out.unassigned = out.unassigned.concat(arr(p.data.unassigned));
+      if (p.x.v === state.v) out.me = p.data.me || null;
+    });
+    if (out.me === null && parts.length) out.me = parts[0].data.me || null;
+    return out;
+  }
+
+  /** 這次合併抓的是哪組庫；回來時不一樣了（她又勾了、換了主庫）就丟掉，免得慢的舊結果蓋掉新的。 */
+  function mergeKey() {
+    return state.v + "|" + state.checked.join(",");
+  }
+
+  function badBar(bad, busy) {
+    var parts = [];
+    if (bad.length) parts.push(bad.join("、") + " 讀不到");
+    if (busy && busy.length) parts.push(busy.join("、") + " 主機正忙，稍後重新整理");
+    return parts.length ? h("div", { cls: "vault-bad", attrs: { role: "status" } }, [icon("circle-alert"), h("span", { text: parts.join("；") })]) : null;
+  }
+
+  function nothingChecked() {
+    return state.vaults.length > 0 && !checkedVaults().length;
+  }
+
+  /** 換了主要的庫：上一個庫的資料都不用；在看卡就回首頁（那張是上一個庫的），其他重抓目前這頁。 */
+  function redrawForVault() {
+    state.home = null;
+    state.homeSaved = null;
+    state.homeAt = null;
+    state.cardsP = null;
+    state.pageCache = null;
+    state.note = null;
+    state.agendaFull = null;
+    state.agendaMulti = false;
+    state.agendaOnlyUnassigned = false;
+    state.entityTypes = null;
+    if (!state.drawn) return;
+    if (state.view === "page" && [AGENDA_PAGE, PENDING_PAGE, INDEX_PAGE].indexOf(state.page) < 0) {
+      location.hash = "#/";
+      return;
+    }
+    drawView(parseHash());
   }
 
   /** 要重新登入了：sw.js 存著的首頁、卡、對話（willy-data）清掉，登入之前不再給人看（B-565）。 */
@@ -319,7 +646,8 @@
   /** 問主機在不在：回 Promise<"ok"|"offline"|"login">（login＝Cloudflare 要她重新登入，轉址到登入頁）。 */
   function probeStatus() {
     var ctrl = typeof AbortController === "function" ? new AbortController() : null;
-    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, STATUS_TIMEOUT) : null;
+    var timedOut = false;
+    var timer = ctrl ? setTimeout(function () { timedOut = true; ctrl.abort(); }, STATUS_TIMEOUT) : null;
     return fetch("/api/status", { cache: "no-store", redirect: "manual", signal: ctrl ? ctrl.signal : undefined })
       .then(function (r) {
         if (r.type === "opaqueredirect" || r.status === 403) {
@@ -329,12 +657,11 @@
         if (!r.ok) return "offline";
         return r.json().then(function (d) {
           if (!d || d.app !== "wiki-with-willy") return "offline";
-          showVault(d.vault_name);
           registerWorker(d.version);
-          return "ok";
+          return loadVaults().then(function () { return "ok"; });
         });
       })
-      .catch(function () { return "offline"; })
+      .catch(function () { return timedOut ? "timeout" : "offline"; })
       .then(function (how) {
         if (timer) clearTimeout(timer);
         return how;
@@ -342,15 +669,35 @@
   }
 
   function checkStatus() {
-    return probeStatus().then(function (how) {
-      var was = state.offline;
-      state.login = how === "login";
-      state.offline = how !== "ok";
-      showConn(!state.offline);
-      if (was !== state.offline && state.drawn && !busyTyping() && state.view !== "chat") drawView(parseHash());
-      if (!state.offline) flushQueue();
+    return probeStatus().then(function (got) {
+      var how = window.WillyQueue.statusVerdict(got, state.waiting || 0);
+      if (how === "keep") return got;  // 主機在忙、別的請求還在等：先不判沒開，下一輪再看
+      applyStatus(how);
       return how;
     });
+  }
+
+  var stopRecover = null;
+
+  /** 套用連線狀態；判成沒開就每 RECOVER_EVERY 試 /api/status，第一次 ok 就恢復並重抓（裁定 21）。 */
+  function applyStatus(how) {
+    var was = state.offline;
+    state.login = how === "login";
+    state.offline = how !== "ok";
+    showConn(!state.offline);
+    if (was !== state.offline && state.drawn && !busyTyping() && state.view !== "chat") drawView(parseHash());
+    if (!state.offline) {
+      if (stopRecover) {
+        stopRecover();
+        stopRecover = null;
+      }
+      flushQueue();
+    } else if (!stopRecover && how !== "login") {
+      stopRecover = window.WillyQueue.recoverLoop(probeStatus, RECOVER_EVERY, function () {
+        stopRecover = null;
+        applyStatus("ok");
+      });
+    }
   }
 
   /** 左上與手機頁首放知識庫名稱，方塊放第一個字；記在這台，主機沒開時也照樣顯示上次的名稱。 */
@@ -431,7 +778,8 @@
       return Promise.resolve(false);
     }
     var item = Object.assign({ t: Date.now(), kind: kind, body: body, label: label }, extra || {});
-    return queue.add(item).then(function () {
+    var v = (body && typeof body === "object" && bodyVault(body)) || state.v;
+    return queue.add(window.WillyQueue.stamp(item, v)).then(function () {
       return reloadQueue();
     }).then(function () {
       if (state.view === "home" && state.home) drawHome(state.home);
@@ -442,16 +790,22 @@
     });
   }
 
+  function firstVault() {
+    return state.vaults[0] ? state.vaults[0].v : state.v;
+  }
+
   /** 一件排著的怎麼送；回 {status, data}，網路錯誤 reject（queue.js 判斷要不要停）。 */
   function sendItem(item) {
-    if (item.kind === "act") return api("/api/act", { method: "POST", body: item.body });
-    if (item.kind === "note") return api("/api/note", { method: "POST", body: item.body });
-    if (item.kind === "chat") return api("/api/chat/send", { method: "POST", body: item.body });
+    // 排的時候在哪個庫就送回哪個庫；0.57 以前排的沒有 v，送第一個庫（#100，queue.js）
+    var v = window.WillyQueue.vaultOf(item, firstVault());
+    if (item.kind === "act") return api("/api/act", { method: "POST", body: item.body, v: v });
+    if (item.kind === "note") return api("/api/note", { method: "POST", body: item.body, v: v });
+    if (item.kind === "chat") return api("/api/chat/send", { method: "POST", body: item.body, v: v });
     if (item.kind === "upload") {
       return (item.data !== undefined ? Promise.resolve(item.data) : queue.file(item.id)).then(function (data) {
         if (data === undefined) return { status: 410, data: { ok: false, message: "檔案本身不在這台了" } };
         var blob = new Blob([data], { type: item.type || "application/octet-stream" });
-        return api("/api/upload?name=" + enc(item.name), { method: "POST", body: blob, raw: true });
+        return api("/api/upload?name=" + enc(item.name), { method: "POST", body: blob, raw: true, v: v });
       });
     }
     return Promise.resolve({ status: 400, data: { ok: false, message: "看不懂這件" } });
@@ -477,7 +831,10 @@
         if (!res) return;
         if (res.stopped) checkStatus();
         if (res.failed.length) {
-          api("/api/chat/send", { method: "POST", body: { text: window.WillyQueue.failedText(res.failed) } }).catch(function () {});
+          var groups = window.WillyQueue.byVault(res.failed, firstVault());  // 沒套上的說明送到那件所屬的庫的對話（測試發現 #2）
+          Object.keys(groups).forEach(function (v) {
+            api("/api/chat/send", { method: "POST", body: { text: window.WillyQueue.failedText(groups[v]) }, v: v }).catch(function () {});
+          });
           toast("離線時排的有 " + res.failed.length + " 件沒套上，已在對話裡問 AI 要怎麼處理");
         } else if (res.sent) {
           toast("離線時排的 " + res.sent + " 件都送出了");
@@ -716,6 +1073,12 @@
     var el = $("main");
     el.textContent = "";
     el.appendChild(offlineBar());
+    var cur = currentVault();
+    if (manyVaults() && cur && !mergedView()) {  // 只看主要的庫的頁：寫在哪個庫（題二）
+      var dot = h("span", { cls: "vdot" });
+      dot.style.backgroundColor = cur.color || PALETTE[0];
+      el.appendChild(h("p", { cls: "in-vault" }, [dot, h("span", { text: "在 " + cur.name })]));
+    }
     kids.forEach(function (k) {
       if (k) el.appendChild(k);
     });
@@ -787,7 +1150,7 @@
     if (state.offline) return;
     api("/api/agenda").then(function (r) {
       if (r.status !== 200 || !r.data || state.view !== "home") return;
-      state.agendaFull = r.data;
+      state.agendaFull = mergeAgenda([{ x: { v: state.v }, data: r.data }]);
       var slot = $("main").querySelector(".unassigned-slot");
       var bar = slot && unassignedBar(r.data, function () {
         state.agendaOnlyNext = true;  // 照上次選的檢視只看沒人負責的，不改使用者選的（D-577 第 4 點）
@@ -930,7 +1293,7 @@
       iconButton("external-link", "打開這件的卡", function () { openItem(it); })
     ]));
     if (it.inferred) row.appendChild(guessRow(it));
-    return row;
+    return withDot(row, it);
   }
 
   function editForm(it, close) {
@@ -1014,10 +1377,12 @@
 
   /** 「詳細」要的那件與成員：日程頁抓過的先用，沒有（首頁）另抓 /api/agenda。 */
   function agendaFull(id, fresh) {
-    var have = state.agendaFull;
-    var get = have && !fresh ? Promise.resolve(have) : api("/api/agenda").then(function (r) {
+    var v = state.itemV[id] || state.v;  // 那件所屬的庫：成員、me 照那個庫自己的（題二）
+    var have = state.agendaFull && state.agendaFull.parts && state.agendaFull.parts[v];
+    var get = have && !fresh ? Promise.resolve(have) : api("/api/agenda", { v: v }).then(function (r) {
       if (r.status !== 200 || !r.data) throw new Error((r.data && r.data.error) || "日程讀不到");
-      state.agendaFull = r.data;
+      tagItems(r.data.items, v);
+      if (state.agendaFull && state.agendaFull.parts) state.agendaFull.parts[v] = r.data;
       return r.data;
     });
     return get.then(function (d) {
@@ -1033,10 +1398,11 @@
       toast(DETAIL_OFFLINE, null, true);
       return Promise.resolve({ ok: false });
     }
+    var v = bodyVault(body) || state.v;
     return api("/api/act", { method: "POST", body: body }).then(function (r) {
       var d = r.data || {};
       var ok = r.status === 200 && d.ok;
-      toast(d.message || d.error || (ok ? "好了" : "沒做成"), ok && d.undo ? function () { act(d.undo, true); } : null, !ok);
+      toast(d.message || d.error || (ok ? "好了" : "沒做成"), ok && d.undo ? function () { act(Object.assign({}, d.undo, { _v: v }), true); } : null, !ok);
       return { ok: ok, status: r.status, data: d };
     }).catch(function () {
       toast("連不上主機", null, true);
@@ -1051,6 +1417,12 @@
     var draw = function (fresh) {
       agendaFull(it.id, fresh).then(function (got) {
         box.textContent = "";
+        var x = manyVaults() && vaultOf(state.itemV[it.id]);
+        if (x) {  // 「詳細」頂端寫是哪個庫的（題二）
+          var dot = h("span", { cls: "vdot" });
+          dot.style.backgroundColor = x.color || PALETTE[0];
+          box.appendChild(h("p", { cls: "in-vault detail-vault" }, [dot, h("span", { text: x.name })]));
+        }
         if (onFresh) onFresh(got.it);
         detailFill(box, got, close, draw);
       }).catch(function (e) {
@@ -1209,7 +1581,7 @@
     })));
     var docs = arr(it.docs);
     if (docs.length) box.appendChild(field("附件", docs.map(function (d) {
-      return h("a", { cls: "tag", text: String(d).split("/").pop(), attrs: { href: "/api/file?path=" + enc(d), target: "_blank", rel: "noopener", title: d } });
+      return h("a", { cls: "tag", text: String(d).split("/").pop(), attrs: { href: withV("/api/file?path=" + enc(d), state.v), target: "_blank", rel: "noopener", title: d } });
     })));
 
     var save = button("存", function () {
@@ -1300,13 +1672,28 @@
         var body = { action: "add", text: text.value.trim() };
         if (date.value) body.date = date.value;
         if (time.value) body.time = time.value;
+        if (where) {  // 放哪個庫（題二）：記住上次選的
+          body._v = where.value;
+          lsSet(ADD_KEY, where.value);
+        }
         form.remove();
         act(body);
       };
       text.addEventListener("keydown", function (ev) {
         if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229) send();
       });
-      var form = h("div", { cls: "form-row" }, [text, date, time, button("送出", send, "btn primary"), button("取消", function () { form.remove(); }, "btn ghost")]);
+      var where = null;
+      if (manyVaults()) {
+        var last = lsGet(ADD_KEY);
+        var pick = vaultOf(last) ? last : state.v;
+        where = h("select", { cls: "input vault-select", attrs: { "aria-label": "放哪個庫" } });
+        state.vaults.forEach(function (x) {
+          var o = h("option", { text: x.name, attrs: { value: x.v } });
+          o.selected = x.v === pick;
+          where.appendChild(o);
+        });
+      }
+      var form = h("div", { cls: "form-row" }, [text, date, time, where, button("送出", send, "btn primary"), button("取消", function () { form.remove(); }, "btn ghost")]);
       wrap.appendChild(form);
       text.focus();
     }, "linkish add-toggle", "plus");
@@ -1361,11 +1748,11 @@
       if (!r || !Array.isArray(r.argv)) return;
       var b = answers.appendChild(button(r.label || "好", function () {
         if (!r.fill) {
-          act({ action: "answer", key: c.key, result: idx, label: r.label });
+          act({ action: "answer", key: c.key, result: idx, label: r.label, _v: c.v });
           return;
         }
         slot.textContent = "";
-        slot.appendChild(fillForm(r.fill, function (value) { act({ action: "answer", key: c.key, result: idx, label: r.label, value: value }); }));
+        slot.appendChild(fillForm(r.fill, function (value) { act({ action: "answer", key: c.key, result: idx, label: r.label, value: value, _v: c.v }); }));
       }));
       b.disabled = state.offline;  // 「要你確認的」不排隊：離線時按鈕停用
     });
@@ -1464,16 +1851,23 @@
   /** 首頁的動作：做完提示一行（有 undo 才有「復原」）、重抓首頁。復原本身不再給復原。
    *  主機沒開（或送的時候連不上）：打勾、改日期、新增排進隊伍（it 是那件，打勾與改日期帶 expect），其他的說要主機。 */
   function act(body, isUndo, it) {
-    if (state.offline) return queueAct(body, it);
+    // 判沒開時也先真的送一次，送不到（下面 catch）才排隊（裁定 21）
+    var v = bodyVault(body) || state.v;  // 退回也送回同一個庫
     return api("/api/act", { method: "POST", body: body }).then(function (r) {
+      if (r.busy) {  // 再試三次還忙：主機開著，不排隊、不說主機沒開（裁定 15）
+        toast("主機正忙，等一下再按一次", null, true);
+        return;
+      }
       // 沒到主機（Cloudflare 回的連不上、登入頁或要重新登入）才排；500、524 可能已經做了，不排免得做兩次
       if (window.WillyQueue.unreachable(r.status) || (r.data === null && (r.status < 400 || r.status === 403))) {
         throw new Error("offline");
       }
+      if (state.offline) applyStatus("ok");  // 送到了：主機其實開著
       var d = r.data || {};
       var msg = d.message || d.error || (r.status === 200 ? "好了" : "沒做成");
-      toast(msg, !isUndo && d.ok && d.undo ? function () { act(d.undo, true); } : null);
-      return loadHome().then(redrawSpecial);
+      toast(msg, !isUndo && d.ok && d.undo ? function () { act(Object.assign({}, d.undo, { _v: v }), true); } : null);
+      redrawSpecial();  // 日程、待處理先重抓（新增的那件立刻出現，測試 #4），不等首頁
+      return loadHome();
     }).catch(function () {
       state.offline = true;
       showConn(false);
@@ -1512,7 +1906,14 @@
   }
 
   function uploadFiles(files) {
-    if (state.offline) return queueFiles(files);
+    if (state.offline) {  // 判沒開時先真的問一次主機（檔大，不先整份送），在就照常傳，不在才排（裁定 21）
+      return window.WillyQueue.sendFirst(probeStatus, function (how) { return how !== "ok"; }, function () { return "queued"; })
+        .then(function (got) {
+          if (got === "queued") return queueFiles(files);
+          applyStatus("ok");
+          return uploadFiles(files);
+        });
+    }
     var ok = 0;
     var last = "";
     var chain = Promise.resolve();
@@ -1815,11 +2216,17 @@
     else body = $("main").querySelector(".agenda-view .view-body");
     $("main").querySelector(".agenda-view").classList.toggle("wide", mode === "board");  // 看板用整個內容區寬度（#95 測試第 1 輪裁定 2）
     if (state.offline) return offlineEmpty(body, "日程");
-    return Promise.all([api("/api/agenda"), homeData()]).then(function (rs) {
-      if (state.view !== "page" || state.page !== AGENDA_PAGE) return;
-      var a = rs[0];
+    if (nothingChecked()) {
+      body.textContent = "";
+      body.appendChild(emptyState("square", "沒勾任何知識庫：在左邊勾要看的"));
+      return Promise.resolve();
+    }
+    return Promise.all([fetchEach("/api/agenda"), homeData()]).then(function (rs) {
+      if (state.view !== "page" || state.page !== AGENDA_PAGE || rs[0].key !== mergeKey()) return;
+      var m = rs[0];
       var home = rs[1];
-      if (a.status !== 200 || !a.data || !home) throw new Error((a.data && a.data.error) || "日程讀不到");
+      if (!m.ok.length || !home) throw new Error(m.busy.length ? "主機正忙，稍後重新整理" : m.bad.length ? m.bad.join("、") + " 讀不到" : "日程讀不到");
+      var a = { data: mergeAgenda(m.ok) };  // 勾著的庫合成一份（題二）
       var today = home.today;
       state.agendaFull = a.data;
       state.agendaMulti = !!arr(a.data.members).length;
@@ -1827,6 +2234,8 @@
       if (!arr(a.data.unassigned).length) state.agendaOnlyUnassigned = false;  // 都有負責人了：不再只看沒人負責的
       var items = arr(a.data.items).map(function (it) { return agendaItem(it, today); });
       body.textContent = "";
+      var bad = badBar(m.bad, m.busy);
+      if (bad) body.appendChild(bad);
       var only = !!(state.agendaOnlyUnassigned && arr(a.data.members).length);
       var bar = unassignedBar(a.data, function () {  // 不改使用者選的檢視（D-577 第 4 點）：月曆暫時列清單、看板只留那欄，再按一次恢復
         state.agendaOnlyUnassigned = !only;
@@ -1880,9 +2289,9 @@
 
   function doneRow(it) {
     var cancelled = it.status === "cancelled";
-    return h("div", { cls: "todo done-row" }, [h("span", { cls: "done-mark" + (cancelled ? " x" : "") }, [icon(cancelled ? "x" : "check")]),
+    return withDot(h("div", { cls: "todo done-row" }, [h("span", { cls: "done-mark" + (cancelled ? " x" : "") }, [icon(cancelled ? "x" : "check")]),
       line1("span", it.text || "", "todo-text"), bitsEl(it)].concat([it.date ? h("span", { cls: "when", text: shortDay(it.date) }) : null,
-      iconButton("undo-2", "打開回來", function () { act({ action: "reopen", id: it.id }); })]));
+      iconButton("undo-2", "打開回來", function () { act({ action: "reopen", id: it.id }); })])), it);
   }
 
   function drawMonth(body, items, today) {
@@ -2088,7 +2497,7 @@
     card.appendChild(h("div", { cls: "board-meta" }, [arr(it.owner).length > 1 ? h("span", { cls: "tag board-shared", text: "共同" }) : null,
       it.date ? h("span", { cls: "when " + (it.late ? "late" : it.date === today ? "today" : ""),
         text: shortDay(it.date) + (it.time ? " " + it.time : "") }) : null, bitsEl(it), swap]));  // 「換人」在這行最右邊，不擠標題（#96 裁定 6）
-    return card;
+    return withDot(card, it);
   }
 
   /** 看板頂端：含已完成、標籤與實體篩選（多選，都要有）。 */
@@ -2203,16 +2612,36 @@
     if (!quiet || !$("main").querySelector(".pending-view")) main([h("div", { cls: "pending-view" }, [viewHead("inbox", "待處理", "amber"), body])]);
     else body = $("main").querySelector(".pending-view .view-body");
     if (state.offline) return offlineEmpty(body, "待處理");
-    return Promise.all([api("/api/pending"), homeData(true)]).then(function (rs) {
-      if (state.view !== "page" || state.page !== PENDING_PAGE) return;
-      var r = rs[0];
-      var home = rs[1] || {};
-      if (r.status !== 200 || !r.data) throw new Error((r.data && r.data.error) || "待處理讀不到");
-      var items = arr(r.data.items);
-      var asks = arr(home.confirm).filter(function (c) { return c && arr(c.results).some(function (x) { return x && Array.isArray(x.argv); }); });
-      var canDismiss = {};
-      arr(home.others).forEach(function (o) { if (o && o.dismiss) canDismiss[o.id] = true; });
+    if (nothingChecked()) {
       body.textContent = "";
+      body.appendChild(emptyState("square", "沒勾任何知識庫：在左邊勾要看的"));
+      return Promise.resolve();
+    }
+    // 勾著的庫各抓待處理與首頁（要問你的、能按知道了的在首頁那份），合在一起；每件帶 v（題二）
+    return Promise.all([fetchEach("/api/pending"), fetchEach("/api/home")]).then(function (rs) {
+      if (state.view !== "page" || state.page !== PENDING_PAGE || rs[0].key !== mergeKey()) return;
+      var p = rs[0];
+      var homes = rs[1];
+      if (!p.ok.length) throw new Error(p.busy.length ? "主機正忙，稍後重新整理" : p.bad.length ? p.bad.join("、") + " 讀不到" : "待處理讀不到");
+      var items = [];
+      p.ok.forEach(function (r) {
+        arr(r.data.items).forEach(function (it) { items.push(Object.assign({}, it, { v: r.x.v })); });
+      });
+      var asks = [];
+      var canDismiss = {};
+      homes.ok.forEach(function (r) {
+        if (r.x.v === state.v) state.home = r.data;
+        arr(r.data.confirm).forEach(function (c) {
+          if (!c || !arr(c.results).some(function (x) { return x && Array.isArray(x.argv); })) return;
+          if (c.key) state.itemV["key:" + c.key] = r.x.v;
+          asks.push(Object.assign({}, c, { v: r.x.v }));
+        });
+        arr(r.data.others).forEach(function (o) { if (o && o.dismiss) canDismiss[r.x.v + "\n" + o.id] = true; });
+      });
+      body.textContent = "";
+      var bad = badBar(p.bad.concat(homes.bad.filter(function (n) { return p.bad.indexOf(n) < 0; })),
+                       p.busy.concat(homes.busy.filter(function (n) { return p.busy.indexOf(n) < 0; })));
+      if (bad) body.appendChild(bad);
       var front = items.filter(function (it) { return !it.set_aside; });
       var aside = items.filter(function (it) { return it.set_aside; });
       body.appendChild(h("div", { cls: "stats three" }, [
@@ -2224,12 +2653,12 @@
         if (!list.length) return;
         var k = PENDING_KINDS[kind];
         body.appendChild(h("section", { cls: "section" }, [sectionHead(k[0], k[1], list.length)].concat(list.map(function (it) {
-          return pendingCard(it, canDismiss[it.id]);
+          return pendingCard(it, canDismiss[it.v + "\n" + it.id]);
         }))));
       });
       var rest = front.filter(function (it) { return !PENDING_KINDS[it.kind]; });
       if (rest.length) body.appendChild(h("section", { cls: "section" }, [sectionHead("info", "其他", rest.length)].concat(rest.map(function (it) {
-        return pendingCard(it, canDismiss[it.id]);
+        return pendingCard(it, canDismiss[it.v + "\n" + it.id]);
       }))));
       if (!asks.length && !front.length) body.appendChild(emptyState("circle-check", "沒有要你決定的事", true));
       if (aside.length) {
@@ -2271,11 +2700,11 @@
     }
     var btns = [];
     if (it.kind === "report") btns.push(button("看報告", openReport, "btn primary", "heart-pulse"));
-    if (canDismiss) btns.push(button("知道了", function () { act({ action: "dismiss", id: it.id }); }, "btn", "check"));
+    if (canDismiss) btns.push(button("知道了", function () { act({ action: "dismiss", id: it.id, _v: it.v }); }, "btn", "check"));
     btns.push(button("問 AI", function () { askAi("待處理這件要怎麼處理：" + text); }, "btn" + (btns.length ? "" : " primary-soft"), "sparkles"));
     btns.forEach(function (b) { if (state.offline) b.disabled = true; });
     body.appendChild(h("div", { cls: "answers" }, btns));
-    return card;
+    return withDot(card, it);
   }
 
   // ----- 總目錄：資料夾格子，點進去往下一層 -----
@@ -2362,7 +2791,7 @@
     var open = openButton(front, true);
     if (open) head.insertBefore(h("div", { cls: "hero-actions" }, [open]), row.nextSibling);
     if (kind[0] === "img" && !state.offline) {
-      var img = h("img", { cls: "preview", attrs: { src: "/api/file?id=" + enc(fid), alt: name, loading: "lazy" } });
+      var img = h("img", { cls: "preview", attrs: { src: withV("/api/file?id=" + enc(fid), state.v), alt: name, loading: "lazy" } });
       img.addEventListener("error", function () { wrap.remove(); });
       var wrap = h("div", { cls: "preview-box" }, [img]);
       head.appendChild(wrap);
@@ -2699,7 +3128,19 @@
       // 不給也沒關係（加到主畫面才是主要的保護）
     }
     reloadQueue();
-    route();
+    state.v = lsGet(MAIN_KEY) || lsGet(VAULT_PICK_KEY);
+    menu.parentNode.insertBefore(h("div", { cls: "vault-box side-vaults", attrs: { hidden: true } }, [
+      h("p", { cls: "vault-head", text: "知識庫" }), h("div", { cls: "vault-list" })]), menu);
+    var top = document.querySelector(".topbar");
+    if (top) top.appendChild(h("details", { cls: "vault-box vault-menu", attrs: { hidden: true } }, [
+      h("summary", { text: "看哪些庫" }), h("div", { cls: "vault-list" })]));
+    var known = cachedVaults();
+    if (state.v && known.length) {
+      setVaults(known);  // 上次記的庫：先畫，清單在 checkStatus 時更新
+      route();
+    } else {
+      loadVaults().then(route);  // 第一次打開：先知道有哪些庫才抓得到資料
+    }
     checkStatus();
     setInterval(checkStatus, STATUS_EVERY);
     document.addEventListener("visibilitychange", function () {

@@ -1,7 +1,7 @@
 // willy 網頁的 service worker（#74 第 4 份，D-357、D-358）：主機沒開時手機還打得開、看得到上次的首頁與最近開過的卡。
 // app.js 用 /sw.js?v=<版本> 註冊（範圍 /）；版本從 /api/status 的 version 來，換版時網址變了，瀏覽器就裝新的。
 // 畫面的檔（index.html、css、js、圖示、manifest）裝的時候存進「willy-<版本>」，之後先用存著的；
-// GET /api/home、/api/page?…、/api/chat（不帶 after 的）先上網、失敗或回的不是 JSON 用存著的，成功時存一份（多一個 X-Willy-Saved 標頭記時間）；
+// GET /api/home、/api/page?…、/api/chat（不帶 after 的）先上網（網址帶 ?v=<庫代碼>，#100：各庫各存一份）、失敗或回的不是 JSON 用存著的，成功時存一份（多一個 X-Willy-Saved 標頭記時間）；
 // 其他 API 不經這裡。打開網頁本身先上網：主機沒開時 Cloudflare 回的錯誤頁（5xx）不給她看，改給存著的畫面；
 // 登入過期 Cloudflare 回的轉址照樣交給瀏覽器（她才登得回去）。
 // 存著的資料（B-565，資安審查 #13）：API 回 401／403 或被轉去登入頁 → 整個 willy-data 清掉、不給存著的（回 403）；
@@ -136,7 +136,7 @@ self.addEventListener("fetch", function (event) {
   if (req.method !== "GET") return;
   var url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname === "/api/home" || url.pathname === "/api/page" || (url.pathname === "/api/chat" && !url.search)) {
+  if (url.pathname === "/api/home" || url.pathname === "/api/page" || (url.pathname === "/api/chat" && !url.searchParams.has("after"))) {
     event.respondWith(networkFirst(event));
     return;
   }

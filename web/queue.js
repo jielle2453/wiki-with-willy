@@ -1,7 +1,7 @@
 // willy 網頁的離線排隊（#74 第 4 份，D-358）：主機沒開時，打勾、改日期、新增、隨手記、傳檔、跟 AI 講的話先存在這台的
 // IndexedDB（資料庫 willy、表 queue；檔案本身另放表 files，列清單時不用整個讀出來），她打開網頁、主機連得到時照順序
 // 一件一件送（iPhone 沒有背景同步，不靠它）。
-// 只管存與送的順序；每件怎麼送（打哪個 API）由 app.js 給的 send(item) 決定。瀏覽器裡是 window.WillyQueue，node 測試 require 進來。
+// 只管存與送的順序；每件怎麼送（打哪個 API）由 app.js 給的 send(item) 決定。每件記著排的時候在哪個庫（stamp、vaultOf，#100）。瀏覽器裡是 window.WillyQueue，node 測試 require 進來。
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
     module.exports = factory();
@@ -188,6 +188,122 @@
     });
   }
 
+  /** 帶庫（#100）：排的時候在哪個庫（v＝庫代碼）記在那件上；已經帶了的不改，v 沒有就照原樣。 */
+  function stamp(item, v) {
+    var out = Object.assign({}, item);
+    if (!out.v && v) out.v = v;
+    return out;
+  }
+
+  /** 那件要送回哪個庫：帶了用它的；0.57 以前排的沒有 v，送第一個庫。 */
+  function vaultOf(item, first) {
+    return (item && item.v) || first;
+  }
+
+  /** 伺服器忙（503：同時跑的 kb 超過上限，裁定 15）：照 waits 隔一段再試，間隔一次比一次長；試完還 503 回那份並標 busy（畫面說「忙」，不說主機沒開）。
+   *  run() 回 Promise<{status}>；sleep(ms) 測試可換。 */
+  function retryBusy(run, waits, sleep) {
+    var wait = sleep || function (ms) { return new Promise(function (res) { setTimeout(res, ms); }); };
+    var i = 0;
+    function once() {
+      return run().then(function (r) {
+        if (!r || r.status !== 503) return r;
+        if (i >= waits.length) return Object.assign({}, r, { busy: true });
+        return wait(waits[i++]).then(once);
+      });
+    }
+    return once();
+  }
+
+  /** 等 ms 沒再叫才跑最後那次（連點勾選框，裁定 18）。 */
+  function debounce(fn, ms) {
+    var timer = null;
+    return function () {
+      var args = arguments;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(function () {
+        timer = null;
+        fn.apply(null, args);
+      }, ms);
+    };
+  }
+
+  /** 每拿一個新的 AbortController 就 abort 上一個（重抓前取消舊請求，裁定 18）。 */
+  function latest() {
+    var cur = null;
+    return function () {
+      if (cur) cur.abort();
+      cur = new AbortController();
+      return cur;
+    };
+  }
+
+  /** /api/status 的結果怎麼算：逾時但還有別的請求在等（主機在忙）不改狀態，下一輪再看（裁定 18）。 */
+  function statusVerdict(how, waiting) {
+    if (how === "timeout") return waiting > 0 ? "keep" : "offline";
+    return how;
+  }
+
+  /** 判成主機沒開後每 every 毫秒試一次 probe()（回 "ok" 等）；第一次 ok 就停、叫 onBack（裁定 21）。上一次還沒回不再發。回 stop()。 */
+  function recoverLoop(probe, every, onBack) {
+    var busy = false;
+    var stopped = false;
+    var timer = setInterval(function () {
+      if (busy || stopped) return;
+      busy = true;
+      Promise.resolve().then(probe).then(function (how) {
+        busy = false;
+        if (how === "ok" && !stopped) {
+          stop();
+          onBack();
+        }
+      }, function () { busy = false; });
+    }, every);
+    function stop() {
+      stopped = true;
+      clearInterval(timer);
+    }
+    return stop;
+  }
+
+  /** 判沒開時按送出：先真的送一次（send），送到了照常；連不上（丟錯或 miss(r) 為真）才 fallback（排隊或提示），裁定 21。 */
+  function sendFirst(send, miss, fallback) {
+    return Promise.resolve().then(send).then(function (r) {
+      return miss(r) ? fallback() : r;
+    }, function () { return fallback(); });
+  }
+
+  /** 排隊跑：同時最多 n 個（合併頁各庫的請求，裁定 15）。回 run(fn)，fn 回 Promise。 */
+  function limit(n) {
+    var running = 0;
+    var waiting = [];
+    function next() {
+      if (running >= n || !waiting.length) return;
+      var job = waiting.shift();
+      running++;
+      Promise.resolve().then(job.fn).then(job.ok, job.bad).then(function () {
+        running--;
+        next();
+      });
+    }
+    return function (fn) {
+      return new Promise(function (ok, bad) {
+        waiting.push({ fn: fn, ok: ok, bad: bad });
+        next();
+      });
+    };
+  }
+
+  /** 沒套上的照所屬的庫分開：{v: [failed]}，各自送到那個庫的對話。 */
+  function byVault(failed, first) {
+    var out = {};
+    failed.forEach(function (f) {
+      var v = vaultOf(f.item, first);
+      (out[v] = out[v] || []).push(f);
+    });
+    return out;
+  }
+
   /** 送完有沒套上的：送到對話的那一句。全是 409（那時候已經被改過）照 spec 的說法，有別的原因就不說原因、逐件列。 */
   function failedText(failed) {
     var lines = failed.map(function (f) {
@@ -198,5 +314,6 @@
   }
 
   return { open: open, memoryStore: memoryStore, idbStore: idbStore, flush: flush, judge: judge, failedText: failedText,
+           stamp: stamp, vaultOf: vaultOf, byVault: byVault, retryBusy: retryBusy, limit: limit, debounce: debounce, latest: latest, statusVerdict: statusVerdict, recoverLoop: recoverLoop, sendFirst: sendFirst,
            sorted: sorted, unreachable: unreachable, UNREACHABLE: UNREACHABLE };
 }));

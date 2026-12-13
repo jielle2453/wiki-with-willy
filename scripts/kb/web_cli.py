@@ -1,28 +1,29 @@
 """kb web on／off／ensure／status／serve／public／token／access [--vault] [--json]（網頁小伺服器，#74，D-350、D-356、D-357、D-359）：
 本體在 _lib/web，手機那幾個在 _lib/web_access。
 
-on：寫這台的 .system/local/web.json（{"on": true, "port": N}；沒給 --port 用原本的，再沒有用 47831）再跑 ensure，回網址。
-off：寫 on false、刪排程；伺服器在下一輪檢查（60 秒內）自己退出。
-ensure：開關 on → 排程不在或不對就重設；off → 有就刪。回 created／updated／ok／off／unsupported／failed（failed exit 3、記待處理）。
-status：開關、連接埠、網址、排程（ok／missing／stale／unsupported）、伺服器有沒有在回（GET /api/status 2 秒，回 pid 與版本）、
-對話用的 claude 找到的路徑（沒有是 null，網頁對話第 7 點）。
-serve：前景跑小伺服器（排程跑的就是這個）；沒給 --port 用 web.json 的。--vault 不是知識庫（刪了、搬了）照 --task 刪自己的排程、exit 0；
-人手動跑（沒有 --task）不在知識庫裡或開關關著說一句、exit 3。
-public：--host <網址> --team <team 網域> --aud <AUD> [--account --app --policy]，寫進 web.json（建置時）；--host "" 拿掉對外網址（關對外）。
+整台電腦一個伺服器（#100 題一，D-581）：開關、連接埠、手機那幾欄記在 ~/.wiki-with-willy/web.json（_lib/web_machine）；
+各庫 .system/local/web.json 只留 {"on"}＝這個庫出不出現在網頁。每個子命令先跑一次 web_machine.migrate（搬過不重跑）。
+on（要在庫裡）：這個庫出現在網頁、機器開關開（沒給 --port 用原本的，再沒有用 47831）、跑 ensure，回網址。
+off（要在庫裡）：這個庫不出現；出現在網頁的一個都不剩才關機器開關、刪排程，伺服器在下一輪檢查（60 秒內）自己退出。
+ensure：機器開關 on → 排程不在或不對就重設；off → 有就刪；舊的 網頁-* 都刪。回 created／updated／ok／off／unsupported／failed（failed exit 3、記待處理）。
+status：機器的開關、連接埠、網址、排程（ok／missing／stale／unsupported）、伺服器有沒有在回（GET /api/status 2 秒，回 pid 與版本）、
+出現在網頁的庫、對話用的 claude 找到的路徑（沒有是 null，網頁對話第 7 點）。
+serve：前景跑整台的小伺服器（排程跑的就是這個）；沒給 --port 用機器設定的；--vault 收但不用（0.57 以前的排程帶著）。
+人手動跑（沒有 --task）開關關著說一句、exit 3。
+ensure、status、serve、public、token、access 不需要在庫裡跑；在庫裡跑也是改整台那份。
+public：--host <網址> --team <team 網域> --aud <AUD> [--account --app --policy]，寫進整台那份（建置時）；--host "" 拿掉對外網址（關對外）。
 token set：從 stdin 讀 Cloudflare 權杖（不收參數，免得進指令紀錄；終端機上不顯示打的字）存進認證管理員；token forget 刪掉。守門兩個都問。
 access list：列 policy 的 include 裡的信箱；access add|remove <信箱>：GET 整份、改信箱、PUT 整份寫回；守門問（D-212、R-09）。
-三個都把讀到（或寫回）的名單記進這台的 web.json，網頁只放名單上的人進來；remove 另記移除時間，之前的登入馬上失效（B-558）。
+三個都把讀到（或寫回）的名單記進整台的 web.json，網頁只放名單上的人進來；remove 另記移除時間，之前的登入馬上失效（B-558）。
 public 換了 team 或 policy 編號就拿掉記的名單，伺服器下一輪檢查去 Cloudflare 重讀。
 status 多回對外網址、Access 設好沒、加減名單的編號齊不齊、權杖有沒有存（只說有沒有）、這台記了幾個能登入的。拒絕與 Cloudflare 錯誤 exit 3。
 """
 import argparse
 import json
-import os
 import re
 import sys
-from pathlib import Path
 
-from kb._lib import ledger, schedule, web, web_access, web_chat
+from kb._lib import schedule, vaults, web, web_access, web_chat, web_machine
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
 
 BAD_PORT = "連接埠要是 1～65535 的數字"
@@ -43,6 +44,7 @@ PUBLIC_ON = "手機網址：https://{host}（Access：{team}）"
 CF_IDS = (("cf_account", "帳號編號"), ("cf_app", "應用編號"), ("cf_policy", "policy 編號"))
 TOKEN_PROMPT = "貼上 Cloudflare 權杖（不會顯示），按 Enter："
 TOKEN_SAVED = "Cloudflare 權杖存好了（只存在這台電腦的認證管理員）"
+TOKEN_SAVED_TEST = "Cloudflare 權杖存好了（測試模式：存在暫存家目錄的測試檔）"
 TOKEN_GONE = "Cloudflare 權杖刪掉了"
 TOKEN_NONE = "這台本來就沒存 Cloudflare 權杖"
 OTHER_RULES = "（另有 {} 條不是單一信箱的規則，照原樣留著；網域規則這台也認，其他種規則的人從手機進不來）"
@@ -88,16 +90,18 @@ def _print(as_json, data, line):
     print(json.dumps(data, ensure_ascii=False) if as_json else line)
 
 
-def _current(vault):
-    return web.read_switch(vault) or {"on": False, "port": web.DEFAULT_PORT}
+def _current():
+    return web.read_switch() or {"on": False, "port": web.DEFAULT_PORT}
 
 
 def _on(vault, args, as_json):
-    port = _current(vault)["port"] if args.port is None else args.port
+    port = _current()["port"] if args.port is None else args.port
     if not web.valid_port(port):
         print(BAD_PORT)
         return 3
-    web.write_switch(vault, True, port)
+    vaults.touch(vault)  # 清單裡要有它，網頁才列得到
+    web_machine.set_vault_on(vault, True)
+    web.write_switch(True, port)
     task = schedule.ensure_web(vault)
     _print(as_json, {"on": True, "port": port, "url": web.url(port), "task": task},
            f"網頁開了：{web.url(port)}（一分鐘內打得開）\n排程：{TASK_TEXT[task]}")
@@ -105,10 +109,17 @@ def _on(vault, args, as_json):
 
 
 def _off(vault, as_json):
-    port = _current(vault)["port"]
-    web.write_switch(vault, False, port)
+    port = _current()["port"]
+    web_machine.set_vault_on(vault, False)
+    left = web_machine.listed()
+    away = web_machine.unreachable()
+    if not left and not away:  # 最後一個也不出現了：整台關掉（還有庫在沒接上的碟上就不關，接回來照開）
+        web.write_switch(False, port)
     task = schedule.ensure_web(vault)
-    _print(as_json, {"on": False, "port": port, "task": task}, f"網頁關了，一分鐘內會停。\n排程：{TASK_TEXT[task]}")
+    line = "網頁關了，一分鐘內會停。" if not left else f"這個知識庫不出現在網頁了（還有 {len(left)} 個在）。"
+    if not left and away:
+        line = f"這個知識庫不出現在網頁了；還有 {len(away)} 個庫在沒接上的磁碟上，網頁先開著。"
+    _print(as_json, {"on": bool(left or away), "port": port, "task": task, "vaults": len(left)}, f"{line}\n排程：{TASK_TEXT[task]}")
     return 3 if task == "failed" else 0
 
 
@@ -118,24 +129,26 @@ def _ensure(vault, as_json):
     return 3 if got == "failed" else 0
 
 
-def _status(vault, as_json):
-    from kb._lib import vault as vault_lib
-    sw = _current(vault)
-    task = schedule.web_task_state(vault)
+def _status(as_json):
+    sw = _current()
+    task = schedule.web_task_state()
     answer = web.probe(sw["port"])
-    mine = bool(answer and answer.get("app") == web.APP and answer.get("vault_id") == vault_lib.vault_id(vault))
+    mine = bool(answer and answer.get("app") == web.APP and answer.get("machine") is True)
     server = {"pid": answer.get("pid"), "version": answer.get("version")} if mine else None
     claude = web_chat.find_claude()
-    pub = web.read_public(vault)
+    pub = web.read_public()
     access = bool(pub["access_team"] and pub["access_aud"])
     missing = [name for key, name in CF_IDS if not pub[key]]
-    token = web_access.has_token(vault)
-    allow = web.read_allow(vault)
+    token = web_access.has_token()
+    allow = web.read_allow()
+    shown = [{"v": k, "name": p.name, "path": str(p)} for k, p in web_machine.listed()]
     data = {"on": sw["on"], "port": sw["port"], "url": web.url(sw["port"]), "task": task, "running": mine,
             "server": server, "claude": claude, "public_host": pub["public_host"], "access": access,
-            "cf_ids": not missing, "token": token, "allow_list": None if allow is None else len(allow["emails"])}
+            "cf_ids": not missing, "token": token, "allow_list": None if allow is None else len(allow["emails"]),
+            "vaults": shown}
     lines = [f"開關：{'開' if sw['on'] else '關'}", f"網址：{web.url(sw['port'])}", f"排程：{STATE_TEXT[task]}",
              f"伺服器：在回（pid {server['pid']}，版本 {server['version']}）" if mine else "伺服器：沒在回",
+             "網頁上的知識庫：" + ("、".join(v["name"] for v in shown) if shown else "沒有"),
              f"Claude：{claude}" if claude else NO_CLAUDE_LINE]
     if pub["public_host"]:
         lines.append(f"手機網址：https://{pub['public_host']}（Access {'設好了' if access else '沒設好：少了 team 或 AUD'}）")
@@ -156,10 +169,20 @@ def _check(value, rx, text):
     return True
 
 
-def _public(vault, args, as_json):
+def _chose_public():
+    """她（服務人員）設了手機網址：好幾個庫設過的那件待處理關掉。"""
+    for _, p in web_machine.present():
+        try:
+            schedule.resolve_pending(p, web_machine.CHOOSE_KEY)
+        except Exception:  # noqa: BLE001  關不掉下次再關
+            pass
+
+
+def _public(args, as_json):
     host = args.host.strip().lower()
     if not host:
-        web.write_public(vault, {"public_host": None})
+        web.write_public({"public_host": None})
+        _chose_public()
         _print(as_json, {"public_host": None}, PUBLIC_OFF)
         return 0
     new = {"public_host": host, "access_team": (args.team or "").strip().lower() or None,
@@ -174,14 +197,15 @@ def _public(vault, args, as_json):
     for key, flag in (("cf_account", "account"), ("cf_app", "app"), ("cf_policy", "policy")):
         if new[key] and not _check(new[key], _CF_ID, BAD_CF_ID.format(flag)):
             return 3
-    old = web.read_public(vault)
+    old = web.read_public()
     merged = {k: new[k] or old[k] for k in web.PUBLIC_KEYS}
     if not merged["access_team"] or not merged["access_aud"]:
         print(NEED_ACCESS)
         return 3
-    web.write_public(vault, merged)
+    web.write_public(merged)
+    _chose_public()
     if any(merged[k] != old[k] for k in ("access_team", "cf_account", "cf_app", "cf_policy")):
-        web.forget_allow(vault)  # 換了應用或 policy：記的名單不準了，伺服器下一輪重讀
+        web.forget_allow()  # 換了應用或 policy：記的名單不準了，伺服器下一輪重讀
     missing = [name for key, name in CF_IDS if not merged[key]]
     line = PUBLIC_ON.format(host=host, team=merged["access_team"])
     line += "\n加減登入名單：" + ("編號齊了" if not missing else "還缺 " + "、".join(missing) + "（--account --app --policy）")
@@ -200,13 +224,13 @@ def _read_token():
     return (stream.readline() or "").strip()
 
 
-def _token(vault, args, as_json):
+def _token(args, as_json):
     try:
         if args.token_command == "set":
-            web_access.save_token(vault, _read_token())
-            _print(as_json, {"saved": True}, TOKEN_SAVED)
+            web_access.save_token(_read_token())
+            _print(as_json, {"saved": True}, TOKEN_SAVED_TEST if web_access.test_store() else TOKEN_SAVED)
             return 0
-        gone = web_access.forget_token(vault)
+        gone = web_access.forget_token()
     except web_access.Refused as e:
         _print(as_json, {"error": str(e)}, str(e))
         return 3
@@ -214,12 +238,12 @@ def _token(vault, args, as_json):
     return 0
 
 
-def _access(vault, args, as_json):
-    cfg = web.read_public(vault)
+def _access(args, as_json):
+    cfg = web.read_public()
     try:
         if args.access_command == "list":
-            policy = web_access.read_policy(vault, cfg)
-            web.save_allow(vault, web_access.allow_of(policy["include"]))
+            policy = web_access.read_policy(cfg)
+            web.save_allow(web_access.allow_of(policy["include"]))
             got = web_access.summary(policy)
             lines = (["能從手機登入的："] + [f"- {e}" for e in got["emails"]]) if got["emails"] else ["名單上沒有信箱"]
             if got["other_rules"]:
@@ -227,53 +251,46 @@ def _access(vault, args, as_json):
             _print(as_json, got, "\n".join(lines))
             return 0
         add = args.access_command == "add"
-        changed, said, include = web_access.access_change(vault, cfg, args.email, add)
+        changed, said, include = web_access.access_change(cfg, args.email, add)
     except web_access.Refused as e:
         _print(as_json, {"error": str(e)}, str(e))
         return 3
     # 這台的名單跟著 Cloudflare 走；移除的記下時間，那支手機之前的登入馬上不收
-    web.save_allow(vault, web_access.allow_of(include), revoke=args.email if changed and not add else None)
+    web.save_allow(web_access.allow_of(include), revoke=args.email if changed and not add else None)
     _print(as_json, {"changed": changed, "message": said}, said)
     return 0
 
 
-def _orphan(args):
-    """排程跑的 serve 找不到庫（刪了、搬了、不是庫了）：照 --task 刪掉自己的排程（同背景比對 changes._orphan）。"""
-    gone = schedule.forget(args.task)
-    ledger.log_error(None, f"網頁找不到知識庫 {args.vault}，{'刪了排程 ' + args.task if gone else '排程沒刪'}", source="web")
-
-
 def run(args):
     vault = find_vault(args)
-    if args.web_command == "serve":
-        # --vault 本身要是庫：往上找到外層的庫不算（同 changes --background）
-        if vault is None or (args.vault and Path(os.path.realpath(args.vault)) != vault):
-            if not args.task:  # 人手動跑、不在知識庫裡：照其他子命令說
-                print(NOT_IN_VAULT)
-                return 3
-            _orphan(args)
-            return 0
+    as_json = getattr(args, "json", False)
+    try:
+        web_machine.migrate()
+    except Exception as e:  # noqa: BLE001  搬不成下次再搬，不擋指令
+        from kb._lib import ledger
+        ledger.log_error(vault, f"搬網頁設定出錯：{type(e).__name__}: {str(e)[:150]}", source="web")
+    cmd = args.web_command
+    if cmd == "serve":
         if args.port is not None and not web.valid_port(args.port):
             print(BAD_PORT)
             return 3
-        if not args.task and not _current(vault)["on"]:
+        if not args.task and not _current()["on"]:
             print(SWITCHED_OFF)
             return 3
-        return web.serve(vault, args.port, args.task)
+        return web.serve(args.port, args.task)
+    if cmd == "ensure":
+        return _ensure(vault, as_json)
+    if cmd == "status":
+        return _status(as_json)
+    if cmd == "public":
+        return _public(args, as_json)
+    if cmd == "token":
+        return _token(args, as_json)
+    if cmd == "access":
+        return _access(args, as_json)
     if vault is None:
         print(NOT_IN_VAULT)
         return 3
-    as_json = getattr(args, "json", False)
-    if args.web_command == "on":
+    if cmd == "on":
         return _on(vault, args, as_json)
-    if args.web_command == "off":
-        return _off(vault, as_json)
-    if args.web_command == "ensure":
-        return _ensure(vault, as_json)
-    if args.web_command == "public":
-        return _public(vault, args, as_json)
-    if args.web_command == "token":
-        return _token(vault, args, as_json)
-    if args.web_command == "access":
-        return _access(vault, args, as_json)
-    return _status(vault, as_json)
+    return _off(vault, as_json)

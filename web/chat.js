@@ -3,6 +3,8 @@
 //   window.WillyChat.setPage(path) 她正在看的頁（知識庫根目錄起算的相對路徑或 null）；之後送的話帶 page。
 //   window.WillyChat.prefill(text) 把字放進輸入框、游標放最後，不送出。
 //   window.WillyChat.showPending(texts) 離線時排著還沒送的話（第 4 份），在最下面淡淡地列出來。
+//   window.WillyChat.setVault(v)   對哪個知識庫（#100：一個庫一個對話）；每個請求帶 ?v=。還沒給之前不連線，
+//                                  換庫時關掉舊的連線、清畫面、重抓那個庫的對話。
 // 主機沒開（window.WillyOffline.isOffline()）或送的時候連不上：那句交給 WillyOffline.queueChat 排隊，主機開了照順序送。
 // 不自己找容器、不改頁面標題；樣式全在 chat.css（wc- 開頭）。打開時 GET /api/chat 拿最近的，接 /api/events（SSE），
 // 重連後用 /api/chat?after= 補；POST 一律帶 X-Willy: 1。
@@ -27,6 +29,9 @@
   var waiting = {};
   var picks = {};
   var pendingBox = null;
+  var vault = null;
+  var source = null;
+  var poller = null;
 
   function el(tag, cls, text) {
     var n = document.createElement(tag);
@@ -74,7 +79,11 @@
       opt.headers["Content-Type"] = "application/json";
       opt.body = JSON.stringify(body);
     }
-    return fetch(path, opt);
+    return fetch(withVault(path), opt);
+  }
+
+  function withVault(path) {
+    return vault ? path + (path.indexOf("?") >= 0 ? "&" : "?") + "v=" + encodeURIComponent(vault) : path;
   }
 
   function pad(n) {
@@ -408,12 +417,17 @@
 
   function catchUp() {
     var q = lastSeq ? "?after=" + lastSeq : "";
+    var mine = vault;
     return api("/api/chat" + q).then(function (r) {
       if (!r.ok) {
         throw new Error("HTTP " + r.status);
       }
       return r.json();
-    }).then(load).catch(function () {});
+    }).then(function (data) {
+      if (mine === vault) {  // 抓的時候換了庫：丟掉舊庫的
+        load(data);
+      }
+    }).catch(function () {});
   }
 
   function onEvent(e) {
@@ -444,11 +458,19 @@
   }
 
   function listen() {
+    if (source) {  // 快速來回換庫：前一次的連線先關，不留兩條
+      source.close();
+      source = null;
+    }
+    if (poller) {
+      clearInterval(poller);
+      poller = null;
+    }
     if (typeof EventSource !== "function") {
-      setInterval(catchUp, 5000);
+      poller = setInterval(catchUp, 5000);
       return;
     }
-    var src = new EventSource("/api/events");
+    var src = source = new EventSource(withVault("/api/events"));
     src.onmessage = onEvent;
     src.onopen = function () {
       catchUp();  // 剛連上或斷線重連：補中間漏掉的
@@ -592,18 +614,61 @@
     bar.appendChild(compose);
     root.appendChild(bar);
     container.appendChild(root);
+    if (vault) {
+      connect();
+    }
+  }
+
+  /** 抓這個庫最近的對話、接 SSE。 */
+  function connect() {
+    var mine = vault;
     api("/api/chat").then(function (r) {
       if (!r.ok) {
         throw new Error("HTTP " + r.status);
       }
       return r.json();
     }).then(function (data) {
-      load(data);
-      toBottom();
+      if (mine === vault) {
+        load(data);
+        toBottom();
+      }
     }).catch(function () {}).then(function () {
+      if (mine !== vault) {
+        return;  // 抓的時候又換了庫：那次的 connect 會接
+      }
       root.classList.add("wc-live");  // 之後新來的訊息才有浮上來的動畫，打開時的舊訊息不動
       listen();
     });
+  }
+
+  function setVault(v) {
+    if (!v || v === vault) {
+      return;
+    }
+    vault = v;
+    if (!root) {
+      return;
+    }
+    if (source) {
+      source.close();
+      source = null;
+    }
+    if (poller) {
+      clearInterval(poller);
+      poller = null;
+    }
+    list.textContent = "";
+    lastSeq = 0;
+    lastTime = null;
+    seen = {};
+    rows = [];
+    cardNodes = {};
+    cardRows = {};
+    waiting = {};
+    picks = {};
+    setBusy(false);
+    root.classList.remove("wc-live");
+    connect();
   }
 
   function setPage(path) {
@@ -621,5 +686,5 @@
     input.setSelectionRange(end, end);
   }
 
-  window.WillyChat = { mount: mount, setPage: setPage, prefill: prefill, showPending: showPending };
+  window.WillyChat = { mount: mount, setPage: setPage, prefill: prefill, showPending: showPending, setVault: setVault };
 }());

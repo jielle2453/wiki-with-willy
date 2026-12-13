@@ -206,9 +206,21 @@ def route(handler, method, path, query):
             "/api/agenda": _agenda, "/api/entity-types": _entity_types, "/api/pending": _pending, "/api/cards": _cards}
     posts = {"/api/act": _act, "/api/upload": _upload, "/api/note": _note_post}
     table = gets if method == "GET" else posts if method == "POST" else {}
-    vault = Path(handler.server.vault)
+    if path == "/api/vaults" and method == "GET":
+        _vaults(handler)
+        return True
+    if path == "/api/vaults/color":
+        if method != "POST":
+            handler.close_connection = True
+            _send(handler, 405, b"", "text/plain; charset=utf-8", {"Allow": "POST"})
+        else:
+            _vault_color(handler)
+        return True
     params = {k: v[0] for k, v in parse_qs(query or "", keep_blank_values=True).items()}
     if path in table:
+        if not handler._vault(query):  # ?v= 不對：404 no_vault，不跑 kb（D-581 之 2）
+            return True
+        vault = Path(handler.vault)
         try:
             table[path](handler, vault, params)
         except Busy:  # POST 的本文在叫 kb 之前都讀完了
@@ -729,10 +741,28 @@ def _orig(it):
     return {"date": it.get("date") or "", "start": it.get("start") or "", "time": it.get("time") or ""}
 
 
+PARTIAL = "只改了一部分：主機正忙，後面的沒做到，請看一下這件再補"
+_acting = threading.local()
+
+
 def _run_act(vault, args):
     code, out, err = run_kb(vault, args, via=True)
+    _acting.wrote = True  # 這個動作已經寫過一次：之後搶不到名額不能回 503（網頁會重試，前面那個會做兩次，裁定 17）
     ok, msg = outcome(code, out, err)
     return ok, msg, out
+
+
+def _guard_partial(fn):
+    """跑一個動作：還沒寫就搶不到名額照舊丟 Busy（503、網頁重試）；寫過了才搶不到回 200「只改了一部分」，不重試。"""
+    _acting.wrote = False
+    try:
+        return fn()
+    except Busy:
+        if getattr(_acting, "wrote", False):
+            return 200, {"ok": False, "message": PARTIAL, "undo": None}
+        raise
+    finally:
+        _acting.wrote = False
 
 
 def _act(handler, vault, params):
@@ -753,7 +783,7 @@ def _act(handler, vault, params):
             if changed is not None:
                 status, res = changed
             else:
-                status, res = ACTIONS[body["action"]](vault, body)
+                status, res = _guard_partial(lambda: ACTIONS[body["action"]](vault, body))
     except Bad as e:
         _error(handler, 400, str(e))
         return
@@ -1212,17 +1242,50 @@ def _upload(handler, vault, params):
     _json(handler, 200, res)
 
 
+def _vaults(handler):
+    """GET /api/vaults（D-581 之 3）：[{v, name（資料夾名）, color, me}]，只列出現在網頁的庫，照清單順序；顏色沒記過的照色盤給。"""
+    from kb._lib import people, web_machine
+    found = handler.server.vaults()
+    cols = web_machine.colors(list(found))
+    out = []
+    for v, vault in found.items():
+        try:
+            me = people.me(vault)
+        except Exception:  # noqa: BLE001  讀不到 null
+            me = None
+        out.append({"v": v, "name": Path(vault).name, "color": cols[v], "me": me})
+    _json(handler, 200, out)
+
+
+def _vault_color(handler):
+    """POST /api/vaults/color {v, color}（D-581 之 3，題二）：顏色只收固定色盤裡的；庫要是出現在網頁的，不然 404 no_vault。"""
+    from kb._lib import web_machine
+    got = _body(handler)
+    if got is None:
+        return
+    body = got["data"]
+    v = body.get("v") if isinstance(body, dict) else None
+    color = body.get("color") if isinstance(body, dict) else None
+    if not isinstance(color, str) or color not in web_machine.PALETTE or not isinstance(v, str):
+        _error(handler, 400, "顏色要是色盤裡的")
+        return
+    if v not in handler.server.vaults():
+        _error(handler, 404, "no_vault")
+        return
+    web_machine.set_color(v, color)
+    _json(handler, 200, {"ok": True})
+
+
 def _tell_chat(handler, text):
-    """上傳後在對話送一句（網頁對話的 Chat）；小伺服器有 chat 物件才送（測試用的假伺服器可能沒有）。"""
-    chat = getattr(handler.server, "chat", None)
-    send = getattr(chat, "send", None)
-    if send is None:
+    """上傳後在那個庫的對話送一句；小伺服器有 chat 才送（測試用的假伺服器可能沒有）。"""
+    chat_of = getattr(handler.server, "chat", None)
+    if not callable(chat_of):
         return
     try:
-        send(text)
+        chat_of(handler.v, handler.vault).send(text)
     except Exception as e:  # noqa: BLE001  送不出去不影響上傳的結果
         from kb._lib import ledger
-        ledger.log_error(handler.server.vault, f"上傳後送對話沒成：{type(e).__name__}: {str(e)[:150]}", source="web")
+        ledger.log_error(handler.vault, f"上傳後送對話沒成：{type(e).__name__}: {str(e)[:150]}", source="web")
 
 
 # ---------- 隨手記 ----------

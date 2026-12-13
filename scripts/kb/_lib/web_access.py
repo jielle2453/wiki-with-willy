@@ -10,11 +10,11 @@ SHA-256 填充整段（逐位元組，不只比雜湊尾巴）。再查 aud 含 
 被移除過的信箱，移除之前發的登入（iat 早於移除時間）一律不收。
 
 權杖：建置時 kb web token set 從 stdin 存進 Windows 認證管理員（unlock 的後端，TargetName
-wiki-with-willy/<知識庫編號>/網頁/Cloudflare）；kb unlock 只認密碼與 PDF 密碼兩種，看不到它。值不進任何檔、不印出來。
+wiki-with-willy/machine/網頁/Cloudflare，整台一份；0.57 以前在 wiki-with-willy/<知識庫編號>/…，搬家時抄過來、搬失敗照讀舊的）；kb unlock 只認密碼與 PDF 密碼兩種，看不到它。值不進任何檔、不印出來。
 
 名單：Cloudflare 只能整份覆蓋一個 policy：GET /accounts/{cf_account}/access/apps/{cf_app}/policies/{cf_policy}
 → 只改 include 裡的信箱規則（{"email": {"email": …}}，其他規則原樣）→ PUT 同一網址整份寫回。
-每次讀到或寫回 policy，web_cli 用 allow_of 抄一份信箱與網域（{"email_domain": {"domain": …}}）記進這台的 web.json；
+每次讀到或寫回 policy，web_cli 用 allow_of 抄一份信箱與網域（{"email_domain": {"domain": …}}）記進整台的 ~/.wiki-with-willy/web.json；
 其他種規則（群組、everyone 等）這台不認，那些人從手機進不來。
 API 底址 https://api.cloudflare.com/client/v4（環境變數 WIKI_WITH_WILLY_CF_API 可換，只收 https://；請求帶權杖，http 的半路就被看光）。
 """
@@ -27,6 +27,7 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 
 CERTS_ENV = "WIKI_WITH_WILLY_ACCESS_CERTS_URL"
 CF_API_ENV = "WIKI_WITH_WILLY_CF_API"
@@ -245,17 +246,73 @@ def allowed(claims, allow):
 
 # ---------- 權杖（認證管理員） ----------
 
-def _target(vault):
+MACHINE = "machine"  # 整台一份（#100 題一，D-581 之 7）：wiki-with-willy/machine/網頁/Cloudflare
+
+
+def _target():
     from kb._lib import unlock
-    return f"{unlock._base(vault)}{unlock.KIND_WEB}/{TOKEN_NAME}"
+    return f"{unlock.PREFIX}/{MACHINE}/{unlock.KIND_WEB}/{TOKEN_NAME}"
 
 
-def _target_if_any(vault):
-    """只讀時用：知識庫還沒有編號（從沒存過）回 None，不建 vault.json。"""
+def _old_target(vault):
+    """0.57 以前存在各庫的那筆；知識庫沒有編號回 None（不建 vault.json）。"""
     from kb._lib import unlock
     from kb._lib import vault as vault_lib
     vid = vault_lib.vault_id(vault)
     return f"{unlock.PREFIX}/{vid}/{unlock.KIND_WEB}/{TOKEN_NAME}" if vid else None
+
+
+TEST_CREDENTIALS_ENV = "WIKI_WITH_WILLY_TEST_CREDENTIALS"  # 裁定 13：只有測試設這個才把權杖存成檔
+
+
+class _FileStore:
+    """測試用（測試發現 #5）：家目錄換成暫存夾（WIKI_WITH_WILLY_HOME_DIR）時，權杖存在那個夾的檔，不碰這台真的認證管理員。
+    同 unlock 的後端四個方法。"""
+
+    def __init__(self, path):
+        self.path = path
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save(self, data):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+
+    def write(self, target, secret, user):
+        data = self._load()
+        data[target] = secret
+        self._save(data)
+
+    def read(self, target):
+        return self._load().get(target)
+
+    def delete(self, target):
+        data = self._load()
+        if data.pop(target, None) is None:
+            return False
+        self._save(data)
+        return True
+
+    def targets(self, prefix):
+        return [t for t in self._load() if t.startswith(prefix)]
+
+
+def test_store():
+    """這次權杖會存成測試檔（不是認證管理員）：訊息照實說（裁定 19）。"""
+    return isinstance(_store(), _FileStore)
+
+
+def _store():
+    """權杖存哪：測試換了 unlock.BACKEND 用它；設了 TEST_CREDENTIALS_ENV（只有測試）用家目錄那個夾的檔；其他是這台的認證管理員。"""
+    from kb._lib import unlock, vaults
+    if unlock.BACKEND is None and os.environ.get(TEST_CREDENTIALS_ENV):
+        return _FileStore(vaults.path().with_name("credentials-test.json"))
+    return unlock._backend()
 
 
 def _unlock_refused(fn):
@@ -267,39 +324,64 @@ def _unlock_refused(fn):
         raise Refused(str(e)) from None
 
 
-def save_token(vault, value):
+def save_token(value):
     value = str(value or "").strip()
     if not value or len(value) > TOKEN_MAX or any(c.isspace() for c in value):
         raise Refused(BAD_TOKEN)
     from kb._lib import unlock
-    _unlock_refused(lambda: unlock._backend().write(_target(vault), value, TOKEN_NAME))
+    _unlock_refused(lambda: _store().write(_target(), value, TOKEN_NAME))
 
 
-def forget_token(vault):
-    """刪掉；回刪了嗎（本來就沒有回 False）。"""
+def forget_token():
+    """刪掉（還沒搬的舊那筆一起刪，不然 _token 會退回讀它）；回刪了嗎（本來就沒有回 False）。"""
     from kb._lib import unlock
-    return _unlock_refused(lambda: unlock._backend().delete(_target(vault)))
+    gone = _unlock_refused(lambda: _store().delete(_target()))
+    old = _old_source()
+    if old:
+        gone = _unlock_refused(lambda: _store().delete(old)) or gone
+    return gone
 
 
-def has_token(vault):
-    """有沒有存（只列名稱，不讀值、不寫任何檔）；這台存不了（不是 Windows）回 None。"""
+def has_token():
+    """有沒有存（只列名稱，不讀值、不寫任何檔）；這台存不了（不是 Windows）回 None。還沒搬的舊那筆也算。"""
     from kb._lib import unlock
     try:
-        backend = unlock._backend()
+        backend = _store()
+        if _target() in backend.targets(_target()):
+            return True
+        old = _old_source()
+        return bool(old) and old in backend.targets(old)
     except unlock.Refused:
         return None
-    target = _target_if_any(vault)
-    if target is None:
+
+
+def _old_source():
+    from kb._lib import web_machine
+    src = web_machine.read().get("public_from")
+    return _old_target(src) if isinstance(src, str) and Path(src).is_dir() else None
+
+
+def move_token(vault):
+    """搬家（決策 8）：vault 舊的那筆抄到整台那份（整台已有就不動）；舊的留著到下次升級再刪。回搬了嗎。"""
+    from kb._lib import unlock
+    backend = _store()
+    if backend.read(_target()):
         return False
-    try:
-        return target in backend.targets(target)
-    except unlock.Refused:
-        return None
+    old = _old_target(vault)
+    value = backend.read(old) if old else None
+    if not value:
+        return False
+    backend.write(_target(), value, TOKEN_NAME)
+    return True
 
 
-def _token(vault):
+def _token():
+    """整台那份；沒有（搬失敗）照讀搬手機設定的那個庫舊的。"""
     from kb._lib import unlock
-    value = _unlock_refused(lambda: unlock._backend().read(_target(vault)))
+    value = _unlock_refused(lambda: _store().read(_target()))
+    if not value:
+        old = _old_source()
+        value = _unlock_refused(lambda: _store().read(old)) if old else None
     if not value:
         raise Refused(NO_TOKEN)
     return value
@@ -339,12 +421,12 @@ def _cf_message(data, fallback):
     return "；".join(texts)[:300] or fallback
 
 
-def _call(vault, cfg, method, body, failed, reusable=False):
+def _call(cfg, method, body, failed, reusable=False):
     """叫 Cloudflare；回 result（dict）。HTTP 錯誤、success 不是 true、連不上 → Refused(failed.format(它的訊息))。"""
     import urllib.error
     import urllib.request
     url = _policy_url(cfg, reusable)
-    headers = {"Authorization": f"Bearer {_token(vault)}", "Accept": "application/json"}
+    headers = {"Authorization": f"Bearer {_token()}", "Accept": "application/json"}
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -376,9 +458,9 @@ def _email_of(rule):
     return value if isinstance(value, str) else None
 
 
-def read_policy(vault, cfg):
+def read_policy(cfg):
     """讀整份 policy（include 一定是 list）；讀不到丟 Refused。"""
-    policy = _call(vault, cfg, "GET", None, CF_READ_FAILED)
+    policy = _call(cfg, "GET", None, CF_READ_FAILED)
     include = policy.get("include")
     if not isinstance(include, list):
         raise Refused(CF_READ_FAILED.format("名單的格式看不懂"))
@@ -395,14 +477,14 @@ def summary(policy):
     return {"emails": found, "other_rules": len(policy["include"]) - len(found)}
 
 
-def access_list(vault, cfg):
-    return summary(read_policy(vault, cfg))
+def access_list(cfg):
+    return summary(read_policy(cfg))
 
 
-def access_change(vault, cfg, email, add):
+def access_change(cfg, email, add):
     """加或減一個信箱：GET 整份 → 改 include → PUT 整份。回 (改了嗎, 給人看的那句, 之後的 include)。"""
     email = check_email(email)
-    policy = read_policy(vault, cfg)
+    policy = read_policy(cfg)
     include = policy["include"]
     same = [r for r in include if (_email_of(r) or "").casefold() == email.casefold()]
     if add:
@@ -417,5 +499,5 @@ def access_change(vault, cfg, email, add):
             raise Refused(LAST_ONE)
     body = {k: v for k, v in policy.items() if k not in READ_ONLY_FIELDS}
     body["include"] = new_include
-    _call(vault, cfg, "PUT", body, CF_FAILED, reusable=policy.get("reusable") is True)
+    _call(cfg, "PUT", body, CF_FAILED, reusable=policy.get("reusable") is True)
     return True, (ADDED if add else REMOVED).format(email), new_include

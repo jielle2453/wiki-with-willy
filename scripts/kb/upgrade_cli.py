@@ -29,6 +29,18 @@ REPLACED = "好了，{rel} 換成新版了；你改的那份備在這一回合�
 ASK_LINE = ("要問她：{rel} 她改過、新版也改了；保留她的、換成新的、或兩個都看？"
             "她說好了跑 kb upgrade skeleton \"{rel}\" --keep（保留）或 --replace（換新，她的那份備起來）")
 
+OTHERS_HEAD = "其他知識庫："
+OTHER_OK = "- {vault}：已升到 {to}"
+OTHER_EXPORTED = "，日程匯出也更新了"
+OTHER_SKIPPED = "- {vault}：沒收（{why}）"
+PROJECT_OK = "- {project} 另裝的外掛也換成新版"
+USER_OK = "- 整台電腦共用的那份外掛也換成新版"
+USER_FAILED = "- 整台電腦共用的那份外掛沒換成：{why}"
+PROJECT_FAILED = "- {project} 另裝的外掛沒換成：{why}"
+OTHERS_ASK = ("要一起問她：下面這些骨架檔她改過、新版也改了，每個保留她的還是換新（可以全保留、全換新或逐個說）；"
+              "照答案到那個庫的資料夾跑 kb upgrade skeleton \"<檔>\" --keep 或 --replace")
+OTHER_ASK_ITEM = "- {vault}：{rel}"
+
 
 def add_arguments(sub):
     sub.add_argument("--check", action="store_true", help="當場查有沒有新版（連網；什麼都不寫）")
@@ -62,6 +74,30 @@ def _finish_lines(got):
     lines += [f"骨架換成新版：{rel}" for rel in got["skeleton_replaced"]]
     lines += [f"沒轉成：{s['rel']}（{s['why']}）" for s in got["migrate_skipped"]]
     lines += [ASK_LINE.format(rel=rel) for rel in got["skeleton_ask"]]
+    return lines
+
+
+def _others_lines(got):
+    """kb upgrade 換版後一起收尾的其他庫與專案層級安裝（D-580）；都沒有回 []（輸出跟以前一樣）。"""
+    others, projects = got.get("others") or [], got.get("projects") or []
+    if not others and not projects:
+        return []
+    lines = [OTHERS_HEAD]
+    for o in others:
+        if o.get("ok"):
+            lines.append(OTHER_OK.format(vault=o["vault"], to=o.get("to")) + (OTHER_EXPORTED if o.get("exported") else ""))
+        else:
+            lines.append(OTHER_SKIPPED.format(vault=o["vault"], why=o.get("skipped_why")))
+    for p in projects:
+        if p.get("scope") == "user":
+            lines.append(USER_OK if p.get("ok") else USER_FAILED.format(why=p.get("why")))
+        else:
+            where = f"專案 {p['project']}"
+            lines.append(PROJECT_OK.format(project=where) if p.get("ok") else PROJECT_FAILED.format(project=where, why=p.get("why")))
+    asks = [(o["vault"], rel) for o in others if o.get("ok") for rel in o.get("skeleton_ask") or []]
+    if asks:
+        lines.append(OTHERS_ASK)
+        lines += [OTHER_ASK_ITEM.format(vault=v, rel=rel) for v, rel in asks]
     return lines
 
 
@@ -146,5 +182,5 @@ def run(args):
         return 3
     journal_cli.record_program_or_warn(vault, got["sentence"].rstrip("。"), [],
                                        "upgrade --downgrade" if args.downgrade else "upgrade", conversation)
-    _out(as_json, got["sentence"], dict(got, ok=True, message=got["sentence"]))
+    _out(as_json, "\n".join([got["sentence"]] + _others_lines(got)), dict(got, ok=True, message=got["sentence"]))
     return 0

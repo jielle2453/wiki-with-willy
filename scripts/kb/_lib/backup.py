@@ -474,6 +474,11 @@ def snapshot(vault, reason, rotate=True, protect=()):
         raise ValueError(f"快照的原因只收 restore、upgrade：{reason}")
     folder = Path(vault) / SNAPSHOT_REL
     folder.mkdir(parents=True, exist_ok=True)
+    for t in stale_tmps(vault):  # 上次拍到一半被殺留下的（D-580 裁定 10）；呼叫端拿著鎖，沒有別人在寫
+        try:
+            t.unlink()
+        except OSError:
+            pass
     now = datetime.now()
     base = f"快照 {now:%Y-%m-%d %H%M}（{REASON_TEXT[reason]}）"
     taken = {p.name for p in folder.iterdir()}
@@ -498,6 +503,12 @@ def rotate_snapshots(vault, protect=()):
             p.unlink()
         except OSError:
             pass
+
+
+def stale_tmps(vault):
+    """快照夾裡沒寫完的 *.zip.tmp（拍到一半被殺留下的）。"""
+    folder = Path(vault) / SNAPSHOT_REL
+    return sorted(folder.glob("*.zip.tmp")) if folder.is_dir() else []
 
 
 def snapshots(vault):

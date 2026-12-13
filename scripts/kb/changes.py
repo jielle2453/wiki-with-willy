@@ -5,7 +5,7 @@
 --moved 只列搬動（整夾搬算一件，cards.moved_changes），--json 時印 {moved, incomplete}（放寬丙 5-2）。
 清冊讀不到第一行「清冊讀不到：<原因>」exit 3；找不到知識庫 exit 3。
 背景比對（D-536）：比完寫清單 .system/local/changes.json（changes_list；--quick 沒比完不寫）。--background 是電腦排程跑的：
-全比、不設時間上限、另算製作中、卡的最新修改時間與手改過的卡（card_base.edits，補基準）；不印、任何例外寫 hook-errors.log（source scan）、exit 0；另一個在跑就結束。
+全比、不設時間上限、另算製作中、卡的最新修改時間與手改過的卡（card_base.edits，補基準），最後接了 Google 的庫把清單寫回日程（D-582）；不印、任何例外寫 hook-errors.log（source scan）、exit 0；另一個在跑就結束。
 """
 import argparse
 import json
@@ -176,12 +176,22 @@ def _background(args):
             if watch is not None:
                 watch.stop()
             changes_list.release(vault)
+            _google(vault)
     except Exception as e:  # noqa: BLE001  背景跑的，沒人看得到輸出
         ledger.log_error(vault, f"背景比對沒跑完：{type(e).__name__}: {str(e)[:200]}", source="scan")
     finally:
         if slot is not None:
             changes_list.release_slot(slot)
     return 0
+
+
+def _google(vault):
+    """接了 Google 的庫：每輪最後把清單寫回日程（D-582）；沒設什麼都不讀。錯誤只記 log、不擋比對。"""
+    try:
+        from kb._lib import google_pull
+        google_pull.pull(vault)
+    except Exception as e:  # noqa: BLE001
+        ledger.log_error(vault, f"Google 回寫沒跑完：{type(e).__name__}: {str(e)[:200]}", source="scan")
 
 
 def _save(vault, report, seconds):

@@ -316,6 +316,31 @@ def set_agenda_export_dir(vault, path):
         _save(vault, p, data)
 
 
+def google_dir(vault):
+    """這台放 Google 清單的資料夾（D-582）；沒設回 None。"""
+    return _text_of(vault, "google_dir")
+
+
+def google_key(vault):
+    """這個庫在 Google 清單裡的代號（D-582）；沒設回 None。"""
+    return _text_of(vault, "google_key")
+
+
+def set_google(vault, folder, key):
+    """兩個一起設；folder 空＝兩個都拿掉。"""
+    p = _path(vault)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(p):
+        data = _load(vault)
+        machine = _machine(data, create=True)
+        if folder:
+            machine["google_dir"], machine["google_key"] = str(folder), str(key)
+        else:
+            machine.pop("google_dir", None)
+            machine.pop("google_key", None)
+        _save(vault, p, data)
+
+
 def source_paths(vault):
     """這台各來源的實際位置 {來源 id: 路徑}（第 2 份才寫，這份只讀）。"""
     machine = _machine(_load(vault))

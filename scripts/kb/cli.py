@@ -48,6 +48,7 @@ COMMANDS = {
     "unlock": ("kb.unlock", "密碼：save 存進這台電腦的憑證管理員，get 取出，forget 忘掉，list 列名字，"
                             "authorize 這一種的 PDF 用這組開，revoke 不再自動開"),
     "agenda": ("kb.agenda_cli", "日程：add 加一條，edit 改，done／cancel／reopen 改狀態，recheck 原檔新版看過了，list 列出，render 重寫日程.md，export 把日程放到指定資料夾"),
+    "google": ("kb.google_cli", "Google 回寫：set 設清單資料夾與這個庫的代號，off 不再讀，status 看設定與上次結果，pull 現在讀一次"),
     "asks": ("kb.asks_cli", "要問客戶的事：列出跟這一句有關的與有時間性的（--about 名稱、--all 全部），其餘報件數；set-aside 先放著"),
     "lookup": ("kb.lookup_cli", "查一個實體：只讀，一次給齊綜合卡、檔案卡、口述、裁示、推算、日程與還沒整理的份數"),
     "finding": ("kb.finding_cli", "推算：add 記一筆（--replaces 改舊的），list 列出"),

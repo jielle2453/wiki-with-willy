@@ -783,8 +783,121 @@ def upgrade(vault):
             _clear_pending(vault)
             raise backup.Refused(NOT_YET)
     _clear_verify_failed(vault, latest)
+    others = finish_others(vault, identity, latest, seconds)
     return {"sentence": SUCCESS.format(version=latest), "kind": k, "to": latest,
-            "snapshot": snapshot.name if snapshot else None}
+            "snapshot": snapshot.name if snapshot else None,
+            "others": others["vaults"], "projects": others["projects"]}
+
+
+# ---------- 換完程式後收尾這台其他的庫（D-580） ----------
+
+OTHER_GONE = "找不到這個資料夾"
+OTHER_BUSY = "這個庫正在忙，下次開它會收"
+OTHER_NO_KB = "找不到新版的程式"
+FINISH_BY_ENV = "WIKI_WITH_WILLY_FINISH_BY"  # 其他庫的 --finish 子行程帶 others，history 的 by 記 others
+OTHER_SLOW = "這個庫收尾太久，下次開它會接著做"
+USER_SCOPE = "整台電腦共用的那份"
+BUSY_SENTENCES = (backup.BUSY, "等不到鎖，沒有寫入")
+
+
+def _run_kb(root, vault, args, seconds):
+    """用新版 root 的 kb.py 在 vault 跑一個子命令，回 (結束碼, 輸出)。CLAUDE_PLUGIN_ROOT 指新版。"""
+    env_ = dict(os.environ, CLAUDE_PLUGIN_ROOT=str(root), PYTHONIOENCODING="utf-8")
+    env_.pop(FINISH_BY_ENV, None)
+    if "--finish" in args:
+        env_[FINISH_BY_ENV] = "others"
+    return _call([sys.executable, str(Path(root) / "scripts" / "kb.py"), *args], seconds, env=env_, cwd=str(vault))
+
+
+def _json_tail(out):
+    for ln in reversed(str(out).splitlines()):
+        ln = ln.strip()
+        if ln.startswith("{"):
+            try:
+                return json.loads(ln)
+            except ValueError:
+                return None
+    return None
+
+
+def _finish_one(root, path, seconds):
+    item = {"vault": path, "ok": False}
+    if root is None:
+        return dict(item, skipped_why=OTHER_NO_KB)
+    if not Path(path).is_dir():
+        return dict(item, skipped_why=OTHER_GONE)
+    try:
+        code, out = _run_kb(root, path, ["upgrade", "--finish", "--json"], seconds)
+    except subprocess.TimeoutExpired:
+        return dict(item, skipped_why=OTHER_SLOW)
+    except OSError as e:
+        return dict(item, skipped_why=type(e).__name__)
+    got = _json_tail(out) or {}
+    if code != 0 or not got.get("ok"):
+        msg = got.get("message") or _first_line(out)
+        return dict(item, skipped_why=OTHER_BUSY if msg in BUSY_SENTENCES else msg)
+    item.update(ok=True, to=got.get("to"), skeleton_ask=list(got.get("skeleton_ask") or []), exported=False)
+    if config.get(path, "agenda_export_dir").strip():
+        try:
+            code, out = _run_kb(root, path, ["agenda", "export"], seconds)
+            item["exported"] = code == 0
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    return item
+
+
+def _older_projects(identity, latest):
+    """installed_plugins.json 裡同一個市集、任何範圍、版本比 latest 舊的（不含叫它的這一筆；D-580 裁定 3）。"""
+    out = []
+    for rec in (_read_installed() or {}).get(f"{PLUGIN_NAME}@{identity['market']}") or []:
+        if not isinstance(rec, dict) or rec.get("scope") not in ("user", "project", "local"):
+            continue
+        if rec["scope"] != "user" and not rec.get("projectPath"):
+            continue
+        if rec.get("scope") == identity["scope"] and rec.get("projectPath") == identity.get("project"):
+            continue
+        if kind(rec.get("version"), latest) in ("patch", "minor", "major") and not any(
+                o["scope"] == rec["scope"] and o["project"] == rec.get("projectPath") for o in out):  # 同一範圍同一夾只升一次
+            out.append({"market": identity["market"], "scope": rec["scope"], "project": rec.get("projectPath")})
+    return out
+
+
+def finish_others(vault, identity, latest, seconds):
+    """kb upgrade 換版成功後：清單裡其他還在的庫用新版 kb 跑 --finish（各自快照、各自鎖），有設匯出的重寫匯出；
+    再把專案層級另裝的舊版換成新版。收尾不了的不擋，都寫在結果裡。回 {"vaults": [...], "projects": [...]}。"""
+    from kb._lib import ledger, vaults
+    try:
+        vaults.seed()  # 清單還沒從排程補過才補（開場不查排程，D-580 裁定 14）
+        paths_ = vaults.others(vault)
+    except Exception as e:  # noqa: BLE001
+        ledger.log_error(vault, f"讀知識庫清單出錯：{type(e).__name__}: {e}", source="upgrade")
+        paths_ = []
+    root = _installed_root(identity) if paths_ else None
+    others_seconds = config.get(vault, "upgrade_others_seconds")
+    done = []
+    for p in paths_:
+        try:
+            done.append(_finish_one(root, p, others_seconds))
+        except Exception as e:  # noqa: BLE001  程式已經換好：一個庫出錯不能讓整個升級變失敗
+            ledger.log_error(vault, f"收尾 {p} 出錯：{type(e).__name__}: {e}", source="upgrade")
+            done.append({"vault": p, "ok": False, "skipped_why": type(e).__name__})
+    projects = []
+    try:
+        older = _older_projects(identity, latest)
+    except Exception as e:  # noqa: BLE001
+        ledger.log_error(vault, f"找專案層級的安裝出錯：{type(e).__name__}: {e}", source="upgrade")
+        older = []
+    for ident in older:
+        name = ident["project"] if ident["scope"] != "user" else USER_SCOPE
+        try:
+            if ident["scope"] != "user" and not os.path.isdir(ident["project"]):
+                raise UpdateError(OTHER_GONE)
+            run_update(ident, seconds)
+            got = installed_version(ident)
+            projects.append({"project": name, "scope": ident["scope"], "ok": got == latest, **({} if got == latest else {"why": NOT_YET})})
+        except UpdateError as e:
+            projects.append({"project": name, "scope": ident["scope"], "ok": False, "why": str(e)})
+    return {"vaults": done, "projects": projects}
 
 
 def downgrade(vault, conversation=False):
@@ -962,6 +1075,8 @@ def finish(vault, turn_id):
                           migrate_notes=(mig.get("notes") or []) + old_area,
                           skeleton_created=created, skeleton_replaced=sk["replaced"], skeleton_ask=sk["ask"])
         result["snapshot"] = snapshot if k != "patch" else None
+        if os.environ.get(FINISH_BY_ENV) == "others":
+            by = "others"  # 別的庫的 kb upgrade 帶著收（D-580 裁定 11）
         hist["current"], hist["pending"] = plugin, None
         hist["history"].append({"from": cur, "to": plugin, "date": _today(), "kind": k,
                                 "snapshot": result["snapshot"], "by": by})
@@ -1109,6 +1224,12 @@ def opening(vault):
     沒有 upgrade-history.json 就記成現在版本、不印換版那行（第一次跑這版的既有知識庫）；壞檔丟 ValueError（那行不印、寫 log）。
     優先序：換了版要 --finish > 升級記了卻還沒換成 > 有她可以拿的大升級 > 清單被指回舊版（撤回）。"""
     plugin = plugin_version()
+    try:
+        from kb._lib import vaults
+        vaults.touch(vault)
+    except Exception as e:  # noqa: BLE001  清單寫不了不擋開場（D-580）
+        from kb._lib import ledger
+        ledger.log_error(vault, f"更新知識庫清單出錯：{type(e).__name__}: {e}", source="upgrade")
     hist = ensure_history(vault)
     finish_needed = hist["current"] != plugin
     chk = env.update_check(vault)

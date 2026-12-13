@@ -124,8 +124,10 @@ def plan(vault, now=None):
         earliest = {"time": first[0].strftime("%Y-%m-%dT%H:%M:%S") if first[0] != datetime.min else None,
                     "prompt_head": str(first[2].get("prompt_head", ""))}
     snaps = backup.snapshots(vault)[config.get(vault, "snapshots_keep"):]
-    freed = sum(_size(d) for d in doomed) + sum(p.stat().st_size for p in snaps if p.exists())
-    return {"turns": doomed, "snapshots": snaps, "earliest": earliest, "freed_bytes": freed}
+    tmps = backup.stale_tmps(vault)  # 拍到一半的快照殘檔也清（D-580 裁定 10）
+    freed = (sum(_size(d) for d in doomed) + sum(p.stat().st_size for p in snaps if p.exists())
+             + sum(p.stat().st_size for p in tmps if p.exists()))
+    return {"turns": doomed, "snapshots": snaps, "tmps": tmps, "earliest": earliest, "freed_bytes": freed}
 
 
 def _result(got):
@@ -155,6 +157,11 @@ def run(vault, check=False):
             try:
                 p.unlink()
                 done_snaps.append(p)
+            except OSError:
+                pass
+        for p in got["tmps"]:
+            try:
+                p.unlink()
             except OSError:
                 pass
         return _result(dict(got, turns=done_turns, snapshots=done_snaps))

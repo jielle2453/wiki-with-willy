@@ -125,6 +125,8 @@
   "_why_update_fetch_seconds": "抓清單與名單各等幾秒（D-072、D-219）：超過就當連不上、只記錯誤不出聲；背景查新版與 kb upgrade --check 共用",
   "update_run_seconds": 60,
   "_why_update_run_seconds": "叫內建 Claude Code 跑 plugin update 最多等幾秒（D-215）：B-409 spike 實測 2～3.5 秒，60 秒留給慢網路與防毒掃描，超過殺掉整棵行程樹",
+  "upgrade_others_seconds": 600,
+  "_why_upgrade_others_seconds": "kb upgrade 換版後收尾這台其他知識庫，每個庫的收尾（--finish 的遷移、快照）、匯出各自最多等幾秒、不合計（D-580 裁定 1、7）：大庫遷移加快照要比換版久，超過殺掉，下次開那個庫開場接著做",
   "update_note_max": 40,
   "_why_update_note_max": "開場「有新版 X：一句話」的一句話最多幾字（D-060、B-060）：整段開場在常駐預算裡，超過截掉；完整的一句話升級後由 --finish 從 CHANGELOG 讀給客戶",
   "update_verify_seconds": 90,

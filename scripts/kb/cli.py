@@ -82,7 +82,44 @@ COMMANDS = {
 }
 
 
-def build_parser():
+MAIN_VALUE_FLAGS = ("--turn", "--agent", "--session", "--via")  # 主 parser 自己帶值的旗標
+
+
+class _NeedFull(Exception):
+    """只載一個的 parser 走到沒載的子命令：改用全載的重新解析（parse）。"""
+
+
+def _need_full(*_a, **_k):
+    raise _NeedFull
+
+
+def command_of(argv):
+    """從參數看出子命令（#108）：跳過主 parser 自己的旗標（帶值的連值一起）後第一個不是 - 開頭的字；
+    不在 COMMANDS、看不出來回 None（全載）。"""
+    skip = False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a in MAIN_VALUE_FLAGS:
+            skip = True
+        elif not a.startswith("-"):
+            return a if a in COMMANDS else None
+    return None
+
+
+def parse(argv):
+    """只載要跑的那個子命令來解析；認錯子命令（argparse 走到別的子命令）退回全載，結果、訊息跟全載一樣。"""
+    only = command_of(argv)
+    if only is not None:
+        try:
+            return build_parser(only=only).parse_args(argv)
+        except _NeedFull:
+            pass
+    return build_parser().parse_args(argv)
+
+
+def build_parser(only=None):
+    """only 給了只載入那個子命令的模組，其他子命令只有名稱與說明（解析到它丟 _NeedFull，用 parse 才會退回全載）；沒給全載。"""
     parser = argparse.ArgumentParser(
         prog="kb.py",
         description="wiki-with-willy 的唯一指令入口。",
@@ -96,6 +133,9 @@ def build_parser():
     subparsers = parser.add_subparsers(dest="command", metavar="<子命令>", required=True)
     for name, (module_name, doc) in COMMANDS.items():
         sub = subparsers.add_parser(name, help=doc, description=doc)
+        if only is not None and name != only:
+            sub.parse_known_args = _need_full
+            continue
         module = importlib.import_module(module_name)
         if hasattr(module, "add_arguments"):
             module.add_arguments(sub)
@@ -129,7 +169,7 @@ def main(argv=None):
         # 不建整個 parser（那會先 import 每個子命令模組）：某個模組 import 壞了，自我檢查也要回 step import（換版前先驗新版 裁定 1）
         from kb import selftest_cli
         return selftest_cli.run(argparse.Namespace(json=bool(raw[1:])))
-    args = build_parser().parse_args(argv)
+    args = parse(raw)
     if args.session is not None:
         from kb._lib import turn
         turn.SESSION = args.session

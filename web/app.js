@@ -1648,9 +1648,20 @@
     var tagAdd = keep ? keep.tagAdd.slice() : [];
     var tagDrop = keep ? keep.tagDrop.slice() : [];
     var tagWrap = h("span", { cls: "detail-picks" });
+    var tagHintBox = h("span", { cls: "tag-hint-wrap" });  // 放在已有標籤上方：加、拿標籤時建議不會被往下推（#109 第二輪修）
+    var hintBase = arr(it.tags).slice();  // 建議照打開時的標籤算一次，加了、拿了都不移位（#109 修正輪）
+    var addTag = function (t) {
+      var i = tagDrop.indexOf(t);
+      if (i >= 0) tagDrop.splice(i, 1);
+      else if (arr(it.tags).indexOf(t) < 0 && tagAdd.indexOf(t) < 0) tagAdd.push(t);
+      drawTags();
+    };
     var drawTags = function () {
       tagWrap.textContent = "";
-      arr(it.tags).filter(function (t) { return tagDrop.indexOf(t) < 0; }).concat(tagAdd).forEach(function (t) {
+      var has = arr(it.tags).filter(function (t) { return tagDrop.indexOf(t) < 0; }).concat(tagAdd);
+      tagHintBox.textContent = "";
+      tagHintBox.appendChild(tagHints(it.v || state.itemV[it.id] || state.v, hintBase, has, addTag));  // 點現有的：跟打字加的一樣，按「存」才送（#109）
+      has.forEach(function (t) {
         tagWrap.appendChild(h("span", { cls: "tag" }, [icon("tag"), h("span", { text: t }), iconButton("x", "拿掉標籤 " + t, function () {
           var i = tagAdd.indexOf(t);
           if (i >= 0) tagAdd.splice(i, 1);
@@ -1667,13 +1678,10 @@
       ev.preventDefault();
       var t = tagIn.value.trim().replace(/^#/, "");
       if (!t) return;
-      var i = tagDrop.indexOf(t);
-      if (i >= 0) tagDrop.splice(i, 1);
-      else if (arr(it.tags).indexOf(t) < 0 && tagAdd.indexOf(t) < 0) tagAdd.push(t);
       tagIn.value = "";
-      drawTags();
+      addTag(t);
     });
-    box.appendChild(field("標籤", [tagWrap, tagIn]));
+    box.appendChild(field("標籤", [tagHintBox, tagWrap, tagIn]));
     var note = h("textarea", { cls: "input grow", attrs: { rows: 3, maxlength: 1000, "aria-label": "註記" } });
     note.value = cur.note;
     box.appendChild(field("註記", [note]));
@@ -1855,6 +1863,17 @@
       var kind = h("select", { cls: "input", attrs: { "aria-label": "種類" } }, ADD_KINDS.map(function (k) { return h("option", { text: k, attrs: { value: k } }); }));
       var tags = h("input", { cls: "input", attrs: { type: "text", maxlength: 100, placeholder: "標籤（逗號分開）", "aria-label": "標籤" } });
       var err = h("p", { cls: "form-err", attrs: { role: "alert", hidden: true } });
+      var typedTags = function () { return tags.value.split(/[,，、]/).map(function (t) { return t.trim().replace(/^#/, ""); }).filter(Boolean); };
+      var tagHintBox = h("span", { cls: "tag-hint-wrap" });
+      var drawHints = function () {  // 那個庫用過、還沒打進欄位的；點了接在欄位後面，送出時跟打字的一起送（#109）
+        tagHintBox.textContent = "";
+        tagHintBox.appendChild(tagHints(whereV(), [], typedTags(), function (t) {
+          var next = typedTags().concat(t).join("、");
+          if (next.length <= 100) tags.value = next;  // 欄位上限 100 字：放不下就不加
+          drawHints();
+        }));
+      };
+      tags.addEventListener("input", drawHints);
       var owners = h("span", { cls: "detail-picks add-owners" });
       var say = function (t) {
         err.textContent = t || "";
@@ -1904,7 +1923,7 @@
         if (time.value) body.time = time.value;
         var who = Array.prototype.slice.call(owners.querySelectorAll("input:checked")).map(function (b) { return b.value; });
         if (who.length) body.owner = who;
-        var tg = tags.value.split(/[,，、]/).map(function (t) { return t.trim().replace(/^#/, ""); }).filter(Boolean);
+        var tg = typedTags();
         if (tg.length) body.tags = tg;
         if (where) {  // 放哪個庫（題二）：記住上次選的
           body._v = where.value;
@@ -1930,10 +1949,12 @@
           where.appendChild(o);
         });
         where.addEventListener("change", drawOwners);
+        where.addEventListener("change", drawHints);
       }
       drawOwners();
+      drawHints();
       var ok = button("送出", send, "btn primary");
-      var form = h("div", { cls: "form-row add-form" }, [text, kind, date, time, where, owners, tags, ok,
+      var form = h("div", { cls: "form-row add-form" }, [text, kind, date, time, where, owners, tagHintBox, tags, ok,
         button("取消", function () { form.remove(); }, "btn ghost"), err]);
       wrap.appendChild(form);
       text.focus();
@@ -2451,6 +2472,90 @@
     return Object.assign({}, it, { late: late, passed: past && !late, inferred: open && it.source === "inferred" });
   }
 
+  // ---------- 日程的標籤篩選（#109，B-802）：清單、月曆、看板共用 state.agendaTags；只留在這次開著的頁面，不存 ----------
+
+  /** 這些日程用過的標籤，照字排。 */
+  function agendaTags(items) {
+    var seen = [];
+    items.forEach(function (it) { arr(it.tags).forEach(function (t) { if (seen.indexOf(t) < 0) seen.push(t); }); });
+    return seen.sort();
+  }
+
+  /** 選幾個就要都有；沒選回原來那份。 */
+  function tagFilter(items, tags) {
+    if (!tags.length) return items;
+    return items.filter(function (it) { return tags.every(function (t) { return arr(it.tags).indexOf(t) >= 0; }); });
+  }
+
+  /** 選著的標籤整頁都沒有了就拿掉（原地改），不會卡在 0 件。 */
+  function pruneTags(sel, items) {
+    var have = agendaTags(items);
+    for (var i = sel.length - 1; i >= 0; i--) if (have.indexOf(sel[i]) < 0) sel.splice(i, 1);
+    return sel;
+  }
+
+  /** 可以點的現有標籤：那個庫（v 沒給看全部）用過、has 裡還沒有的；用得多的在前、一樣多照字排，最多 10 個。 */
+  function tagSuggest(items, v, has) {
+    var n = {};
+    items.forEach(function (it) {
+      if (v && it.v !== v) return;
+      arr(it.tags).forEach(function (t) { if (has.indexOf(t) < 0) n[t] = (n[t] || 0) + 1; });
+    });
+    return Object.keys(n).sort(function (a, b) { return n[b] - n[a] || (a < b ? -1 : a > b ? 1 : 0); }).slice(0, 10);
+  }
+
+  /** 建議那排：照打開時就有的（base）算一次，點過的（has 裡的）留在原位標成已加，其他不移位（#109 修正輪發現 #1）。 */
+  function hintList(items, v, base, has) {
+    return tagSuggest(items, v, base).map(function (t) { return { t: t, on: has.indexOf(t) >= 0 }; });
+  }
+
+  /** 「沒人負責 N 件」的 N：按下去列得出的件數（ids 是沒人負責的、items 已照標籤篩過，只算沒做完的；#109 修正輪發現 #2）。 */
+  function unassignedCount(ids, items) {
+    return items.filter(function (it) { return (it.status || "open") === "open" && ids.indexOf(it.id) >= 0; }).length;
+  }
+
+  /** 標籤鈕（清單、月曆的那一排與看板的篩選列共用）：點了選或取消，用手上那份重畫、不重抓。 */
+  function tagPicks(tags) {
+    var sel = state.agendaTags || (state.agendaTags = []);
+    return tags.map(function (t) {
+      var on = sel.indexOf(t) >= 0;
+      return h("button", { cls: "board-pick" + (on ? " on" : ""), attrs: { type: "button", "aria-pressed": on ? "true" : "false" },
+        on: { click: function () {
+          var i = sel.indexOf(t);
+          if (i >= 0) sel.splice(i, 1);
+          else sel.push(t);
+          renderAgenda(true, agendaHave());
+        } } }, [h("span", { text: t })]);
+    });
+  }
+
+  function tagBar(tags) {
+    if (!tags.length) return null;
+    return h("div", { cls: "tag-filter", attrs: { role: "group", "aria-label": "用標籤篩" } }, [icon("tag")].concat(tagPicks(tags)));
+  }
+
+  function tagEmpty() {
+    var box = emptyState("tag", "沒有帶這些標籤的日程");
+    box.appendChild(button("清掉篩選", function () {
+      state.agendaTags = [];
+      renderAgenda(true, agendaHave());
+    }, "btn"));
+    return box;
+  }
+
+  /** 「加標籤」下面的現有標籤：點了交給 onPick；日程還沒抓過、沒有可點的就藏起來。 */
+  function tagHints(v, base, has, onPick) {
+    var items = state.agendaFull ? arr(state.agendaFull.items) : [];
+    var box = h("span", { cls: "tag-hints" }, hintList(items, v, base, has).map(function (x) {
+      if (x.on) return h("button", { cls: "tag-hint on", attrs: { type: "button", disabled: true, "aria-label": "已加 " + x.t, title: "已加" } },
+        [icon("check"), h("span", { text: x.t })]);  // 點過的不能再點，留在原位
+      return h("button", { cls: "tag-hint", attrs: { type: "button", "aria-label": "加標籤 " + x.t }, on: { click: function () { onPick(x.t); } } },
+        [icon("plus"), h("span", { text: x.t })]);
+    }));
+    box.hidden = !box.firstChild;
+    return box;
+  }
+
   function renderAgenda(quiet, pre) {  // pre：剛抓好的，切換鈕不同只是重畫時沿用，不再抓一次（#105 裁定 9）
     var saved = lsGet(AGENDA_KEY);
     var multi = !!state.agendaMulti;  // 單人庫沒有看板（D-576）；記在 agendaMulti（agendaFull 存檔後會清掉），第一次載入前照上次選的
@@ -2486,21 +2591,25 @@
       if (multi !== state.agendaMulti || mode === "board" && !state.agendaMulti) return renderAgenda(false, rs);  // 多人與否跟上次畫的不同：切換鈕重畫
       if (!arr(a.data.unassigned).length) state.agendaOnlyUnassigned = false;  // 都有負責人了：不再只看沒人負責的
       var items = arr(a.data.items).map(function (it) { return agendaItem(it, today); });
+      var sel = pruneTags(state.agendaTags || (state.agendaTags = []), items);
+      var shown = tagFilter(items, sel);
       body.textContent = "";
       var bad = badBar(m.bad, m.busy);
       if (bad) body.appendChild(bad);
+      var tb = mode === "board" ? null : tagBar(agendaTags(items));  // 看板的標籤鈕在它自己的篩選列裡（同一份選擇）
+      if (tb) body.appendChild(tb);
       var only = !!(state.agendaOnlyUnassigned && arr(a.data.members).length);
       var bar = unassignedBar(a.data, function () {  // 不改使用者選的檢視（D-577 第 4 點）：月曆暫時列清單、看板只留那欄，再按一次恢復
         state.agendaOnlyUnassigned = !only;
         renderAgenda(true);
-      }, only);
+      }, only, sel.length ? unassignedCount(arr(a.data.unassigned), shown) : null);
       if (bar) body.appendChild(bar);
       if (mode === "board") {
         drawBoard(body, items, a.data, today, only);
         fillTypes(body);
       }
-      else if (mode === "month" && !only) drawMonth(body, items, today);
-      else drawAgendaList(body, items, today, only ? arr(a.data.unassigned) : null);
+      else if (mode === "month" && !only) drawMonth(body, shown, today, !!sel.length);
+      else drawAgendaList(body, shown, today, only ? arr(a.data.unassigned) : null, !!sel.length);
     }).catch(function (e) {
       body.textContent = "";
       body.appendChild(emptyState("cloud-off", e && e.message ? e.message : "連不上主機"));
@@ -2511,7 +2620,7 @@
     return String(a.date || "9").localeCompare(String(b.date || "9")) || String(a.time || "").localeCompare(String(b.time || ""));
   }
 
-  function drawAgendaList(body, items, today, only) {
+  function drawAgendaList(body, items, today, only, filtered) {
     var open = items.filter(function (it) { return (it.status || "open") === "open" && (!only || only.indexOf(it.id) >= 0); }).sort(byDate);
     var weekEnd = addDays(today, 6);
     var groups = [
@@ -2532,9 +2641,8 @@
       body.appendChild(h("section", { cls: "section" }, [sectionHead(g[0], g[1], g[3].length, null, g[2]),
         h("div", { cls: "box" }, [h("div", { cls: "todo-list" }, g[3].map(function (it) { return todoRow(it, ctx, queued); }))])]));
     });
-    if (!any) body.appendChild(emptyState("circle-check", "沒有要做的事", true));
-    if (only) return;  // 只看沒人負責的：不列做完的
-    var done = items.filter(function (it) { return (it.status || "open") !== "open"; }).sort(byDate).reverse();
+    var done = only ? [] : items.filter(function (it) { return (it.status || "open") !== "open"; }).sort(byDate).reverse();  // 只看沒人負責的：不列做完的
+    if (!any) body.appendChild(filtered && !done.length ? tagEmpty() : emptyState("circle-check", "沒有要做的事", true));
     if (done.length) {
       body.appendChild(h("details", { cls: "section fold" }, [h("summary", {}, [icon("circle-check"), h("span", { text: "做完的、取消的" }),
         h("span", { cls: "count", text: String(done.length) }), icon("chevron-down")]), h("div", { cls: "box" }, done.map(doneRow))]));
@@ -2604,7 +2712,7 @@
       chip("repeat", repeatText(it.repeat), "bit", "重複")]), it);
   }
 
-  function drawMonth(body, items, today) {
+  function drawMonth(body, items, today, filtered) {
     var open = items.filter(function (it) { return (it.status || "open") === "open" && it.date; });
     var ym = state.agendaMonth || today.slice(0, 7);
     var y = +ym.slice(0, 4);
@@ -2652,6 +2760,10 @@
       })(ym + "-" + pad(d));
     }
     body.appendChild(h("div", { cls: "cal box" }, [nav, grid]));
+    if (filtered && !open.length) {  // 篩到沒有排日期的開著的事：月曆照畫（翻月還在），下面說一句、給清掉鈕
+      body.appendChild(tagEmpty());
+      return;
+    }
     if (!pick) return;
     var dayItems = byDay[pick] || [];
     var ctx = { today: today };
@@ -2666,13 +2778,12 @@
   var BOARD_CAP = 8;
 
   /** 「沒人負責 N 件」一行（多人庫才有；N 是 kb agenda list --unassigned 的件數，跟 AI 同一個算法）。 */
-  function unassignedBar(data, onClick, on) {
+  function unassignedBar(data, onClick, on, n) {  // n：照標籤篩過的件數；沒給就是全部（#109 修正輪發現 #2）
     if (!arr(data.members).length) return null;
-    var n = arr(data.unassigned).length;
-    if (!n) return h("div", { cls: "unassigned-bar ok" }, [icon("circle-check"), h("span", { text: "全部都有負責人" })]);
+    if (!arr(data.unassigned).length) return h("div", { cls: "unassigned-bar ok" }, [icon("circle-check"), h("span", { text: "全部都有負責人" })]);
     return h("button", { cls: "unassigned-bar" + (on ? " on" : ""), attrs: { type: "button", "aria-pressed": on ? "true" : "false",
       title: on ? "再按一次看全部" : "只看沒人負責的" }, on: { click: onClick } },
-    [icon("user"), h("span", { text: "沒人負責 " + n + " 件" }), on ? icon("x") : null]);
+    [icon("user"), h("span", { text: "沒人負責 " + (n == null ? arr(data.unassigned).length : n) + " 件" }), on ? icon("x") : null]);
   }
 
   /** 負責人換人的說法：空的寫「沒有負責人」。 */
@@ -2830,7 +2941,7 @@
 
   /** 看板頂端：含已完成、標籤與實體篩選（多選，都要有）。 */
   function boardFilters(items) {
-    var f = state.boardFilter || (state.boardFilter = { done: false, tags: [], ents: [] });
+    var f = state.boardFilter || (state.boardFilter = { done: false, ents: [] });
     var uniq = function (key) {
       var seen = [];
       items.forEach(function (it) { arr(it[key]).forEach(function (x) { if (seen.indexOf(x) < 0) seen.push(x); }); });
@@ -2853,11 +2964,11 @@
       f.done = done.checked;
       renderAgenda(true);
     });
-    var tags = uniq("tags");
+    var tags = agendaTags(items);
     var ents = uniq("entities");
     var types = state.entityTypes || {};
     return h("div", { cls: "board-filters" }, [h("label", { cls: "board-done" }, [done, h("span", { text: "含已完成" })]),
-      tags.length ? h("span", { cls: "board-group" }, [icon("tag")].concat(tags.map(function (t) { return pick(f.tags, t, [h("span", { text: t })]); }))) : null,
+      tags.length ? h("span", { cls: "board-group" }, [icon("tag")].concat(tagPicks(tags))) : null,  // 標籤的選擇三個檢視共用（#109）
       ents.length ? h("span", { cls: "board-group" }, [icon("folder")].concat(ents.map(function (n) {  // 實體不是人：不放頭像，放型別小字（D-577 第 3 點）
         var type = types[n];
         var b = pick(f.ents, n, [type ? h("span", { cls: "board-type", text: type }) : null, h("span", { text: n })]);
@@ -2882,13 +2993,14 @@
 
   function drawBoard(body, items, data, today, only) {
     var members = arr(data.members);
-    var f = state.boardFilter || (state.boardFilter = { done: false, tags: [], ents: [] });
+    var f = state.boardFilter || (state.boardFilter = { done: false, ents: [] });
+    var sel = state.agendaTags || [];
     var expand = state.boardExpand || (state.boardExpand = {});
     body.appendChild(boardFilters(items));
     var openAll = items.filter(function (it) { return (it.status || "open") === "open"; });
     var shown = items.filter(function (it) {
       var st = it.status || "open";
-      return (st === "open" || f.done && st === "done") && f.tags.every(function (t) { return arr(it.tags).indexOf(t) >= 0; })
+      return (st === "open" || f.done && st === "done") && sel.every(function (t) { return arr(it.tags).indexOf(t) >= 0; })
         && f.ents.every(function (n) { return arr(it.entities).indexOf(n) >= 0; });
     });
     var order = function (a, b) {

@@ -3340,6 +3340,66 @@ details summary {
   font-size: var(--fs-aux);
 }
 
+/* 日程的標籤篩選（#109）：清單、月曆最上面一排；窄螢幕換行，不撐寬版面 */
+.tag-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+  min-width: 0;
+  margin-bottom: var(--s4);
+  font-size: var(--fs-aux);
+}
+
+.tag-filter .board-pick,
+.tag-hint {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* 「加標籤」下面可以點的現有標籤 */
+.tag-hint-wrap {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.tag-hints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+}
+
+.tag-hints[hidden] {
+  display: none;
+}
+
+.tag-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px var(--s2);
+  border: 1px dashed var(--gray-2);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--gray-4);
+  font-size: var(--fs-small);
+  cursor: pointer;
+}
+
+.tag-hint:hover {
+  border-color: var(--fg);
+  color: var(--fg);
+}
+
+.tag-hint.on,
+.tag-hint.on:hover {
+  border-style: solid;
+  border-color: var(--gray-2);
+  color: var(--gray-4);
+  opacity: .6;
+  cursor: default;
+}
+
 .board-done,
 .board-group {
   display: inline-flex;

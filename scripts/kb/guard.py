@@ -3769,7 +3769,7 @@ def _secret_action_one(command, tool, vault, cwd=None):
     sink = io.StringIO()
     try:
         with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-            args = cli.build_parser().parse_args(argv)
+            args = cli.parse(argv)  # 只載那個子命令；認錯時自己退回全載，結果一樣（#108）
     except SystemExit:
         if tool == "Bash" or any(a in ("-h", "--help") for a in argv):
             return None  # --help 只印說明；Bash 傳參數跟這裡拆的一樣，拆不過的 kb 也拆不過，什麼都不做

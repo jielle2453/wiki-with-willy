@@ -129,6 +129,6 @@
 
 ## 接 Google（日程寫回）
 
-服務人員說「這個庫接 Google」「Google 改的要寫回來」：問清單放在哪個資料夾（雲端硬碟同步到這台的位置）與這個庫在同步程式裡的代號，`kb google set --dir "<夾>" --key <代號>`，成功句照念；每台電腦各設一次。之後背景比對每輪順手寫回，不用另外跑；要馬上讀一次：`kb google pull`。「接了沒」「Google 寫回到哪了」：`kb google status`；「不要再讀 Google」：`kb google off`。
+服務人員說「這個庫接 Google」「Google 改的要寫回來」：問清單放在哪個資料夾（雲端硬碟同步到這台的位置）與這個庫在同步程式裡的代號，`kb google set --dir "<夾>" --key <代號>`，成功句照念；每台電腦各設一次。之後背景比對每輪順手寫回，不用另外跑；要馬上讀一次：`kb google pull`。「接了沒」「Google 寫回到哪了」：`kb google status`；「不要再讀 Google」：`kb google off`。多人庫要讓同事在 Google 日曆新增的事件收進來就有負責人（負責人＝建立的人）：`kb google who set <信箱> <成員名字>`，整個庫設一次、全隊共用；`kb google who` 列出、`kb google who remove <信箱>` 拿掉；`kb google status` 列出「還沒對到負責人的信箱」時問她那是誰再設，已經收進來的用 `kb agenda edit <編號> --owner <名字>` 補。
 - 在 Google 刪掉的不會直接取消：待處理多一件「…在 Google 〇〇被刪掉了…」，她說「取消」「留著」照那件的結果做（`kb asks` 有指令）。
 - `找不到這個資料夾` 照念，請她給雲端硬碟裡那個夾的完整路徑；`這個庫還沒接 Google` 照念。

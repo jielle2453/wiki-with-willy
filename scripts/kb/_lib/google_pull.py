@@ -6,6 +6,8 @@
 拒絕回報 google-回寫結果-<代號>.json（7 天內拒絕的 [{key, why, at}]）給同步程式改回 willy 的版本。
 第一次 pull（還沒有帳本）把舊帳本（預設 ~/.willy-google/打勾已寫.json）裡這個代號的那幾筆搬過來。
 沒設 google 的庫什麼都不讀、不寫（驗收 9）。
+日曆新增的事件帶負責人（D-589，#107）：建立者信箱查對照表 .system/google-who.json（跟著庫走、進 git，全隊同一份；kb google who 設），
+對到成員就加 --owner；沒對到照舊加進來，結果多一句「負責人沒對到：<信箱>」，kb google status 從帳本近 7 天的結果列出來。
 """
 import contextlib
 import datetime
@@ -14,8 +16,8 @@ import json
 import re
 from pathlib import Path
 
-from kb._lib import env
-from kb._lib.io import write_json_atomic
+from kb._lib import env, people
+from kb._lib.io import FileLock, write_json_atomic
 
 LEDGER_REL = Path(".system") / "local" / "google-pull.json"
 TICKS, NEWS, CHANGES = "google-打勾.json", "google-新增.json", "google-變動.json"
@@ -29,6 +31,12 @@ BROKEN_KEY = "google-pull-ledger-broken"
 EDIT_FLAGS = {"--text", "--date", "--start", "--time", "--owner"}
 KEEP_DAYS = 7
 DELETED_WHY = "在 Google 刪掉了，等你確認"
+WHO_REL = Path(".system") / "google-who.json"  # {"schema": 1, "who": {信箱（小寫）: 成員名字}}
+WHO_BROKEN = f"對照表讀不了（{WHO_REL.as_posix()}），先修好或從 git 還原"
+NO_OWNER = "，負責人沒對到："
+EMAIL = re.compile(r"[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+", re.ASCII)
+_CREATOR = re.compile(r"建立者[^\w@]*(" + EMAIL.pattern + ")", re.ASCII)
+_NO_OWNER = re.compile(re.escape(NO_OWNER) + r"([^\s，]+)")
 DELETED_CHECK = "google-deleted"  # 不用 "google"：帳本壞了那件關掉時不連帶關掉這些（_clear_broken）
 
 
@@ -113,9 +121,79 @@ def _kind(n):
     return "到期" if n.get("date") else "提醒"
 
 
+class WhoBroken(ValueError):
+    """對照表在但讀不了（JSON 壞、合併衝突標記、形狀不對）：不能覆寫，會把別人設的弄丟（裁定 9）。"""
+
+
+def who_strict(vault):
+    """信箱 → 名字的對照表（信箱小寫）；還沒有回 {}，讀不了丟 WhoBroken。"""
+    p = Path(vault) / WHO_REL
+    if not p.exists():
+        return {}
+    try:
+        got = json.loads(p.read_text(encoding="utf-8")).get("who")
+    except (OSError, ValueError, AttributeError) as e:
+        raise WhoBroken(WHO_BROKEN) from e
+    if not isinstance(got, dict):
+        raise WhoBroken(WHO_BROKEN)
+    return {k.lower(): v for k, v in got.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def who(vault):
+    """收新增用：讀不了當沒有表（負責人留空），不讓整輪失敗。"""
+    try:
+        return who_strict(vault)
+    except WhoBroken:
+        return {}
+
+
+def who_change(vault, email, name=None):
+    """設一筆（name 給了）或拿掉一筆；回改完的表，要拿掉的不在表裡回 None；表讀不了丟 WhoBroken、不覆寫。"""
+    p = Path(vault) / WHO_REL
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(p):
+        table = who_strict(vault)
+        if name is None and email.lower() not in table:
+            return None
+        if name is None:
+            del table[email.lower()]
+        else:
+            table[email.lower()] = name
+        write_json_atomic(p, {"schema": SCHEMA, "who": dict(sorted(table.items()))})
+    return table
+
+
+def creator(n):
+    """日曆事件的建立者信箱（小寫）：有 creator 欄用它，沒有從 note 的「建立者 <信箱>」取；Tasks 的、沒寫的回 None。"""
+    if n.get("type") != "event":
+        return None
+    got = n.get("creator")
+    m = EMAIL.search(got) if isinstance(got, str) else None  # 「名字 <信箱>」只取信箱
+    m = m or _CREATOR.search(str(n.get("note") or ""))
+    return m.group(m.lastindex or 0).lower() if m else None
+
+
+def owner_of(vault, email, table=None):
+    """信箱 → 成員正名；不在表裡、對到的名字已不是成員回 None。"""
+    name = (who(vault) if table is None else table).get(email)
+    return people.member_of(vault, name) if name else None
+
+
+def unmatched(vault, done, days=KEEP_DAYS):
+    """帳本近 7 天「負責人沒對到」的信箱裡，現在還對不到的（不另存）。"""
+    since = f"{datetime.datetime.now() - datetime.timedelta(days=days):%Y-%m-%d %H:%M:%S}"
+    table, out = who(vault), []
+    for k, v in done.items():
+        m = _NO_OWNER.search(str(v.get("結果", ""))) if k.startswith("新增/") and isinstance(v, dict) else None
+        if m and str(v.get("時間", "")) >= since and m.group(1) not in out and not owner_of(vault, m.group(1), table):
+            out.append(m.group(1))
+    return sorted(out)
+
+
 def add_new(vault, key, news, done, run=run_agenda, today=None):
-    """Google 上新增的加進日程，記下 Google 編號（agenda ref --sys google）；沒負責人。"""
+    """Google 上新增的加進日程，記下 Google 編號（agenda ref --sys google）；日曆事件的負責人＝建立者（對照表對得到才帶）。"""
     out = []
+    table = who(vault) if people.multi(vault) else None  # 單人庫沒有負責人欄：照舊
     for n in news:
         if n.get("repo") != key or not n.get("gid") or not n.get("title"):
             continue
@@ -124,15 +202,23 @@ def add_new(vault, key, news, done, run=run_agenda, today=None):
             continue
         args = ["add", "--kind=" + _kind(n), "--date=" + (n.get("date") or today or f"{datetime.date.today()}"), "--text=" + n["title"]]
         args += [f"--{flag}={n[flag]}" for flag in ("start", "time", "note") if n.get(flag)]  # 寫成 = 的：- 開頭的字不會被當成旗標
+        email = creator(n) if table is not None else None
+        owner = owner_of(vault, email, table) if email else None
+        if owner:
+            args.append("--owner=" + owner)
+        missed = NO_OWNER + email if email and not owner else ""
         code, msg = run(vault, args + ["--json"])
+        if code and owner and LOCK_BUSY not in msg:  # 帶負責人被拒（名字 agenda 不收）：不帶再加一次，當沒對到
+            code, msg = run(vault, args[:-1] + ["--json"])
+            missed = NO_OWNER + email
         aid = _added_id(msg) if code == 0 else None
         if code:
             result = _result(code, msg, "")
         elif not aid:
-            result = "已加進 willy，但讀不到編號、單號沒記上：" + msg[-200:]  # 加了就不能當沒收（Google 會被改回去）
+            result = "已加進 willy" + missed + "，但讀不到編號、單號沒記上：" + msg[-200:]  # 加了就不能當沒收（Google 會被改回去）
         else:
             code, msg2 = run(vault, ["ref", aid, "--sys", "google", "--key=" + n["gid"]])
-            result = f"已加進 willy {aid}" + ("" if code == 0 else "，但單號沒記上：" + msg2[-200:])
+            result = f"已加進 willy {aid}" + missed + ("" if code == 0 else "，但單號沒記上：" + msg2[-200:])
         _record(done, out, k, result, n.get("title"))
     return out
 

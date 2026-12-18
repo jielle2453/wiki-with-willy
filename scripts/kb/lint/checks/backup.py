@@ -7,6 +7,7 @@ from pathlib import Path
 from kb._lib import backup as backup_lib
 from kb._lib import turn
 from kb.lint import runner
+from kb._lib import machine
 
 SCOPE = "local"
 NAME = "備份"
@@ -32,7 +33,7 @@ def run(ctx):
     days = min((ctx.days_since(b["created"]) for b in rows), default=None) if rows else None
     suggest = NEVER if days is None else (OLD.format(n=days) if days > OLD_DAYS else None)
     out = [runner.finding("backup", "number", "backup", "", data={"last_backup_days": days, "suggest": suggest})]
-    if not _writable(Path(ctx.vault) / turn.VERSIONS_REL):
+    if not _writable(machine.at(Path(ctx.vault), turn.VERSIONS_REL)):
         out.append(runner.finding("backup", "decide", "versions_unwritable",
                                   "回合備份夾寫不進去，改了東西沒辦法退回；請服務人員看一下"))
     return out

@@ -27,6 +27,7 @@ from kb._lib import agenda, cards, entities, inventory, pending, plan, streams, 
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
+from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
 LOCK_BUSY = "等不到鎖，沒有寫入"
@@ -216,7 +217,7 @@ def _move_leftovers(vault, src_folder, dst_folder, turn_id, conversation):
             pass
         return [], 0, []
     conflicts, refused, moved = [], [], 0
-    with FileLock(root / sources_lib.SOURCES_REL):
+    with FileLock(machine.at(root, sources_lib.SOURCES_REL)):
         sources = sources_lib.load(vault)
         if not dstp.exists():  # 目標沒有夾：舊夾整個搬過去、改成目標的夾名
             plan = se.plan_move(vault, sources, str(srcp), str(root), dest=str(dstp.parent), to_name=dstp.name)

@@ -9,6 +9,7 @@ PURGE_PENDING、pending_purges 給 cards todo 與 kb folders purge 找還沒清�
 """
 import json
 import secrets
+from pathlib import Path
 
 from kb._lib.areas import HOLD_DIR, OLD_INBOX, OLD_OUTPUT
 from kb._lib.paths import inside, normalize, resolve_spec
@@ -116,7 +117,10 @@ def raw_owners(raw):
 def load_raw(vault):
     """原始 dict。壞 JSON 丟 ValueError；格式不對（沒有 sources 清單）也丟 ValueError。"""
     from kb._lib.io import read_json
-    data = read_json(str(vault).rstrip("/\\") + "/" + SOURCES_REL)
+    from kb._lib import machine
+    data = read_json(machine.at(str(vault).rstrip("/\\"), SOURCES_REL))
+    if data is None and (Path(str(vault).rstrip("/\\")) / machine.ROOT_POSIX).is_dir() and not (Path(str(vault).rstrip("/\\")) / SOURCES_REL).exists():
+        data = {"schema_version": 1, "sources": []}  # 別台建的庫、來源還一筆都沒有（流水檔沒有行）：這台當空的（#110）
     if data is None:
         raise FileNotFoundError(SOURCES_REL)
     if not isinstance(data, dict) or not isinstance(data.get("sources"), list):

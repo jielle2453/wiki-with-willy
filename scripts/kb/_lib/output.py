@@ -17,6 +17,7 @@ import zipfile
 from pathlib import Path
 
 from kb._lib import cards, credentials, inventory, turn
+from kb._lib import machine
 
 OUTPUT = inventory.HOLD  # 暫存區（D-324：原 AI 產出與收件匣合成一個）
 ONLY_OUTPUT = "只能放進暫存區底下"  # output_rel（草稿判斷）還在用
@@ -91,7 +92,7 @@ def _draft_rel(vault, raw, cwd):
         rel = output_rel(vault, raw, cwd)
     except Refused:
         raise Refused(DRAFT_OUTSIDE.format(path=raw)) from None
-    if not rel.endswith(cards.DRAFT_SUFFIX) or not (Path(vault) / rel).is_file():
+    if not rel.endswith(cards.DRAFT_SUFFIX) or not (machine.at(vault, rel)).is_file():
         raise Refused(DRAFT_OUTSIDE.format(path=raw))
     return rel
 
@@ -240,7 +241,7 @@ def check_url(url):
 def source_mode(vault, src):
     """來源在哪：工作區回 move、知識庫外回 copy、知識庫裡其他地方拒絕。知識庫外的照守門判斷：排除的（Z10、Z10b）、
     檔名像密碼或金鑰的（守門第一道）拒絕，登記的來源（Z9）要先 kb office copy。"""
-    office_root = Path(vault) / ".system" / "temp" / "office"  # 工作區只算 office/（測試後修正裁定 20 L-3）
+    office_root = machine.at(vault, ".system/temp/office")  # 工作區只算 office/（測試後修正裁定 20 L-3）
     if _inside(src, office_root) and _real(src) != _real(office_root):
         return "move"
     if _inside(src, vault):
@@ -302,7 +303,7 @@ def label_of(vault, entry):
 def _drop(vault, rel, turn_id):
     """草稿備進回合（delete）後拿掉，清冊那筆改 deleted（退回時 versions 對帳會改回 active）。"""
     turn.backup(vault, rel, turn_id, action="delete")
-    os.remove(Path(vault) / rel)
+    os.remove(machine.at(vault, rel))
     key = inventory.uri_key("file://" + rel)
     ids = [e["id"] for e in inventory.load(vault)["entries"] if e.get("status") == "active"
            and any(inventory.uri_key(loc.get("uri", "")) == key for loc in e.get("locations") or [])]

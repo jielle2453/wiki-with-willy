@@ -13,6 +13,7 @@ from pathlib import Path
 
 from kb._lib import vaults
 from kb._lib.io import FileLock, read_json, write_json_atomic
+from kb._lib import machine
 
 SCHEMA = 1
 DEFAULT_PORT = 47831
@@ -58,7 +59,7 @@ def _log(vault, text):
 def vault_switch(vault):
     """庫自己的 web.json（舊的整份或新的 {"on"}）；沒有或讀不懂回 {}。"""
     try:
-        data = read_json(Path(vault) / VAULT_REL)
+        data = read_json(machine.at(vault, VAULT_REL))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -69,7 +70,7 @@ def vault_on(vault):
 
 
 def set_vault_on(vault, on):
-    p = Path(vault) / VAULT_REL
+    p = machine.at(vault, VAULT_REL)
     p.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(p, {"on": bool(on)})
 

@@ -28,6 +28,7 @@ from kb._lib import credentials, inventory, turn
 from kb._lib import sources as sources_lib
 from kb._lib.io import FileLock, write_json_atomic
 from kb._lib.paths import decode_uri, inside, normalize, resolve_spec
+from kb._lib import machine
 
 ID = re.compile(r"^(f|out)-[0-9a-f]+$")
 RECALL_ON_DATA_ACCESS = 0x400000
@@ -854,7 +855,7 @@ def do_move(vault, plan, turn_id, op, replace=False, permanent=False):
         raise Conflict(conflict_sentence(plan), conflict_rows(plan))
     if plan["existing"] and (plan["kind"] == "folder" or plan["existing_is_dir"]):
         raise Refused(EXISTS.format(name=plan["new_name"]))
-    sp = Path(vault) / sources_lib.SOURCES_REL
+    sp = machine.at(vault, sources_lib.SOURCES_REL)
     original = sp.read_bytes()
     # 來源根整個搬：不讀的子夾的 spec 是相對根的，跟著根走；搬進別處（absorb）的由 _follow_registry 一次記好
     versions = (_exclude_versions(vault, plan["_moved_ex"], dst)
@@ -1002,11 +1003,11 @@ def _follow_registry(vault, plan, turn_id, undo):
             if plan.get("absorb"):  # 搬進知識庫或別的來源：這筆登記拿掉（卡留著），不讀的子夾記到新的主人
                 _carry_excludes(vault, raw, plan, entry)
                 raw["sources"] = [s for s in raw["sources"] if s is not entry]
-                write_json_atomic(Path(vault) / sources_lib.SOURCES_REL, raw)
+                write_json_atomic(machine.at(vault, sources_lib.SOURCES_REL), raw)
                 changed.append({"path": sources_lib.SOURCES_REL, "action": "modify"})
                 return changed
             entry["spec"] = compress_spec(dst, vault, config.get(vault, "source_spec_max_up"))
-            write_json_atomic(Path(vault) / sources_lib.SOURCES_REL, raw)
+            write_json_atomic(machine.at(vault, sources_lib.SOURCES_REL), raw)
             changed.append({"path": sources_lib.SOURCES_REL, "action": "modify"})
         return changed
     sparts, dparts = _parts(vault, src), _parts(vault, dst)
@@ -1022,7 +1023,7 @@ def _follow_registry(vault, plan, turn_id, undo):
     turn.backup(vault, profile.PROFILE_POSIX, turn_id)
     undo.file(profile.PROFILE_POSIX)
     row["dir"] = dparts[0]
-    write_json_atomic(Path(vault) / profile.PROFILE_POSIX, prof)
+    write_json_atomic(machine.at(vault, profile.PROFILE_POSIX), prof)
     changed.append({"path": profile.PROFILE_POSIX, "action": "modify"})
     from kb import profile_cli  # lint.json、batches.json 裡指到舊夾的路徑跟著換（同型別夾改名）
     changed += profile_cli._follow_paths(vault, [(sparts[0], dparts[0])], turn_id, undo)
@@ -1263,7 +1264,7 @@ def _forget(vault, plan, turn_id):
     if fid is None:
         return changed, False, []
     key = inventory.uri_key(plan["uri"] or "")
-    with FileLock(Path(vault) / inventory.INVENTORY_POSIX):
+    with FileLock(machine.at(vault, inventory.INVENTORY_POSIX)):
         turn.backup(vault, inventory.INVENTORY_POSIX, turn_id)
         data = inventory.load(vault)
         for e in data["entries"]:

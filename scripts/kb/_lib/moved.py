@@ -14,6 +14,7 @@ from kb._lib import config, env, obsidian, paths, turn
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb._lib import vault as vault_lib
+from kb._lib import machine
 
 STATES = ("same", "moved", "new_machine", "first")
 
@@ -172,7 +173,7 @@ def apply(vault, turn_id):
         env.set_vault_path(vault, st["to"])
         return dict(out, changed=[])
     changed = []
-    sources_path = Path(vault) / sources_lib.SOURCES_REL
+    sources_path = machine.at(vault, sources_lib.SOURCES_REL)
     with kio.FileLock(sources_path):
         raw = sources_lib.load_raw(vault)
         plan = _plan_sources(vault, raw, _old_bases(vault, st))

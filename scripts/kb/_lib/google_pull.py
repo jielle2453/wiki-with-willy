@@ -18,6 +18,7 @@ from pathlib import Path
 
 from kb._lib import env, people
 from kb._lib.io import FileLock, write_json_atomic
+from kb._lib import machine
 
 LEDGER_REL = Path(".system") / "local" / "google-pull.json"
 TICKS, NEWS, CHANGES = "google-打勾.json", "google-新增.json", "google-變動.json"
@@ -28,7 +29,7 @@ REJECTED = "willy 沒收："
 LOCK_BUSY = "等不到鎖"
 BROKEN = "Google 收件的紀錄壞了，已先停收；跟服務人員說"
 BROKEN_KEY = "google-pull-ledger-broken"
-EDIT_FLAGS = {"--text", "--date", "--start", "--time", "--owner"}
+EDIT_FLAGS = {"--text", "--date", "--start", "--time", "--end-time", "--owner"}
 KEEP_DAYS = 7
 DELETED_WHY = "在 Google 刪掉了，等你確認"
 WHO_REL = Path(".system") / "google-who.json"  # {"schema": 1, "who": {信箱（小寫）: 成員名字}}
@@ -47,7 +48,7 @@ def configured(vault):
 
 
 def ledger_path(vault):
-    return Path(vault) / LEDGER_REL
+    return machine.at(vault, LEDGER_REL)
 
 
 def _now():
@@ -201,7 +202,7 @@ def add_new(vault, key, news, done, run=run_agenda, today=None):
         if k in done:
             continue
         args = ["add", "--kind=" + _kind(n), "--date=" + (n.get("date") or today or f"{datetime.date.today()}"), "--text=" + n["title"]]
-        args += [f"--{flag}={n[flag]}" for flag in ("start", "time", "note") if n.get(flag)]  # 寫成 = 的：- 開頭的字不會被當成旗標
+        args += [f"--{flag.replace('_', '-')}={n[flag]}" for flag in ("start", "time", "end_time", "note") if n.get(flag)]  # 寫成 = 的：- 開頭的字不會被當成旗標；end_time：B-814 裁定 1
         email = creator(n) if table is not None else None
         owner = owner_of(vault, email, table) if email else None
         if owner:

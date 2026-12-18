@@ -17,6 +17,7 @@ from pathlib import Path
 
 from kb._lib import web_machine, web_pages
 from kb._lib.io import FileLock, read_json, write_json_atomic
+from kb._lib import machine
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26")
 BODY_MAX = 64 * 1024
@@ -299,7 +300,7 @@ def _snap(it):
 
 
 def _undo_path(vault):
-    return Path(vault) / UNDO_REL
+    return machine.at(vault, UNDO_REL)
 
 
 def _undo_edit(vault, fn):

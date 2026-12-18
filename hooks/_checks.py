@@ -350,7 +350,8 @@ def line_learning(vault):
 
     if not inventory.learning(vault):
         return None
-    marker = os.path.join(str(vault), ".system", "local", "learning-started")
+    from kb._lib import machine
+    marker = str(machine.at(vault, ".system/local/learning-started"))
     fresh = False
     try:
         fresh = time.time() - os.path.getmtime(marker) < 600
@@ -574,10 +575,9 @@ def _newest_mtime(paths):
 
 
 def profile_mtime(vault):
-    from kb._lib import profile
+    from kb._lib import machine, profile
 
-    return _newest_mtime([os.path.join(str(vault), *profile.PROFILE_POSIX.split("/")),
-                          os.path.join(str(vault), *profile.MD_POSIX.split("/"))])
+    return _newest_mtime([str(machine.at(vault, profile.PROFILE_POSIX)), str(machine.at(vault, profile.MD_POSIX))])  # 這台的夾（#110）
 
 
 REFRESH_STARTED_LINE = "同步剛拉進新的改動，正在背景整理：結果下一句才有，這句照常回答、不用跟客戶提。"  # 確認 #2

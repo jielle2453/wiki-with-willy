@@ -25,6 +25,7 @@ from kb import journal_cli
 from kb._lib import agenda, config, inventory, paths, streams, turn
 from kb._lib import io as kio
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
+from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
 LOCK_BUSY = "等不到鎖，沒有寫入"
@@ -32,7 +33,7 @@ ALL_ONLY_STDOUT = "--all 只能跟 --stdout 一起用"
 CHANGED = [{"path": agenda.AGENDA_POSIX, "action": "modify"}, {"path": agenda.MD_POSIX, "action": "modify"}]
 CHECK_HELP = "子項目：一件日程底下的幾個步驟，各自可勾；全勾完不會自動標完成"
 SETTLED = "（兩邊不一樣那處已照這次的定下來）"
-FIELD_LABEL = (("start", "開始"), ("text", "說明"), ("time", "時間"), ("entities", "掛的實體"), ("lead_days", "提前天數"), ("repeat", "重複"),
+FIELD_LABEL = (("start", "開始"), ("text", "說明"), ("time", "時間"), ("end_time", "結束時間"), ("entities", "掛的實體"), ("lead_days", "提前天數"), ("repeat", "重複"),
                ("whose", "誰的"), ("owner", "負責人"), ("tags", "標籤"))
 TAG_HELP = "標籤：短字，可以幾個，大小寫、全形半形算同一個"
 NOTE_HELP = "註記：一段可改的字；空字串是清掉"
@@ -51,6 +52,7 @@ def add_arguments(sub):
     ad.add_argument("--text", required=True, help="一句話")
     ad.add_argument("--start", help="開始日期 YYYY-MM-DD（期間一定要有）")
     ad.add_argument("--time", help="時間 HH:MM")
+    ad.add_argument("--end-time", help="結束時間 HH:MM（同一天、晚於 --time；沒講結束就不給）")
     ad.add_argument("--entity", action="append", help="掛的實體名稱，可以重複")
     ad.add_argument("--card", help="出處的檔案卡編號（f-…），製卡抽出的才有，會標成推測")
     ad.add_argument("--lead-days", type=int, help="提前幾天提醒；沒給用 agenda_window_days")
@@ -68,7 +70,9 @@ def add_arguments(sub):
     ed.add_argument("--date", help="新日期 YYYY-MM-DD")
     ed.add_argument("--start", help="新的開始日期")
     ed.add_argument("--time", help="新時間 HH:MM")
-    ed.add_argument("--clear-time", action="store_true", help="拿掉時間")
+    ed.add_argument("--clear-time", action="store_true", help="拿掉時間（結束時間一起拿掉）")
+    ed.add_argument("--end-time", help="新的結束時間 HH:MM")
+    ed.add_argument("--clear-end-time", action="store_true", help="拿掉結束時間")
     ed.add_argument("--clear-start", action="store_true", help="拿掉開始日")
     ed.add_argument("--text", help="新的一句話")
     ed.add_argument("--entity", action="append", help="換成這些實體，可以重複")
@@ -183,7 +187,7 @@ def _when(it):
     if it.get("kind") == "period" and it.get("start"):
         when = f"{agenda.with_weekday(it['start'])}～{when}"
     if it.get("time"):
-        when += f"{it['time']} "
+        when += f"{agenda.clock_text(it)} "
     return when
 
 
@@ -222,7 +226,7 @@ def _add(vault, args, as_json, conversation, turn_id):
             if other.get("status") == "cancelled":
                 raise agenda.AgendaRefused(agenda.LINK_CANCELLED.format(text=other.get("text")))
     it, created = agenda.add(vault, args.kind.strip(), args.date, args.text, args.entity or [], turn_id, start=args.start,
-                             time=args.time, card=args.card, lead_days=args.lead_days, repeat=args.repeat,
+                             time=args.time, end_time=args.end_time, card=args.card, lead_days=args.lead_days, repeat=args.repeat,
                              whose=args.whose, owner=args.owner, tags=args.tag, note=args.note, priority=args.priority,
                              docs=args.doc)
     line = f"{_describe(it)}{_origin(vault, it)}"
@@ -291,12 +295,12 @@ def _changes(before, after):
 
 
 def _edit(vault, args, as_json, conversation, turn_id):
-    fields = {"date": args.date, "start": args.start, "time": args.time, "text": args.text, "entities": args.entity,
+    fields = {"date": args.date, "start": args.start, "time": args.time, "end_time": args.end_time, "text": args.text, "entities": args.entity,
               "lead_days": args.lead_days, "repeat": args.repeat, "whose": args.whose,
               "owner": args.owner}
     before = copy.deepcopy(agenda.get(vault, args.id))
     tagged = bool(args.tag or args.untag or args.clear_tags) or args.note is not None
-    cleared = args.clear_time or args.clear_start
+    cleared = args.clear_time or args.clear_start or args.clear_end_time
     extra = args.priority is not None or args.track is not None or bool(args.doc or args.undoc)  # #88 的欄
     linked = bool(args.after or args.not_after or args.relates or args.not_relates) or args.gap is not None
     if linked:  # #88 第 3 段：前後關係自己一句
@@ -308,7 +312,7 @@ def _edit(vault, args, as_json, conversation, turn_id):
         return 3
     after = agenda.edit(vault, args.id, turn_id, by="ai" if conversation else "program", card=args.card, tags_add=args.tag,
                         tags_remove=args.untag, tags_clear=args.clear_tags, note=args.note, priority=args.priority,
-                        docs_add=args.doc, docs_remove=args.undoc, track=args.track, clear_time=args.clear_time,
+                        docs_add=args.doc, docs_remove=args.undoc, track=args.track, clear_time=args.clear_time, clear_end_time=args.clear_end_time,
                         clear_start=args.clear_start, **fields)
     parts, labels = _changes(before, after)
     said = _said(vault, before, after, args)
@@ -727,7 +731,7 @@ def _save_dir(vault, folder, turn_id):
     """把 agenda_export_dir 寫進 .system/config.json（空字串＝拿掉這個鍵）；鎖裡讀改寫、寫前備進回合。"""
     from kb._lib import env
     env.set_agenda_export_dir(vault, folder)  # 每台自己的路徑，存這台的 env.json（多人共用 1）
-    p = Path(vault) / config.CLIENT_REL
+    p = machine.at(vault, config.CLIENT_REL)
     with kio.FileLock(p):
         try:
             cur = kio.read_json(p, default={})

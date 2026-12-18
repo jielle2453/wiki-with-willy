@@ -20,6 +20,7 @@ from pathlib import Path
 
 from kb._lib import ledger
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 RENDERS_POSIX = ".system/renders.json"
 HANDEDITS_POSIX = ".system/handedits"
@@ -55,7 +56,7 @@ def fingerprint(text):
 
 
 def _path(vault):
-    return Path(vault) / RENDERS_POSIX
+    return machine.at(vault, RENDERS_POSIX)
 
 
 def _str_map(value):
@@ -89,7 +90,7 @@ def check(vault, rel, raw=False):
     """她手改過就回她那份的文字，否則 None（沒檔、讀不了、沒紀錄、跟紀錄一樣）。正在套用的頁（suppressed）回 None，raw=True 照看。"""
     if rel in _SUPPRESS and not raw:
         return None
-    p = Path(vault) / rel
+    p = machine.at(vault, rel)
     try:
         if not p.is_file():
             return None
@@ -303,7 +304,7 @@ def masked(vault, text):
 def keep(vault, rel, text):
     """她那份（遮過值）存到 .system/handedits/<時間>-<檔名>（同名加 -2…），記進 saved；回總資料夾相對路徑。寫不了丟 OSError。"""
     text = masked(vault, text)
-    folder = Path(vault) / HANDEDITS_POSIX
+    folder = machine.at(vault, HANDEDITS_POSIX)
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     name = Path(rel).name
@@ -312,7 +313,7 @@ def keep(vault, rel, text):
         n += 1
         target = folder / f"{stamp}-{n}-{name}"
     write_text_atomic(target, text)
-    saved_rel = f"{HANDEDITS_POSIX}/{target.name}"
+    saved_rel = f"{machine.machine_rel(vault, 'handedits')}/{target.name}"  # 這台夾裡的實際位置（講給她聽、讀的地方經 machine.at 都認）
 
     def change(data):
         data["saved"] = (data["saved"] + [{"file": rel, "saved": saved_rel, "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}])[-SAVED_MAX:]

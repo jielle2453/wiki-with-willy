@@ -9,7 +9,7 @@ lead_days、created_turn、history（每筆 {date, change, by, turn}）；有 pr
 與上次寫的那天重算她看到的那份。
 只經 kb agenda 與 entities 寫；今天的日期集中在 _today（測試換掉它），逾期、今天、接下來的算法只看 open（D-129）。
 日程匯出（D-500）：寫日程或實體的路徑放開鎖之後 export（_mutate、entities 存檔後；render 不叫，T-1）：設定了
-agenda_export_dir 就在匯出自己的鎖裡重讀 agenda.json 與實體，把 willy-agenda/1 寫到 <夾>/willy-agenda.json（T-3；
+agenda_export_dir 就在匯出自己的鎖裡重讀 agenda.json 與實體，把 willy-agenda/2 寫到 <夾>/willy-agenda.json（T-3；
 exported_at 以外都一樣就不寫）；失敗不擋日程，寫 hook-errors.log（source agenda_export），每次結果記在 .system/agenda_export.json。
 每件帶 docs（D-565，#87）：origin.card 那份文件的清冊編號、標題、來源別名與相對路徑、卡的位置、狀態，每次匯出時查清冊與卡，不進指紋；檔頭 rev 2。
 重複（D-501）：repeat {every year|month|week, from 錨點}，一條永遠代表「下一次」。會議、提醒過了就移到下一次（load 在記憶體移，
@@ -32,6 +32,7 @@ from pathlib import Path
 
 from kb._lib import config
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 AGENDA_POSIX = ".system/agenda.json"
 MD_POSIX = "系統/日程.md"
@@ -44,7 +45,7 @@ TRACKED = ("deadline", "promise")  # 過了還 open 才算逾期（D-129）；pr
 PASSING = ("meeting", "reminder")  # 過了就算已過去
 STATUSES = ("open", "done", "cancelled")
 SOURCES = ("interview", "inferred", "confirmed", "corrected")
-EDITABLE = ("date", "start", "time", "text", "entities", "lead_days", "repeat", "whose", "owner")
+EDITABLE = ("date", "start", "time", "end_time", "text", "entities", "lead_days", "repeat", "whose", "owner")
 REPEATS = {"每年": "year", "每月": "month", "每週": "week"}
 REPEAT_TEXT = {v: k for k, v in REPEATS.items()}
 NO_REPEAT = "不重複"
@@ -118,6 +119,8 @@ HEADER = ("# 日程\n"
 EMPTY_SENTENCE = "日程是空的；說「9/25 下午有個會」我就記下來。"
 DATE_MSG = "日期要寫 YYYY-MM-DD，而且是真的日期"
 TIME_MSG = "時間要寫 HH:MM"
+END_LATER = "結束時間要晚於開始時間"  # B-814
+END_NEEDS_TIME = "要先有開始時間才能給結束時間"
 KIND_MSG = "種類要是 到期、會議、提醒、期間 之一"
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TIME = re.compile(r"\d{2}:\d{2}")
@@ -171,7 +174,7 @@ def _today():
 
 
 def _path(vault):
-    return Path(vault) / AGENDA_POSIX
+    return machine.at(vault, AGENDA_POSIX)
 
 
 # ---------- 讀 ----------
@@ -431,7 +434,22 @@ def _text(value):
     return text
 
 
-def add(vault, kind, date, text, entities, turn_id, start=None, time=None, card=None, source=None, lead_days=None, repeat=None,
+def check_end(clock, end):
+    """B-814：結束要有開始、同一天、晚於開始；都是 HH:MM 字串比大小就對。"""
+    if end and not clock:
+        raise AgendaRefused(END_NEEDS_TIME)
+    if end and end <= clock:
+        raise AgendaRefused(END_LATER)
+
+
+def clock_text(it):
+    """「14:00」或「14:00–17:00」；沒時間回空字串（B-814）。"""
+    if not it.get("time"):
+        return ""
+    return f"{it['time']}–{it['end_time']}" if it.get("end_time") else it["time"]
+
+
+def add(vault, kind, date, text, entities, turn_id, start=None, time=None, end_time=None, card=None, source=None, lead_days=None, repeat=None,
         whose=None, owner=None, tags=None, note=None, priority=None, docs=None):
     """回 (條目, 新建了嗎)。驗完才寫；card 有給 → 來源 inferred、origin 記那張卡與它現在的 fp，
     同一張卡已有同種類、同日期、同文字的 open 條目就不重複、回既有。"""
@@ -439,6 +457,8 @@ def add(vault, kind, date, text, entities, turn_id, start=None, time=None, card=
     day = parse_date(date).isoformat()
     begin = parse_date(start).isoformat() if start else None
     clock = parse_time(time) if time else None
+    end = parse_time(end_time) if end_time else None
+    check_end(clock, end)
     if begin and begin > day:
         raise AgendaRefused("開始不能晚於日期")
     entities = list(entities or [])
@@ -479,6 +499,8 @@ def add(vault, kind, date, text, entities, turn_id, start=None, time=None, card=
         it = {"id": _new_id(data), "kind": kind, "start": begin, "date": day, "ended": None, "time": clock, "text": text,
               "entities": names, "status": "open", "source": source_, "origin": origin, "lead_days": lead,
               "created_turn": turn_id, "history": []}
+        if end:
+            it["end_time"] = end
         if every:
             it["repeat"] = {"every": every, "from": day}
         if who and not card:  # 製卡抽的一律全隊（多人共用 2 第 5 點）
@@ -610,6 +632,7 @@ def _edit_fn(vault, aid, turn_id, by, card, new):
         begin, day = new.get("start", it.get("start")), new.get("date", it.get("date"))
         if begin and begin > day:
             raise AgendaRefused("開始不能晚於日期")
+        check_end(new.get("time", it.get("time")), new.get("end_time", it.get("end_time")))
         want = dict(new)
         if "whose" in want:
             want["whose"] = None if (it.get("origin") or card) else _whose(want["whose"])  # 製卡抽的一律全隊
@@ -728,7 +751,7 @@ def _edit_fields(vault, aid, it, want, changes):
 
 
 def edit(vault, aid, turn_id, by="ai", card=None, tags_add=None, tags_remove=None, tags_clear=False, note=None, priority=None,
-         docs_add=None, docs_remove=None, track=None, clear_time=False, clear_start=False, **fields):
+         docs_add=None, docs_remove=None, track=None, clear_time=False, clear_start=False, clear_end_time=False, **fields):
     """改 date、start、time、text、entities、lead_days、repeat（None 當沒給；repeat「不重複」是拿掉；改日期錨點跟著換）。來源是 inferred 而這次不是帶 card 的重對 → corrected；
     card 給了（只能是出處那張卡）= 照新版重對：來源不變、origin.fp 更新。有 proposal 一律清掉。回條目。
     來源是 inferred、沒有改任何欄（她說推測的那條是對的）→ 記成 confirmed、歷程記一筆（lint 桌面版確認後）。
@@ -737,7 +760,7 @@ def edit(vault, aid, turn_id, by="ai", card=None, tags_add=None, tags_remove=Non
     if unknown:
         raise ValueError(f"edit 不收這些欄位：{sorted(unknown)}")
     new = {k: v for k, v in fields.items() if v is not None}
-    for key, clear in (("time", clear_time), ("start", clear_start)):
+    for key, clear in (("time", clear_time), ("start", clear_start), ("end_time", clear_end_time)):
         if clear and key in new:
             raise AgendaRefused(CLEAR_BOTH.format(key=key))
     if "date" in new:
@@ -746,6 +769,8 @@ def edit(vault, aid, turn_id, by="ai", card=None, tags_add=None, tags_remove=Non
         new["start"] = parse_date(new["start"]).isoformat()
     if "time" in new:
         new["time"] = parse_time(new["time"])
+    if "end_time" in new:
+        new["end_time"] = parse_time(new["end_time"])
     if "text" in new:
         new["text"] = _text(new["text"])
     if "lead_days" in new:
@@ -758,10 +783,12 @@ def edit(vault, aid, turn_id, by="ai", card=None, tags_add=None, tags_remove=Non
         new["entities"] = _names(vault, new["entities"])
         if not new["entities"]:
             del new["entities"]
-    if clear_time or clear_start:  # 本來就空的不算改（推測的那條不會因此被記成確認）
+    if clear_time or clear_start or clear_end_time:  # 本來就空的不算改（推測的那條不會因此被記成確認）
         now = get(vault, aid)
         if clear_time and now.get("time"):
             new["time"] = None
+        if (clear_time or clear_end_time) and now.get("end_time") and "end_time" not in new:  # 清時間一起清結束（B-814）
+            new["end_time"] = None
         if clear_start and now.get("start"):
             new["start"] = None
     if "owner" in new:
@@ -2094,7 +2121,7 @@ def repeat_suffix(it):
 
 
 def _line(it, link=None):
-    when = with_weekday(it["date"]) + (f"{it['time']} " if it.get("time") else "")
+    when = with_weekday(it["date"]) + (f"{clock_text(it)} " if it.get("time") else "")
     mark = INFERRED_MARK if it.get("source") == "inferred" else ""
     return (f"- {when}{KIND_TEXT.get(it.get('kind'), it.get('kind'))} {it.get('text')}{_entities_suffix(it, link)}"
             f"{repeat_suffix(it)}{mark}")
@@ -2276,7 +2303,7 @@ def render(vault, turn_id=None, data=None, today=None, base=None, hand=None):
         return False
     link = linker(vault)
     text = render_text(vault, data, today, link)
-    target = Path(vault) / MD_POSIX
+    target = machine.at(vault, MD_POSIX)
     try:
         if target.is_file() and target.read_text(encoding="utf-8") == text:
             renders.record(vault, MD_POSIX, text, day=today or _today(), lines=item_lines(vault, data, today, link))
@@ -2295,13 +2322,13 @@ def render(vault, turn_id=None, data=None, today=None, base=None, hand=None):
 # ---------- 匯出（D-500） ----------
 
 EXPORT_NAME = "willy-agenda.json"
-EXPORT_SCHEMA = "willy-agenda/1"
+EXPORT_SCHEMA = "willy-agenda/2"  # 2：多 end_time，進 FP_FIELDS（B-814）
 EXPORT_REV = 4  # 同一個 schema 裡加欄就加一：2 是每件多 docs（D-565）；3 是優先、留言、單號、不開單、相關文件、時間（D-566）；4 是 whose（D-572）
 EXPORT_PRIORITIES = ["high", "normal", "low"]
 EXPORT_STATE_POSIX = ".system/agenda_export.json"
-EXPORT_FIELDS = ("id", "kind", "start", "date", "time", "text", "entities", "status", "source", "lead_days", "repeat", "owner",
+EXPORT_FIELDS = ("id", "kind", "start", "date", "time", "end_time", "text", "entities", "status", "source", "lead_days", "repeat", "owner",
                  "checklist", "tags", "note", "whose")
-FP_FIELDS = ("kind", "date", "start", "time", "text", "entities", "status", "lead_days")  # 手機寫回靠它判衝突，改了要升 schema
+FP_FIELDS = ("kind", "date", "start", "time", "end_time", "text", "entities", "status", "lead_days")  # 手機寫回靠它判衝突，改了要升 schema
 EXPORT_NO_DIR = "資料夾不存在"
 EXPORT_NO_WRITE = "資料夾寫不進去"
 EXPORT_FAILED = "程式出錯，詳見 .system/hook-errors.log"
@@ -2392,7 +2419,7 @@ def _export_whose(whose, multi=True):
 
 
 def export_payload(vault, data, everyone=False):
-    """willy-agenda/1：全部條目（含完成、取消）只取 EXPORT_FIELDS 加 fp 與 docs；實體只列 active、不是她自己的。
+    """willy-agenda/2：全部條目（含完成、取消）只取 EXPORT_FIELDS 加 fp 與 docs；實體只列 active、不是她自己的。
     everyone（--stdout --all，D-572）：連別人的私人件都給，不經 visible；預設只給這台這個人看得到的（D-289）。
     docs（D-565）要查清冊與卡：迴圈外各讀一次，沒有任何一件有 origin.card 時兩樣都不讀；讀不了往上丟（不匯出半份）。"""
     from kb._lib import entities, paths, people
@@ -2492,7 +2519,7 @@ def _same_export(target, payload):
 def export_state(vault):
     """.system/agenda_export.json；沒有或讀不到回空的。"""
     try:
-        state = read_json(Path(vault) / EXPORT_STATE_POSIX)
+        state = read_json(machine.at(vault, EXPORT_STATE_POSIX))
     except (OSError, ValueError):
         state = None
     return state if isinstance(state, dict) else {}
@@ -2500,7 +2527,7 @@ def export_state(vault):
 
 def update_export_state(vault, **fields):
     """讀改寫匯出狀態檔（呼叫端持有匯出的鎖，就是這個檔的鎖）；值是 None 的鍵拿掉。失敗只記 log。"""
-    p = Path(vault) / EXPORT_STATE_POSIX
+    p = machine.at(vault, EXPORT_STATE_POSIX)
     try:
         state = export_state(vault)
         state.update(fields)
@@ -2527,7 +2554,7 @@ def export(vault):
         folder = config.get(vault, "agenda_export_dir").strip()
         if not folder:
             return None
-        lock_path = Path(vault) / EXPORT_STATE_POSIX
+        lock_path = machine.at(vault, EXPORT_STATE_POSIX)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(lock_path):
             return _export_locked(vault, folder)

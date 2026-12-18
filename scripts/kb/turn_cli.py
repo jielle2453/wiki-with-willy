@@ -17,6 +17,7 @@ from kb.cli import NO_SUCH_TURN
 from kb._lib import credentials, journal, turn
 from kb._lib import io as kio
 from kb._lib.io import read_json, write_json_atomic
+from kb._lib import machine
 
 NOT_IN_VAULT = "不在知識庫裡：這裡往上找不到 .system/sources.json"
 CLI_LOCK_TIMEOUT = 30
@@ -70,7 +71,7 @@ def _redact(vault, text):
 
 def _rewrite_heads(vault, fn):
     """versions/*/turn.json 的 prompt_head 換成 fn(data, 原來的)；沒變的不寫（redact 與存密碼後遮值共用）。"""
-    root = Path(vault) / turn.VERSIONS_REL
+    root = machine.at(vault, turn.VERSIONS_REL)
     for meta in sorted(root.glob("*/turn.json")) if root.is_dir() else []:
         try:
             data = read_json(meta, {}) or {}

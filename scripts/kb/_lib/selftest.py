@@ -22,6 +22,7 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
+from kb._lib import machine
 
 # 只 import 標準函式庫：kb 的模組留到 import 那步之後才拿（某個模組壞了，這支照樣回 step import）
 ROOT_FROM_FILE = Path(__file__).resolve().parents[3]  # scripts/kb/_lib/selftest.py → plugin 根
@@ -178,9 +179,9 @@ def _step_vault(base):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         code = init.run(argparse.Namespace(path=str(vault), check=False, json=False))
-    if code not in (0, None) or not (vault / ".system" / "sources.json").is_file():
+    if code not in (0, None) or not machine.at(vault, ".system/sources.json").is_file():
         raise Failed(f"kb init 建不起小知識庫：{clean_why(buf.getvalue().strip()) or '結束碼 ' + str(code)}")
-    (vault / ".system" / "config.json").write_text(
+    machine.at(vault, ".system/config.json").write_text(
         json.dumps({"update_manifest_url": "", "update_rollout_url": ""}), encoding="utf-8")
     (base / "外面.txt").write_text("小知識庫外面的檔\n", encoding="utf-8")
     return vault
@@ -203,8 +204,8 @@ def _cases(event, vault, outside):
         return [("每句話開回合", base(vault, prompt="自我檢查"), vault, None)]
     if event == "PreToolUse":
         return [("守門", base(vault, tool_name="Write",
-                             tool_input={"file_path": str(Path(v) / ".system" / "sources.json"), "content": "{}"}), vault, "deny"),
-                ("守門", base(vault, tool_name="Read", tool_input={"file_path": str(Path(v) / PLAIN_FILE)}), vault, "read_in_vault"),
+                             tool_input={"file_path": str(machine.at(v, ".system/sources.json")), "content": "{}"}), vault, "deny"),
+                ("守門", base(vault, tool_name="Read", tool_input={"file_path": str(machine.at(v, PLAIN_FILE))}), vault, "read_in_vault"),
                 ("守門", base(outside.parent, tool_name="Read", tool_input={"file_path": out}), outside.parent, "not_deny")]
     if event == "PostToolUse":
         return [("寫後登記", base(vault, tool_name="Write", tool_input={"file_path": out, "content": "x"},
@@ -250,7 +251,7 @@ def _is_guard_error(reason, error_reason):
 def _log_lines(vault):
     """小知識庫 .system/hook-errors.log 現在的行（沒有回空清單）。"""
     try:
-        return (Path(vault) / ERROR_LOG_REL).read_text(encoding="utf-8", errors="replace").splitlines()
+        return (machine.at(vault, ERROR_LOG_REL)).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
 

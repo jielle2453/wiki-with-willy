@@ -15,6 +15,7 @@ from pathlib import Path
 
 from kb._lib import profile
 from kb._lib.io import FileLock, read_json, write_json_atomic
+from kb._lib import machine
 
 STATEMENTS_POSIX = ".system/statements.json"
 ARCHIVE_POSIX = ".system/statements-archive.json"
@@ -41,7 +42,7 @@ def _today():
 
 
 def _path(vault):
-    return Path(vault) / STATEMENTS_POSIX
+    return machine.at(vault, STATEMENTS_POSIX)
 
 
 def empty():
@@ -282,7 +283,7 @@ def restore(vault, sid, turn_id):
 def _drop_archived(vault, sid, turn_id):
     """封存檔拿掉那條（restore 寫好清單之後）；先備進回合。跟 archive() 一樣拿 statements.json 的鎖，兩邊不會互相蓋掉。"""
     from kb._lib import turn
-    p = Path(vault) / ARCHIVE_POSIX
+    p = machine.at(vault, ARCHIVE_POSIX)
     with FileLock(_path(vault)):
         arch = load_archive(vault)
         turn.backup(vault, ARCHIVE_POSIX, turn_id)
@@ -295,7 +296,7 @@ def _drop_archived(vault, sid, turn_id):
 def load_archive(vault):
     """封存檔；沒檔回空的，壞了丟 ValueError（帶檔名）。"""
     try:
-        data = read_json(Path(vault) / ARCHIVE_POSIX)
+        data = read_json(machine.at(vault, ARCHIVE_POSIX))
     except ValueError as e:
         raise ValueError(f"{ARCHIVE_POSIX}（JSON 壞了：{e}）") from e
     if data is None:
@@ -317,7 +318,7 @@ def archive(vault, ids, turn_id):
         arch = load_archive(vault)
         turn.backup(vault, ARCHIVE_POSIX, turn_id)
         arch["statements"].extend(dict(s, archived=_today()) for s in moving)
-        write_json_atomic(Path(vault) / ARCHIVE_POSIX, arch)
+        write_json_atomic(machine.at(vault, ARCHIVE_POSIX), arch)
         data["statements"] = [s for s in data["statements"] if s not in moving]
         return len(moving), True
     return _mutate(vault, turn_id, fn)
@@ -354,7 +355,7 @@ def rename_entity(vault, mapping, turn_id, undo=None):
 def _rename_archive(vault, mapping, turn_id, undo):
     """封存檔裡的條目也換名（之後恢復回來才對得上現在的名稱，測試 T-6）。沒有封存檔什麼都不做。"""
     from kb._lib import entities
-    p = Path(vault) / ARCHIVE_POSIX
+    p = machine.at(vault, ARCHIVE_POSIX)
     if not p.exists():
         return
     with FileLock(p):

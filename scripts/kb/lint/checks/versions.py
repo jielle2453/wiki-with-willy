@@ -6,6 +6,7 @@ from pathlib import Path
 
 from kb._lib import cards, migrate, skeleton
 from kb.lint import runner
+from kb._lib import machine
 
 NAME = "版本與骨架"
 
@@ -14,7 +15,7 @@ def run(ctx):
     out = []
     now = skeleton.hashes()
     rec = skeleton.recorded(ctx.vault)
-    if rec is None and (Path(ctx.vault) / skeleton.SKELETON_JSON).exists():  # 壞了：判不出她改了沒，算沒查成（T-28）
+    if rec is None and (machine.at(Path(ctx.vault), skeleton.SKELETON_JSON)).exists():  # 壞了：判不出她改了沒，算沒查成（T-28）
         raise ValueError(f"{skeleton.SKELETON_JSON} 讀不到")
     # 沒有骨架紀錄是 0.21.0 之前建的庫：跳過比對，數字照出（第三輪 T-35）
     for rel in skeleton.files() if rec is not None else []:

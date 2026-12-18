@@ -23,6 +23,7 @@ ONE_MODE = "一次只能用一個：--check、--finish、--downgrade、--backgro
 LOCK_TIMEOUT = 30
 ALREADY = "已經是 {version}"
 FIRST_UP = "已升到 {to}"
+WEB_RESTARTED = "網頁已重開"
 FIRST_PATCH = "已自動套用小修正 {to}"
 KEPT = "好了，保留你改的 {rel}。"
 REPLACED = "好了，{rel} 換成新版了；你改的那份備在這一回合裡，說「退回」就回來。"
@@ -112,17 +113,49 @@ def _reset_schedule(vault):
         ledger.log_error(vault, f"升級後重設排程出錯：{type(e).__name__}: {e}", source="schedule")
 
 
+INDEX_VERSION = ".system/index-version"  # 這台上次放 index-pending 的版本
+
+
+def _first_run_index(vault, version):
+    """這台第一次跑這版：放一次 index-pending，開場背景補產（升級前就缺的頁，#110 裁定 29）；寫不了不擋收尾。"""
+    from kb._lib import cards, machine
+    p = machine.at(vault, INDEX_VERSION)
+    try:
+        if p.is_file() and p.read_text(encoding="utf-8").strip() == str(version):
+            return
+        cards.mark_index_pending(vault)
+        p.write_text(str(version), encoding="utf-8")
+    except OSError as e:
+        ledger.log_error(vault, f"放總目錄待重產出錯：{type(e).__name__}: {e}", source="upgrade")
+
+
+def _restart_web(vault):
+    """這台還跑著舊版網頁就換成新版（#110 裁定 25）；出錯只記 log，不擋收尾。"""
+    try:
+        from kb._lib import web
+        return web.restart_old(vault)
+    except Exception as e:  # noqa: BLE001
+        ledger.log_error(vault, f"升級後重開網頁出錯：{type(e).__name__}: {e}", source="web")
+        return False
+
+
 def _finish(vault, as_json, conversation):
     got = upgrade.finish(vault, turn.current(vault)["turn"])
-    if got["already"]:
-        _out(as_json, ALREADY.format(version=got["to"]), dict(got, ok=True, message=ALREADY.format(version=got["to"])))
+    _first_run_index(vault, got["to"])
+    if got["already"]:  # 第二台走這條：網頁照樣檢查（#110 裁定 29）
+        restarted = _restart_web(vault)
+        line = ALREADY.format(version=got["to"]) + ("\n" + WEB_RESTARTED if restarted else "")
+        _out(as_json, line, dict(got, ok=True, message=ALREADY.format(version=got["to"]), web_restarted=restarted))
         return 0
     _reset_schedule(vault)
     lines = _finish_lines(got)
+    restarted = _restart_web(vault)
+    if restarted:
+        lines.append(WEB_RESTARTED)
     changed = ([{"path": rel, "action": "modify"} for rel in got["migrated"] + got["skeleton_replaced"]]
                + [{"path": rel, "action": "create"} for rel in got["skeleton_created"]])
     journal_cli.record_program_or_warn(vault, lines[0], changed, "upgrade --finish", conversation)
-    _out(as_json, "\n".join(lines), dict(got, ok=True, message=lines[0]))
+    _out(as_json, "\n".join(lines), dict(got, ok=True, message=lines[0], web_restarted=restarted))
     return 0
 
 

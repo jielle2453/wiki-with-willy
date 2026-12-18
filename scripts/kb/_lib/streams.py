@@ -124,6 +124,22 @@ def machine_id(vault):
     return env.machine_id(vault)
 
 
+def _machine_at(vault, rel):
+    from kb._lib import machine
+    return machine.at(vault, rel)
+
+
+def _machine_rel(vault, rel, *parts):
+    from kb._lib import machine
+    return machine.legacy_to_new(vault, "/".join((rel,) + parts))
+
+
+def _legacy_at(vault, rel):
+    """還沒轉成流水檔的舊整份 JSON：舊版在 .system/ 底下，#110 之後的副本位置在這台的夾裡；哪個在用哪個。"""
+    old = Path(vault) / rel
+    return old if old.is_file() else _machine_at(vault, rel)
+
+
 def stream_dir(vault, kind):
     return Path(vault) / STREAMS_REL / base(kind)
 
@@ -134,11 +150,15 @@ def own_file(vault, kind):
 
 def virtual_kind(path):
     """這個路徑是不是搬去流水檔的狀態檔；是回 (vault, kind)。"""
+    from kb._lib import machine
     p = Path(path)
     kind = LEGACY.get(p.name)
-    if kind is None or p.parent.name != ".system":
+    vault = None if kind is None else machine.vault_of(p)  # 副本在這台的夾裡（#110）：.system/機器/<夾>/<種類>.json
+    if vault is None and kind is not None and p.parent.name == machine.SYSTEM:  # 回合紀錄、程式內部的鍵還是舊寫法 .system/<種類>.json
+        vault = p.parent.parent
+    if vault is None:
         return None
-    return p.parent.parent, kind
+    return vault, kind
 
 
 def note_turn(vault, kind, turn_id):
@@ -162,7 +182,7 @@ def memo_sig(vault, kind):
     sig = [(f.name,) + _stat3(f) for f in _files(vault, base(kind))]
     if kind in SPLIT:
         sig.append(_stat3(local_path(vault, kind)))
-    sig += [_stat3(Path(vault) / legacy_rel(kind)), _stat3(_mirror_mark(vault, kind))]
+    sig += [_stat3(_machine_at(vault, legacy_rel(kind))), _stat3(_mirror_mark(vault, kind))]
     return tuple(sig)
 
 
@@ -181,7 +201,7 @@ def forget(vault=None, kind=None):
 # ---------- 本機那一半（清冊的掃描所見、待處理的原檔不見／讀不到） ----------
 
 def local_path(vault, kind):
-    return Path(vault) / LOCAL_REL / f"{kind}.json"
+    return _machine_at(vault, LOCAL_REL) / f"{kind}.json"
 
 
 def _read_local(vault, kind):
@@ -616,7 +636,7 @@ def _sig(files):
 
 
 def _cache_path(vault, kind):
-    return Path(vault) / LOCAL_REL / "cache" / f"{kind}.json"
+    return _machine_at(vault, LOCAL_REL) / "cache" / f"{kind}.json"
 
 
 def load(vault, kind):
@@ -656,7 +676,7 @@ def _mirror(vault, kind, st):
     try:
         from kb._lib.io import write_text_atomic
         for k in [kind] + [v for v, (b, _r) in VIEWS.items() if b == kind]:
-            legacy = Path(vault) / legacy_rel(k)
+            legacy = _machine_at(vault, legacy_rel(k))
             text = json.dumps(joined_doc(vault, k, st.records), ensure_ascii=False, indent=2) + "\n"
             if _swapped_copy(vault, k, legacy, text):
                 _keep_swapped(vault, legacy)
@@ -712,7 +732,7 @@ def remirror_local(vault, path):
     """path 是 .system/local/<種類>.json（有本機那一半的種類）：從流水檔加這一半重寫副本（#49，退回換回本機那一半之後）。
     不是就什麼都不做；讀不了照 _mirror 的規矩不中斷。"""
     try:
-        rel = Path(path).resolve().relative_to((Path(vault) / LOCAL_REL).resolve()).as_posix()
+        rel = Path(path).resolve().relative_to(_machine_at(vault, LOCAL_REL).resolve()).as_posix()
     except (ValueError, OSError):
         return
     kind = rel[:-len(".json")] if rel.endswith(".json") and "/" not in rel else None
@@ -729,12 +749,12 @@ def _sha(raw):
 
 
 def _mirror_mark(vault, kind):
-    return Path(vault) / LOCAL_REL / "cache" / f"{kind}.mirror"
+    return _machine_at(vault, LOCAL_REL) / "cache" / f"{kind}.mirror"
 
 
 def _mirror_edited(vault, kind, derived=None):
     """衍生副本被外部改過（手改、別的工具整份寫回）：回新內容的 dict；沒改過回 None；改壞了丟 ValueError。"""
-    legacy = Path(vault) / legacy_rel(kind)
+    legacy = _machine_at(vault, legacy_rel(kind))
     try:
         raw = legacy.read_bytes()
     except OSError:
@@ -1764,7 +1784,7 @@ def _note_turn_lines(vault, turn_id, items):
 
 def turn_items(vault, turn_id):
     """回合夾的 streams.jsonl：[{kind, id, seq}]。"""
-    p = Path(vault) / ".system" / "versions" / turn_id / "streams.jsonl"
+    p = _machine_at(vault, ".system/versions") / turn_id / "streams.jsonl"
     out = []
     try:
         for ln in p.read_text(encoding="utf-8").splitlines():
@@ -1997,7 +2017,7 @@ def _read_doc(vault, kind):
     st = load(vault, kind)
     joined = joined_doc(vault, kind, st.records)
     doc = _mirror_edited(vault, kind, joined)
-    legacy = Path(vault) / legacy_rel(kind)
+    legacy = _machine_at(vault, legacy_rel(kind))
     if doc is None:
         try:
             if not legacy.is_file():
@@ -2041,11 +2061,11 @@ def _keep_swapped(vault, legacy):
         from kb._lib import renders
         from kb._lib.io import write_text_atomic
         text = renders.masked(vault, legacy.read_bytes().decode("utf-8", errors="replace"))
-        folder = Path(vault) / HANDEDITS_REL
+        folder = _machine_at(vault, HANDEDITS_REL)
         folder.mkdir(parents=True, exist_ok=True)
         had = sorted((p for p in folder.glob(f"*-{name}") if p.is_file()), key=lambda p: (p.stat().st_mtime_ns, p.name))
         if had and had[-1].read_text(encoding="utf-8") == text:  # 副本重寫不成（被占用）時同一份不重複存、不洗 log（review 2）
-            return f"{HANDEDITS_REL}/{had[-1].name}"
+            return _machine_rel(vault, HANDEDITS_REL, had[-1].name)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         target, n = folder / f"{stamp}-{name}", 1
         while target.exists():
@@ -2058,8 +2078,8 @@ def _keep_swapped(vault, legacy):
                 old.unlink()
             except OSError:
                 pass
-        _log(vault, SWAPPED_LINE.format(name=name, saved=f"{HANDEDITS_REL}/{target.name}"))
-        return f"{HANDEDITS_REL}/{target.name}"
+        _log(vault, SWAPPED_LINE.format(name=name, saved=_machine_rel(vault, HANDEDITS_REL, target.name)))
+        return _machine_rel(vault, HANDEDITS_REL, target.name)
     except Exception as e:  # noqa: BLE001
         _log(vault, f"{name} 被外面換過，已照流水檔重寫；換掉的那份沒存成：{type(e).__name__}: {str(e)[:100]}")
         return None
@@ -2068,7 +2088,7 @@ def _keep_swapped(vault, legacy):
 def keep_copy(vault, kind):
     """吸收不成的時候（#78 第二輪裁定 6）：現在這份副本存到 handedits、副本照流水檔重寫；回存到哪（相對知識庫，沒存成回 None）。"""
     vault, kind = Path(vault), base(kind)
-    legacy = vault / legacy_rel(kind)
+    legacy = _machine_at(vault, legacy_rel(kind))
     saved = _keep_swapped(vault, legacy) if legacy.is_file() else None
     try:
         forget(vault, kind)
@@ -2090,7 +2110,7 @@ def adopt(vault, kind, via, absent_empty=False):
     absent_empty（倒回，第二輪裁定 7）：副本不在、流水檔在 → 那種原本是空的，吸收成空的（活著的筆全部照「不在整份裡」拿掉），副本照吸收後的流水檔畫出來。
     只給「記的時候沒副本也沒流水檔」的倒回用（entities._Undo.was_empty）：副本是衍生的，光看它不在不能當成空的。"""
     vault = Path(vault)
-    legacy = vault / legacy_rel(kind)
+    legacy = _machine_at(vault, legacy_rel(kind))
     if absent_empty and not legacy.is_file():
         if not exists(vault, kind):
             return 0
@@ -2174,8 +2194,8 @@ def migrate_kind(vault, kind, keep_legacy_dir=None):
     """舊的整份 JSON → 這台的流水檔（每筆一行 create、seq 1、base 0）；舊檔搬到 .system/legacy/。回轉了幾筆（沒舊檔回 0）。"""
     vault = Path(vault)
     kind = base(kind)
-    legacy = vault / KINDS[kind][0]
-    arch = [(v, vault / legacy_rel(v)) for v, (b, _r) in VIEWS.items() if b == kind]
+    legacy = _legacy_at(vault, KINDS[kind][0])
+    arch = [(v, _legacy_at(vault, legacy_rel(v))) for v, (b, _r) in VIEWS.items() if b == kind]
     if exists(vault, kind) or not (legacy.is_file() or any(p.is_file() for _v, p in arch)):
         return 0
     recs, moved = {}, []
@@ -2187,7 +2207,7 @@ def migrate_kind(vault, kind, keep_legacy_dir=None):
             if not isinstance(doc, dict):
                 raise ValueError("不是物件")
         except ValueError:  # 舊檔壞了：整份寫回的人（模組）本來就是要覆蓋它；壞的那份留在 legacy/，從空的開始
-            dest = vault / LEGACY_REL / (path.name + ".broken")
+            dest = _machine_at(vault, LEGACY_REL) / (path.name + ".broken")
             dest.parent.mkdir(parents=True, exist_ok=True)
             os.replace(path, dest)
             continue
@@ -2216,7 +2236,7 @@ def migrate_kind(vault, kind, keep_legacy_dir=None):
     with FileLock(path):
         _append(path, lines)
     for path in moved:
-        dest = vault / (keep_legacy_dir or LEGACY_REL) / path.name
+        dest = _machine_at(vault, keep_legacy_dir or LEGACY_REL) / path.name
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.replace(path, dest)

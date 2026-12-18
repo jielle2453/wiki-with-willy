@@ -7,6 +7,7 @@ from pathlib import Path
 from kb._lib import ledger
 from kb._lib.io import read_json
 from kb._lib.paths import plugin_root
+from kb._lib import machine
 
 DEFAULTS_REL = Path("config") / "defaults.json"
 # 使用者說一句就改的門檻與頻率（kb config show／set／reset，放寬甲 D-322 第 2 件）；其他鍵是保護用的，不給改。
@@ -54,7 +55,7 @@ def get(vault, key):
         if here is not None:
             return here
     try:
-        client = read_json(Path(vault) / CLIENT_REL, default={})
+        client = read_json(machine.at(vault, CLIENT_REL), default={})
     except ValueError as e:
         ledger.log_error(vault, f"config.json 讀不了，{key} 用預設 {default!r}：{type(e).__name__}: {e}")
         return default
@@ -81,7 +82,7 @@ def move_export_dir_to_env(vault):
     """遷移：config.json 的 agenda_export_dir 搬到這台的 env.json 並從 config.json 拿掉。回有沒有搬。"""
     from kb._lib import env
     from kb._lib.io import write_json_atomic
-    p = Path(vault) / CLIENT_REL
+    p = machine.at(vault, CLIENT_REL)
     cur = read_json(p, default={})
     if not isinstance(cur, dict) or not isinstance(cur.get("agenda_export_dir"), str):
         return False

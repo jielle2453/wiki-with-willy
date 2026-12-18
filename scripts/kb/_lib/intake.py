@@ -19,6 +19,7 @@ import shutil
 from pathlib import Path
 
 from kb._lib import credentials, inventory, output, turn
+from kb._lib import machine
 
 HOLD = inventory.HOLD  # 暫存區（D-324：原收件匣）
 
@@ -166,7 +167,7 @@ def _register(vault, place, turn_id, meta, fresh):
 def _sha_of_put(vault, put):
     """貼的內容還沒落地：先寫到暫存檔算指紋，比同名檔用。"""
     import secrets
-    tmp = Path(vault) / ".system" / "temp" / f"intake-{secrets.token_hex(4)}"
+    tmp = machine.at(vault, ".system/temp") / f"intake-{secrets.token_hex(4)}"
     tmp.parent.mkdir(parents=True, exist_ok=True)
     try:
         put(tmp)
@@ -314,7 +315,7 @@ def _move_periodic(vault, sources, cur, dest_dir, fn, turn_id, cwd):
     from kb._lib import sources as sources_lib
     from kb._lib.io import FileLock
     try:
-        with FileLock(Path(vault) / sources_lib.SOURCES_REL):
+        with FileLock(machine.at(vault, sources_lib.SOURCES_REL)):
             plan = se.plan_move(vault, sources, str(cur), cwd, dest=str(dest_dir), to_name=fn if fn != cur.name else None)
             se.do_move(vault, plan, turn_id, "move")
     except se.Conflict as e:

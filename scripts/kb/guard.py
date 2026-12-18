@@ -49,6 +49,7 @@ from pathlib import Path
 from kb._lib import cmdparse, config, credentials, sources as sources_lib
 from kb._lib.areas import HOLD_DIR
 from kb._lib.paths import inside, normalize, plugin_root
+from kb._lib import machine
 
 Decision = namedtuple("Decision", "decision zone reason_code reason ledger_rows vault")
 
@@ -1114,6 +1115,15 @@ CURLY_REASON = "PowerShell 會把彎引號（“ ” ‘ ’）當成引號拆�
 ERROR_REASON = "守門出錯，這次沒放行，已記在 hook-errors.log：改跑 kb selftest 看原因，修不好照核心規則請服務人員。"
 
 
+def _machine_marked(d):
+    """.system/機器/ 底下哪一台的夾裡有 sources.json（同 hooks/guard._marked）。"""
+    m = d / machine.ROOT_POSIX
+    try:
+        return any((x / "sources.json").is_file() for x in m.iterdir())  # 沒有這夾 iterdir 丟 OSError，不先 is_dir（裁定 26）
+    except OSError:
+        return False
+
+
 def find_vault(cwd):
     """從 cwd 往上找第一個含 .system/sources.json（或來源流水檔夾）的目錄；找不到回 None（不是在知識庫裡開的對話）。
     新 clone 只有流水檔、沒有 .gitignore 擋掉的衍生副本：先從流水檔補出副本再認（#39）。"""
@@ -1124,7 +1134,7 @@ def find_vault(cwd):
     except (OSError, ValueError):
         return None
     for d in [p, *p.parents]:
-        if (d / sources_lib.SOURCES_REL).is_file():
+        if (d / sources_lib.SOURCES_REL).is_file() or _machine_marked(d):  # 舊位置（還沒升級）或某台的夾裡有（#110）
             return d
         from kb._lib import streams
         if streams.exists(d, "sources"):  # 空的流水檔夾不算
@@ -1239,7 +1249,8 @@ def _verdict(zone, column, alias):
 
 
 def _profile_path(vault_n):
-    return vault_n.rstrip("/") + "/" + PROFILE_MD
+    """這台頁面夾裡的客戶設定檔（#110）；判斷規則不變，只換位置。"""
+    return normalize(str(machine.at(vault_n.rstrip("/"), PROFILE_MD)), None)
 
 
 def is_willy_file(zone, path, vault_n):
@@ -1288,7 +1299,7 @@ def in_workspace(path, vault_n):
     """normalize 過的 path 在工作區 .system/temp/office/ 底下（不含工作區根本身）：先照字串前綴判（測試後修正裁定 12：
     新庫還沒有這個夾也要放行）；工作區夾已存在時，磁碟上存在的部分 realpath 後還要在裡面（工作區裡的連結跳出去的不算）；
     還不存在時，存在的最近上層不能是被連結導走的。"""
-    root = vault_n.rstrip("/") + "/" + WORKSPACE_POSIX
+    root = normalize(str(machine.at(vault_n.rstrip("/"), WORKSPACE_POSIX)), None)  # 這台夾裡的工作區（#110）
     if path == root or not inside(path, root):
         return False
     if path[len(root) + 1:].split("/", 1)[0] == LO_PROFILE_DIR:
@@ -3639,7 +3650,7 @@ def _file_label(vault, arg):
     if _FILE_ID.match(text):
         try:
             import json
-            with open(os.path.join(str(vault), ".system", "inventory.json"), encoding="utf-8") as f:
+            with open(machine.at(vault, ".system/inventory.json"), encoding="utf-8") as f:
                 entries = json.load(f).get("entries") or []
             for e in entries:
                 if isinstance(e, dict) and e.get("id") == text and e.get("locations"):

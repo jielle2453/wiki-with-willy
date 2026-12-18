@@ -360,6 +360,17 @@ def ensure_web(vault=None):
     return got
 
 
+def run_web():
+    """立刻跑一次網頁排程（升級後換新版，#110 裁定 25）；成功回 True。"""
+    if not WINDOWS:
+        return False
+    try:
+        code, _out = _schtasks(["schtasks", "/run", "/tn", WEB_TASK])
+    except (Skipped, Failed):
+        return False
+    return code == 0
+
+
 def web_task_state():
     """kb web status 用，只查不改：ok 有且指令對；missing 沒有；stale 有但指的不是這一版或設定不同；
     unsupported 不是 Windows 或測試環境（設了 NO_SCHEDULE_ENV）。"""
@@ -420,7 +431,8 @@ def _vault_arg(xml):
 def is_vault(path):
     """這個夾本身是知識庫（標記跟守門的 find_vault 一樣，但不往上找）。"""
     p = Path(path)
-    if (p / ".system" / "sources.json").is_file():
+    from kb._lib import machine
+    if machine.at(p, ".system/sources.json").is_file():
         return True
     d = p / ".system" / "streams" / "sources"
     return d.is_dir() and any(d.glob("*.jsonl"))

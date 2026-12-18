@@ -14,6 +14,7 @@ from pathlib import Path
 from kb._lib import backup, config, turn
 from kb._lib import io as kio
 from kb._lib import paths
+from kb._lib import machine
 
 TURNS_REL = Path(".system") / "turns"
 
@@ -63,7 +64,7 @@ def _open_job_turns(vault):
 def _protected(vault):
     """目前回合、還沒答完的回合與還開著的 job 的回合代號。"""
     out = _open_job_turns(vault)
-    folder = Path(vault) / TURNS_REL
+    folder = machine.at(vault, TURNS_REL)
     if not folder.is_dir():
         return out
     for p in folder.glob("*.json"):
@@ -99,7 +100,7 @@ def plan(vault, now=None):
     days = config.get(vault, "versions_keep_days")
     keep_turns = config.get(vault, "versions_keep_turns")
     min_turns = config.get(vault, "versions_min_turns")
-    root = Path(vault) / turn.VERSIONS_REL
+    root = machine.at(vault, turn.VERSIONS_REL)
     rows = []
     # versions 本身或底下的回合夾是連結、junction 就不走、不清（B-572，跟 purge._version_dirs 一樣：跟進去會刪到庫外的檔）
     for d in sorted(root.iterdir()) if root.is_dir() and not _is_reparse(root) else []:

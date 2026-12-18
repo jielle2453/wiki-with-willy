@@ -53,7 +53,7 @@ def _mark(it, today, card=None):
     rep = agenda.REPEAT_TEXT.get((it.get("repeat") or {}).get("every")) if isinstance(it.get("repeat"), dict) else None
     return {
         "id": it.get("id"), "shape": "bar" if kind == "period" or start else "point", "kind": kind,
-        "start": start, "end": end, "date": it.get("date"), "time": it.get("time"), "text": it.get("text"),
+        "start": start, "end": end, "date": it.get("date"), "time": it.get("time"), "end_time": it.get("end_time"), "text": it.get("text"),
         "status": status, "late": late, "inferred": it.get("source") == "inferred",
         "repeat": rep, "hard": kind in HARD_KINDS,
         "entities": list(it.get("entities") or []),

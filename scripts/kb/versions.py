@@ -38,6 +38,7 @@ from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb._lib.areas import HOLD_DIR
 from kb._lib.io import read_json, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 ENTRY_LINES_MAX = 15
 CLI_LOCK_TIMEOUT = 30
@@ -126,7 +127,7 @@ def add_arguments(sub):
 def turns(vault):
     """由新到舊：{turn, dir, started, prompt_head, session_id, reverted, reverted_turn, entries}。
     session_id 讀 turn.json；空的照 batches.json 的 job 回合補（card-maker 的 job 回合算派工的對話，#20）。"""
-    root = Path(vault) / turn.VERSIONS_REL
+    root = machine.at(vault, turn.VERSIONS_REL)
     if not root.is_dir():
         return []
     out = []
@@ -278,10 +279,10 @@ def _folder_steps(vault, ops):
     state = {}
 
     def exists(rel):
-        return state[_fkey(rel)] if _fkey(rel) in state else (Path(vault) / rel).exists()
+        return state[_fkey(rel)] if _fkey(rel) in state else (machine.at(vault, rel)).exists()
 
     def is_file(rel):
-        return _fkey(rel) not in state and (Path(vault) / rel).is_file()
+        return _fkey(rel) not in state and (machine.at(vault, rel)).is_file()
     for op in reversed(ops):
         src, dst = op["from"], op.get("to")
         if op["op"] == "move":
@@ -865,9 +866,9 @@ def _prune_dirs(vault, rel):
 def _remove(vault, rel, acting_turn):
     """刪檔前先備進動作回合（action delete），再退一次救得回（D-074、D-011）。"""
     turn.backup(vault, rel, acting_turn, action="delete")
-    os.remove(Path(vault) / rel)
+    os.remove(machine.at(vault, rel))
     _prune_dirs(vault, rel)
-    _remirror(vault, Path(vault) / rel)  # #49 審查：那一回合才建的本機那一半被拿掉，副本也要跟著換
+    _remirror(vault, machine.at(vault, rel))  # #49 審查：那一回合才建的本機那一半被拿掉，副本也要跟著換
 
 
 def _rels_of(entries_):
@@ -912,7 +913,7 @@ def _unchanged_since_registered(vault, rel, entry):
     fps = entry.get("fingerprints") or []
     if not fps:
         return True
-    return inventory.sha256_of(Path(vault) / rel) == fps[-1].get("sha256")
+    return inventory.sha256_of(machine.at(vault, rel)) == fps[-1].get("sha256")
 
 
 def _reconcile(vault, rels, turn_id=None):
@@ -928,7 +929,7 @@ def _reconcile(vault, rels, turn_id=None):
         same = [e for e in data["entries"] if any(inventory.uri_key(loc.get("uri", "")) == key for loc in e.get("locations", []))]
         if not same:
             continue
-        present = (Path(vault) / rel).is_file()
+        present = (machine.at(vault, rel)).is_file()
         if not present and inventory.is_link(same[-1]) and same[-1].get("status") == "active":
             if turn_id:
                 turn.backup(vault, inventory.INVENTORY_POSIX, turn_id)
@@ -957,17 +958,17 @@ def _undo_revert_marks(vault, target):
     那次退回當時撤掉的標記（remarks）照原文標回去、成品改回 turn_reverted（B 段落差 10）。回這一次撤掉的 {回合: 標記原文}。"""
     original_turn = target["reverted_turn"]
     unmarked = {}
-    marker = Path(vault) / turn.VERSIONS_REL / original_turn / "reverted.json"
+    marker = machine.at(vault, turn.VERSIONS_REL) / original_turn / "reverted.json"
     if marker.is_file():
         unmarked[original_turn] = read_json(marker, {}) or {}
         marker.unlink()
     for again, content in (target.get("remarks") or {}).items():
-        if (Path(vault) / turn.VERSIONS_REL / again).is_dir():
-            write_json_atomic(Path(vault) / turn.VERSIONS_REL / again / "reverted.json", content or {})
+        if (machine.at(vault, turn.VERSIONS_REL) / again).is_dir():
+            write_json_atomic(machine.at(vault, turn.VERSIONS_REL) / again / "reverted.json", content or {})
     entries_ = inventory.load(vault)["entries"]
     back = [e["id"] for e in entries_
             if e.get("created_turn") == original_turn and e.get("status") == "turn_reverted"
-            and (rel := _rel_of(e)) and (Path(vault) / rel).is_file()]
+            and (rel := _rel_of(e)) and (machine.at(vault, rel)).is_file()]
     if back:
         inventory.set_status(vault, back, "active")
     again_ids = [e["id"] for e in entries_ if e.get("created_turn") in (target.get("remarks") or {})
@@ -991,7 +992,7 @@ def _linked_to(path, srcs):
 
 def revert_lock_path(vault):
     """revert 整段持的那把鎖（鎖檔是 .system/revert.lock）。"""
-    return Path(vault) / ".system" / "revert"
+    return machine.at(vault, ".system/revert")
 
 
 def _revert(vault, code, delete_outputs, as_json, conversation=False):
@@ -1134,7 +1135,7 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
                 removed.append(uri)
             continue
         rel = back(recorded)  # 記在搬過的夾裡的檔，夾改回去之後在舊位置
-        dst = Path(vault) / rel
+        dst = machine.at(vault, rel)
         is_z3 = _is_output(vault, rel, sources, ai_keys)
         if action in ("modify", "delete"):
             src = target["dir"] / "files" / recorded
@@ -1311,7 +1312,7 @@ def _delete_outputs(vault, code, as_json, conversation=False):
         if rel in touched:
             kept_msgs.append(TOUCHED_THIS_TURN.format(rel=rel))
             continue
-        if not (Path(vault) / rel).is_file():
+        if not (machine.at(vault, rel)).is_file():
             missing.append(rel)
             gone_ids.append(o["id"])
             continue
@@ -1540,7 +1541,7 @@ def _other_changed(vault, it):
     if not rel or not isinstance(rel, str):
         return None
     try:
-        backup = Path(vault) / turn.VERSIONS_REL / it["turn"] / "files" / rel if it.get("copy") else None
+        backup = machine.at(vault, turn.VERSIONS_REL) / it["turn"] / "files" / rel if it.get("copy") else None
         got = refresh.other_changed(vault, it["turn"], rel, backup)
     except Exception as e:  # noqa: BLE001  比不出來就照原本的退
         ledger.log_error(vault, f"退回前比別人改過失敗：{type(e).__name__}: {str(e)[:100]}", source="versions")
@@ -1686,20 +1687,20 @@ def _undo_finish(ctx, led, done):
         return
     stamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     for it in done:
-        vdir = Path(vault) / turn.VERSIONS_REL / it["turn"]
+        vdir = machine.at(vault, turn.VERSIONS_REL) / it["turn"]
         with kio.FileLock(vdir / "manifest.jsonl"):
             turn._append_line(vdir / "undone.jsonl", {"item": it["item"], "by_turn": rt, "time": stamp})
     undo_of = turn.turn_dir(vault, rt) / "undo_of.jsonl"
     for it in done:
         turn._append_line(undo_of, {"item": it["item"]})
     # 改回的是以前的「改回」本身（那個回合有 undo_of.jsonl）：它改回過的項目撤掉「已改回」記號，可以再改回
-    for tid in {it["turn"] for it in done if (Path(vault) / turn.VERSIONS_REL / it["turn"] / "undo_of.jsonl").is_file()}:
+    for tid in {it["turn"] for it in done if (machine.at(vault, turn.VERSIONS_REL) / it["turn"] / "undo_of.jsonl").is_file()}:
         _unmark(vault, led, tid)
 
 
 def _unmark(vault, led, acting_tid):
     for tid in led.tids:
-        path = Path(vault) / turn.VERSIONS_REL / tid / "undone.jsonl"
+        path = machine.at(vault, turn.VERSIONS_REL) / tid / "undone.jsonl"
         rows = items._read_lines(path)
         keep = [r for r in rows if r.get("by_turn") != acting_tid]
         if len(keep) != len(rows):
@@ -1944,7 +1945,7 @@ def _undo_record_item(ctx, it):
         return _undo_stream_item(ctx, it)
     vault, rt = ctx["vault"], ctx["rt"]
     path, key = it["file"], it["key"]
-    target = Path(vault) / path
+    target = machine.at(vault, path)
     list_key = items.RECORD_FILES[path]
     with kio.FileLock(target):
         data = read_json(target, {}) or {}
@@ -1977,7 +1978,7 @@ OW_NOTHING = "沒有找到被改回舊值的改動"
 OW_NOT_FOUND = "找不到這一行：{code}"
 OW_KIND_WORDS = {"agenda": "日程", "entities": "實體", "statements": "口述", "rulings": "裁示", "findings": "發現", "pending": "待處理",
                  "profile": "設定檔", "sources": "來源", "inventory": "清冊", "card_base": "卡的基準", "set_aside": "先不要"}
-OW_FIELD_WORDS = {"date": "日期", "start": "開始", "time": "時間", "text": "說明", "status": "狀態", "note": "備註", "entities": "掛的實體",
+OW_FIELD_WORDS = {"date": "日期", "start": "開始", "time": "時間", "end_time": "結束時間", "text": "說明", "status": "狀態", "note": "備註", "entities": "掛的實體",
                   "name": "名稱", "type": "類型", "owner": "負責人", "whose": "給誰", "tags": "標籤", "checklist": "子項目"}
 OW_SUB_WORDS = {"done": "打勾", "text": "文字", "del": "拿掉"}
 _OW_DATE = re.compile(r"^\d{4}-(\d\d-\d\d)$")

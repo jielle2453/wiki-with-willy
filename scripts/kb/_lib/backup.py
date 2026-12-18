@@ -19,6 +19,7 @@ import re
 import shutil
 import tempfile
 import zipfile
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from kb._lib import io as kio
 from kb._lib import paths
 from kb._lib import sources as sources_lib
 from kb._lib import vault as vault_lib
+from kb._lib import machine
 
 META_NAME = "wiki-with-willy-backup.json"
 SNAPSHOT_REL = ".system/snapshots"
@@ -68,7 +70,7 @@ def _version_tuple(text):
 
 
 def lock_path(vault):
-    return Path(vault) / LOCK_REL
+    return machine.at(vault, LOCK_REL)
 
 
 @contextlib.contextmanager
@@ -110,7 +112,8 @@ def _is_link(path):
 
 
 def _excluded(rel):
-    return any(rel == d or rel.startswith(d + "/") for d in EXCLUDED_DIRS) or rel.endswith(".lock")
+    return any(rel == d or rel.startswith(d + "/") for d in EXCLUDED_DIRS) or rel.endswith(".lock") \
+        or any(machine.logical(rel) == d or machine.logical(rel).startswith(d + "/") for d in EXCLUDED_DIRS)  # 各台夾裡的（#110）
 
 
 def collect(vault):
@@ -215,7 +218,7 @@ def verify(zip_path, full=True):
         with zipfile.ZipFile(str(zip_path)) as z:
             bad = z.testzip() if full else None
             names = z.namelist()
-    except (zipfile.BadZipFile, OSError, RuntimeError, EOFError, ValueError) as e:
+    except (zipfile.BadZipFile, OSError, RuntimeError, EOFError, ValueError, zlib.error) as e:  # 壓縮資料壞了丟 zlib.error
         raise Refused(BROKEN.format(why=_why_zip(e))) from None
     if bad:
         raise Refused(BROKEN.format(why=f"{Path(bad).name} 讀不出來"))
@@ -472,7 +475,7 @@ def snapshot(vault, reason, rotate=True, protect=()):
     protect 是輪替時不刪的快照（來源是快照時，T-6）。"""
     if reason not in REASON_TEXT:
         raise ValueError(f"快照的原因只收 restore、upgrade：{reason}")
-    folder = Path(vault) / SNAPSHOT_REL
+    folder = machine.at(vault, SNAPSHOT_REL)
     folder.mkdir(parents=True, exist_ok=True)
     for t in stale_tmps(vault):  # 上次拍到一半被殺留下的（D-580 裁定 10）；呼叫端拿著鎖，沒有別人在寫
         try:
@@ -507,13 +510,13 @@ def rotate_snapshots(vault, protect=()):
 
 def stale_tmps(vault):
     """快照夾裡沒寫完的 *.zip.tmp（拍到一半被殺留下的）。"""
-    folder = Path(vault) / SNAPSHOT_REL
+    folder = machine.at(vault, SNAPSHOT_REL)
     return sorted(folder.glob("*.zip.tmp")) if folder.is_dir() else []
 
 
 def snapshots(vault):
     """快照路徑，新的在前。"""
-    folder = Path(vault) / SNAPSHOT_REL
+    folder = machine.at(vault, SNAPSHOT_REL)
     if not folder.is_dir():
         return []
     return sorted((p for p in folder.glob("*.zip") if _snapshot_key(p)), key=_snapshot_key, reverse=True)

@@ -25,6 +25,7 @@ from pathlib import Path
 
 from kb._lib import archive, hand, ledger, renders
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 PENDING_POSIX = ".system/pending.json"
 MD_POSIX = "系統/待處理.md"
@@ -68,7 +69,7 @@ _now = _now_default  # 測試換掉它排新舊
 
 
 def _path(vault):
-    return Path(vault) / PENDING_POSIX
+    return machine.at(vault, PENDING_POSIX)
 
 
 def load(vault):
@@ -453,7 +454,7 @@ def render(vault, data=None, asks=None, turn_id=None):
     """寫 系統/待處理.md 並記指紋（_lib/renders；有 turn_id 時 renders.json 先備進回合，退回後兩邊一致）。"""
     data = data if data is not None else load(vault)
     text = render_text(vault, data, asks)
-    target = Path(vault) / MD_POSIX
+    target = machine.at(vault, MD_POSIX)
     target.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomic(target, text)
     renders.record(vault, MD_POSIX, text, turn_id=turn_id, lines=item_lines(data, vault))

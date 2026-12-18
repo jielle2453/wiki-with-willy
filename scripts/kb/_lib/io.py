@@ -12,6 +12,53 @@ REPLACE_RETRIES = 20
 REPLACE_WAIT = 0.1
 LOCK_TIMEOUT = 3  # hook timeout 10 秒，鎖等不到就要讓 before_write 回 backup_failed（第一輪 M1）
 STALE_LOCK_SECONDS = 30
+OWNER_CHECK_SECONDS = 0.5  # 等鎖時多久讀一次鎖檔看持有者還在不在（G 槽讀一次不便宜）
+
+
+def pid_alive(pid):
+    """這個 pid 的行程還在嗎；判不出來當還在（寧可等）。Windows 不用 os.kill：signal 0 在 Windows 會結束那個行程。"""
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ctypes.get_last_error() != 87  # 87 參數錯：沒有這個 pid；拒絕存取等其他錯當還在
+    try:
+        code = wintypes.DWORD()
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return True
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(h)
+
+
+def _host():
+    import socket
+    return socket.gethostname()
+
+
+def _owner_gone(path):
+    """鎖檔記的持有者（pid 電腦名稱）是這台、而且程序已經不在（hook 被取消，#110 裁定 28）。別台的、讀不到、舊格式回 False。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            pid, host = f.read(200).split(None, 1)
+        return host.strip() == _host() and not pid_alive(int(pid))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
 
 
 def read_text(path, encoding="utf-8"):
@@ -45,10 +92,11 @@ _RECOVERING = set()  # 正在還原的檔：還原過程中又讀到同一個檔
 
 
 def _recover_for(path):
+    from kb._lib import machine
     p = Path(path)
-    if p.suffix != ".json" or p.parent.name != ".system":
+    vault = machine.vault_of(p) if p.suffix == ".json" else None  # 這台夾裡的 *.json（#110）
+    if vault is None:
         return None
-    vault = p.parent.parent
     try:
         if not recover_json(vault, f".system/{p.name}")["ok"]:
             return None
@@ -71,11 +119,13 @@ def _candidates(vault, rel):
     """由新到舊找這個檔的備份：[(來源說明, 位元組)]（用到才讀）：回合備份 versions/*/files/<rel> → 快照 → 最近的 kb backup zip。"""
     import zipfile
     from kb._lib import backup, turn
-    root = Path(vault) / turn.VERSIONS_REL
+    from kb._lib import machine
+    keys = list(dict.fromkeys([machine.legacy_to_new(vault, rel), machine.logical(rel)]))  # 舊備份認舊鍵（#110 裁定 4）
+    root = machine.at(vault, turn.VERSIONS_REL)
     if root.is_dir():
         for d in sorted((x for x in root.iterdir() if x.is_dir()), key=lambda x: x.name, reverse=True):
-            f = d / "files" / rel
-            if f.is_file():
+            f = next((d / "files" / k for k in keys if (d / "files" / k).is_file()), None)
+            if f is not None:
                 try:
                     yield "回合備份", f.read_bytes()
                 except OSError:
@@ -88,7 +138,10 @@ def _candidates(vault, rel):
     for label, z in zips:
         try:
             with zipfile.ZipFile(str(z)) as zf:
-                yield label, zf.read(rel)
+                names = set(zf.namelist())
+                k = next((k for k in keys if k in names), None)
+                if k is not None:
+                    yield label, zf.read(k)
         except (OSError, KeyError, ValueError, zipfile.BadZipFile, RuntimeError):
             continue
 
@@ -140,14 +193,16 @@ def recover_json(vault, rel):
     找到就把壞的留在 .system/broken/<時間>-<檔名>、換回去、記工作日誌程式段；都找不到：inventory.json 從檔案卡、entities.json 從綜合卡重建
     （沒有卡可重建就不動），其他回錯誤句。回 {"ok","source"（回合備份｜快照｜備份｜重建）,"broken"（壞的留在哪）,"message"}。
     不持鎖（原子寫），同一個檔還原中再被讀到直接回失敗。"""
+    from kb._lib import machine
     vault = Path(vault)
+    rel = machine.logical(rel)  # 對照表、備份都用舊寫法認；寫回這台的夾（#110）
     key = (str(vault), rel)
     name = Path(rel).name
     if key in _RECOVERING:
         return {"ok": False, "source": None, "broken": None, "message": CANT_RECOVER.format(name=name)}
     _RECOVERING.add(key)
     try:
-        target = vault / rel
+        target = machine.at(vault, rel)
         data = source = None
         try:
             for label, raw in _candidates(vault, rel):
@@ -164,8 +219,8 @@ def recover_json(vault, rel):
             return {"ok": False, "source": None, "broken": None, "message": CANT_RECOVER.format(name=name)}
         broken = None
         if target.is_file():
-            broken = f"{BROKEN_REL}/{datetime.now():%Y%m%d-%H%M%S}-{name}"
-            (vault / BROKEN_REL).mkdir(parents=True, exist_ok=True)
+            broken = machine.legacy_to_new(vault, f"{BROKEN_REL}/{datetime.now():%Y%m%d-%H%M%S}-{name}")
+            (vault / broken).parent.mkdir(parents=True, exist_ok=True)
             (vault / broken).write_bytes(target.read_bytes())
         write_text_atomic(target, data)
         _log(vault, rel, source, broken)
@@ -179,11 +234,11 @@ def recover_json(vault, rel):
 def _log(vault, rel, source, broken):
     """工作日誌程式段；記不了不影響還原。"""
     try:
-        from kb._lib import journal
+        from kb._lib import journal, machine
         word = journal.SYSTEM_WORDS.get(rel, rel)
         how = "從卡重建了一份" if source == "重建" else f"換回{source}裡最近一份讀得懂的"
         journal.record_program(vault, f"{word}的檔壞了，{how}" + (f"；壞的那份留在 {broken}" if broken else ""),
-                               [{"path": rel, "action": "modify"}], "recover")
+                               [{"path": machine.legacy_to_new(vault, rel), "action": "modify"}], "recover")
     except Exception:  # noqa: BLE001
         pass
 
@@ -233,17 +288,30 @@ class FileLock:
 
     def __enter__(self):
         start = time.time()
+        checked = 0.0
         while True:
             if time.time() - start > self.timeout:  # 逾時檢查在每一圈最前面（R2-1）
                 raise TimeoutError(f"等待檔案鎖逾時：{self.path}")
             try:
                 self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(self.fd, f"{os.getpid()} {_host()}".encode("utf-8"))  # 持有者：被中斷時下一個人認得出來
+                except OSError:
+                    pass
                 return self
             except FileExistsError:
                 pass
             except PermissionError:
                 if not os.path.exists(self.path):
                     raise  # 鎖檔根本建不起來（回合夾不可寫）：直接丟給呼叫端，不當成有人持鎖（R2-1）
+            if time.time() - checked >= OWNER_CHECK_SECONDS:
+                checked = time.time()
+                if _owner_gone(self.path):
+                    try:
+                        os.remove(self.path)
+                    except OSError:
+                        pass
+                    continue
             try:
                 if time.time() - os.path.getmtime(self.path) > self.stale:
                     try:

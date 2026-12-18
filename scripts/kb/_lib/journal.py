@@ -24,6 +24,7 @@ from kb._lib import ledger as ledger_mod
 from kb._lib.areas import HOLD_DIR
 from kb._lib import io as kio
 from kb._lib.io import FileLock, write_text_atomic
+from kb._lib import machine
 
 JOURNAL_REL = Path(".system") / "journal"
 RENDER_REL = Path("系統") / "工作日誌"
@@ -91,11 +92,11 @@ def month_of(turn_id):
 
 
 def jsonl_path(vault, month):
-    return Path(vault) / JOURNAL_REL / f"{month}.jsonl"
+    return machine.at(vault, JOURNAL_REL) / f"{month}.jsonl"
 
 
 def md_path(vault, month):
-    return Path(vault) / RENDER_REL / f"{month}.md"
+    return machine.at(vault, RENDER_REL) / f"{month}.md"
 
 
 def _load(vault, month, log=True):
@@ -564,7 +565,7 @@ def changed_text(changed):
 
 def months(vault):
     """有 jsonl 的月，由舊到新。"""
-    d = Path(vault) / JOURNAL_REL
+    d = machine.at(vault, JOURNAL_REL)
     if not d.is_dir():
         return []
     return sorted(p.stem for p in d.glob("*.jsonl") if re.fullmatch(r"\d{4}-\d{2}", p.stem))
@@ -658,7 +659,7 @@ def scrub(vault, mask, mention=None, keep=()):
     （第五輪：回答裡列了那些卡的標題、編號的回合也算）；prompt 讓 mention 說有提到的整欄換（第七輪：客戶會把 AI 的話貼回來），
     keep 裡的回合（排除那一句、清那一句）的 prompt 不動。
     鎖住讀改寫、壞行照舊留著，改到的月重渲染（_locked_edit）。mask(text) 回換過的字串。回改到幾段。"""
-    root = Path(vault) / JOURNAL_REL
+    root = machine.at(vault, JOURNAL_REL)
     if not root.is_dir():
         return 0
     total = 0
@@ -712,7 +713,7 @@ def mask_saved(vault, values, session_id):
     檔裡沒有這個值的月不鎖不讀；改到的月重渲染（_locked_edit）。回改到幾行。"""
     if not session_id:
         return 0
-    root = Path(vault) / JOURNAL_REL
+    root = machine.at(vault, JOURNAL_REL)
     if not root.is_dir():
         return 0
     needles = [w for v in values for w in (str(v), json.dumps(str(v), ensure_ascii=False)[1:-1]) if w]

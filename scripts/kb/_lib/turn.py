@@ -18,11 +18,13 @@ from pathlib import Path
 
 from kb._lib import config, credentials, ledger, unlock
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 TURNS_REL = Path(".system") / "turns"
 VERSIONS_REL = Path(".system") / "versions"
 CURRENT_NAME = "current.json"
 BACKUP_FAILED_REASON = "備份失敗，這次不寫。說「檢查」我看原因"
+LOCK_BUSY_REASON = "上一步還在寫或剛被中斷，鎖還沒放開，這次先不寫；再說一次就好"  # #110 裁定 28
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -36,11 +38,11 @@ def _safe_sid(session_id):
 
 
 def _session_file(vault, session_id):
-    return Path(vault) / TURNS_REL / f"{_safe_sid(session_id)}.json"
+    return machine.at(vault, TURNS_REL) / f"{_safe_sid(session_id)}.json"
 
 
 def _current_file(vault):
-    return Path(vault) / TURNS_REL / CURRENT_NAME
+    return machine.at(vault, TURNS_REL) / CURRENT_NAME
 
 
 def prompt_head(vault, prompt):
@@ -92,7 +94,7 @@ def start(vault, session_id, prompt, inherit=None, transcript=None):
         for flag in MARK_FLAGS:  # 同一句話跑過整理、按過停止，退回自己後照樣認得（answer 裁定 21）
             if inherit.get(flag):
                 data[flag] = True
-    (Path(vault) / TURNS_REL).mkdir(parents=True, exist_ok=True)
+    (machine.at(vault, TURNS_REL)).mkdir(parents=True, exist_ok=True)
     if session_id:
         old = _read_turn(_session_file(vault, session_id))
         if old and old.get(SESSION_FLAG):
@@ -144,7 +146,7 @@ def _latest_turn_time(vault, session_id, now):
     for t in (_read_turn(_session_file(vault, session_id)) if session_id else None, _read_turn(_current_file(vault))):
         if t:
             ids.append(t.get("turn"))
-    root = Path(vault) / VERSIONS_REL
+    root = machine.at(vault, VERSIONS_REL)
     if root.is_dir():
         ids.extend(p.name for p in root.iterdir() if p.is_dir())
     times = []
@@ -242,7 +244,7 @@ def _now_file(vault):
     """這次呼叫的「目前回合檔」：有 --session 是那個對話的 turns/<sid>.json，沒有是 current.json（D-506）。
     --via obsidian／web 沒有對話：回一個永遠不存在的檔，讀目前回合的（mark、touch、last、_set）全落空，不會記到正在回答的對話上。"""
     if VIA:
-        return Path(vault) / TURNS_REL / f"via-{VIA}.none"
+        return machine.at(vault, TURNS_REL) / f"via-{VIA}.none"
     return _session_file(vault, SESSION) if SESSION else _current_file(vault)
 
 
@@ -285,7 +287,7 @@ def _write_turn(vault, data):
 
 
 def _meta_file(vault, turn_id):
-    return Path(vault) / VERSIONS_REL / str(turn_id) / "turn.json"
+    return machine.at(vault, VERSIONS_REL) / str(turn_id) / "turn.json"
 
 
 def exists(vault, turn_id):
@@ -315,7 +317,7 @@ def turn_data(vault, turn_id):
 
 def _turn_lock(vault, turn_id):
     """回合檔讀改寫的鎖：那個回合還是哪個 session 的目前回合就鎖那個 session 檔（跟 mark 同一把），否則鎖 versions 那份。"""
-    d = Path(vault) / TURNS_REL
+    d = machine.at(vault, TURNS_REL)
     for p in sorted(d.glob("*.json")) if d.is_dir() else []:
         if p.name == CURRENT_NAME:
             continue
@@ -547,12 +549,12 @@ def rel_path(vault, target, cwd):
     nc_t, nc_v = os.path.normcase(real_t), os.path.normcase(real_v).rstrip("\\/")
     if not nc_t.startswith(nc_v + os.sep):
         raise ValueError(f"不在總資料夾裡：{target}")
-    return real_t[len(nc_v) + 1:].replace("\\", "/")
+    return machine.logical(real_t[len(nc_v) + 1:].replace("\\", "/"))  # 這台夾裡的檔一律回舊寫法的鍵（#110）
 
 
 def turn_dir(vault, turn_id, info=None):
     """.system/versions/<turn_id>/，第一次建時寫 turn.json。接著原回合的回合帶 journal_turn，redact 才找得到整條鏈（R3-L2）。"""
-    vdir = Path(vault) / VERSIONS_REL / turn_id
+    vdir = machine.at(vault, VERSIONS_REL) / turn_id
     vdir.mkdir(parents=True, exist_ok=True)
     meta = vdir / "turn.json"
     if not meta.exists():
@@ -570,7 +572,7 @@ def turn_dir(vault, turn_id, info=None):
 
 
 def _find_turn(vault, turn_id):
-    d = Path(vault) / TURNS_REL
+    d = machine.at(vault, TURNS_REL)
     if not d.is_dir():
         return None
     for p in [d / CURRENT_NAME, *sorted(d.glob("*.json"))]:
@@ -582,7 +584,7 @@ def _find_turn(vault, turn_id):
 
 def entries(vault, turn_id):
     """讀 manifest.jsonl。半截行跳過並寫一行 hook-errors.log，不讓之後全部 deny（第一輪 L4）。"""
-    m = Path(vault) / VERSIONS_REL / turn_id / "manifest.jsonl"
+    m = machine.at(vault, VERSIONS_REL) / turn_id / "manifest.jsonl"
     if not m.is_file():
         return []
     rows = []
@@ -612,7 +614,8 @@ def backup(vault, rel, turn_id, action=None, by=None, link_from=None):
     """
     if by not in (None, "program"):
         raise ValueError(f"backup 的 by 只收 program：{by!r}")
-    target = Path(vault) / rel
+    rel = machine.logical(str(rel).replace("\\", "/"))  # 回合備份的鍵一律舊寫法（.system/<檔>）：舊備份照認、換電腦夾名不影響（#110 裁定 4）
+    target = machine.at(vault, rel)
     from kb._lib import streams
     virtual = streams.virtual_kind(target)
     if virtual is not None and target.is_file() and not streams.exists(*virtual):
@@ -728,7 +731,7 @@ def _note_write(vault, vdir, turn_id, rel):
 def writes(vault, turn_id):
     """讀 writes.jsonl（#20 裁定 4：同回合同路徑第二次以後的寫入，一個路徑一行 {path, time}，時間是最後一次）；壞行跳過並寫一行 hook-errors.log。
     manifest 只記第一次（備份），退回的重疊檢查要知道這回合最後一次寫是什麼時候。"""
-    path = Path(vault) / VERSIONS_REL / turn_id / "writes.jsonl"
+    path = machine.at(vault, VERSIONS_REL) / turn_id / "writes.jsonl"
     if not path.is_file():
         return []
     rows = []
@@ -774,7 +777,7 @@ def record_folder(vault, turn_id, op, src, dst=None):
 
 def folders(vault, turn_id):
     """讀 folders.jsonl（照記的順序）；壞行跳過並寫一行 hook-errors.log（同 entries）。"""
-    path = Path(vault) / VERSIONS_REL / turn_id / "folders.jsonl"
+    path = machine.at(vault, VERSIONS_REL) / turn_id / "folders.jsonl"
     if not path.is_file():
         return []
     rows = []
@@ -822,7 +825,7 @@ def record_move(vault, turn_id, op, kind, from_uri, to_uri=None):
 
 def moves(vault, turn_id):
     """讀 moves.jsonl（照記的順序）；壞行跳過並寫一行 hook-errors.log（同 folders）。"""
-    path = Path(vault) / VERSIONS_REL / turn_id / "moves.jsonl"
+    path = machine.at(vault, VERSIONS_REL) / turn_id / "moves.jsonl"
     if not path.is_file():
         return []
     rows = []
@@ -859,7 +862,7 @@ def record_detected(vault, turn_id, rows):
 
 def detected(vault, turn_id):
     """讀 detected.jsonl（照記的順序）；壞行跳過並寫一行 hook-errors.log（同 moves）。"""
-    path = Path(vault) / VERSIONS_REL / turn_id / "detected.jsonl"
+    path = machine.at(vault, VERSIONS_REL) / turn_id / "detected.jsonl"
     if not path.is_file():
         return []
     rows = []
@@ -886,7 +889,7 @@ def zone_of(vault, rel, sources=None):
     from kb._lib.paths import normalize
     if sources is None:
         sources = sources_lib.load(vault)
-    zone, _alias = guard.classify(normalize(str(Path(vault) / rel), None), normalize(str(vault), None), sources)
+    zone, _alias = guard.classify(normalize(str(machine.at(vault, rel)), None), normalize(str(vault), None), sources)
     return zone
 
 
@@ -910,7 +913,7 @@ def before_write(vault, target, cwd, zone, session_id, turn_id=None):
             return False, "backup_failed", BACKUP_FAILED_REASON
         return True, "", ""
     rel = rel_path(vault, target, cwd)
-    if zone == "Z1" and (Path(vault) / rel).is_file():
+    if zone == "Z1" and (machine.at(vault, rel)).is_file():
 
         def count(data):  # 記在鎖裡
             done = list(data.get("ai_synthesis") or [])
@@ -919,9 +922,12 @@ def before_write(vault, target, cwd, zone, session_id, turn_id=None):
             data["ai_synthesis"] = done + [rel]
             return True
         change_turn(vault, t["turn"], count)
+    if rel.startswith("檔案索引/"):
+        from kb._lib import cards
+        cards.mark_index_pending(vault)
     try:
         backup(vault, rel, t["turn"], None)
-    except OSError as e:
+    except OSError as e:  # 鎖等不到說實話（#110 裁定 28；死掉的同台持有者 FileLock 已接手，不重試：再等 3 秒會撞 hook 上限）
         ledger.log_error(vault, f"backup_failed {rel}: {type(e).__name__}: {e}")
-        return False, "backup_failed", BACKUP_FAILED_REASON
+        return False, "backup_failed", LOCK_BUSY_REASON if isinstance(e, TimeoutError) else BACKUP_FAILED_REASON
     return True, "", ""

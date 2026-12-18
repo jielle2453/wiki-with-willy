@@ -23,6 +23,7 @@ from pathlib import Path
 
 from kb._lib import config
 from kb._lib.paths import plugin_root
+from kb._lib import machine
 
 TEMP_POSIX = ".system/temp"
 OFFICE_DIR = "office"
@@ -392,7 +393,7 @@ def _is_reparse(path):
 
 
 def office_root(vault):
-    return Path(vault) / TEMP_POSIX / OFFICE_DIR
+    return machine.at(vault, TEMP_POSIX) / OFFICE_DIR
 
 
 def workspace(vault, turn_id, make=True):
@@ -401,7 +402,7 @@ def workspace(vault, turn_id, make=True):
         raise Refused("回合代號不對，工作區建不起來")
     root = office_root(vault)
     ws = root / str(turn_id)
-    for p in (Path(vault) / TEMP_POSIX, root, ws):
+    for p in (machine.at(vault, TEMP_POSIX), root, ws):
         if _is_reparse(p):
             raise Refused("暫存位置不對")
     if make:
@@ -438,7 +439,7 @@ def inside(path, root):
 
 
 def in_temp(vault, path):
-    return inside(path, Path(vault) / TEMP_POSIX)
+    return inside(path, machine.at(vault, TEMP_POSIX))
 
 
 def resolve_arg(path, cwd=None):

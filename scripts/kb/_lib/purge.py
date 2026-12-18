@@ -36,6 +36,7 @@ from kb._lib import agenda, card_base, cards, entities, findings, inventory, jou
 from kb._lib import sources as sources_lib
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
 from kb._lib.paths import decode_uri, long_path, normalize
+from kb._lib import machine
 
 PURGED = journal.PURGED_TEXT
 TEMP_POSIX = ".system/temp"
@@ -69,7 +70,7 @@ def _is_reparse(path):
 
 def _version_dirs(vault):
     """versions 底下的回合夾；連結與 junction 跳過、不跟（第二輪修：跟進去會刪到庫外的檔）。"""
-    root = Path(vault) / turn.VERSIONS_REL
+    root = machine.at(vault, turn.VERSIONS_REL)
     if not root.is_dir() or _is_reparse(root):
         return []
     return sorted(p for p in root.iterdir() if p.is_dir() and not _is_reparse(p) and not _is_reparse(p / "files"))
@@ -154,7 +155,7 @@ def _write_row(vault, alias, spec, turn_id, change):
         for ex in src.get("excludes") or []:
             if ex.get("spec") == spec and change(ex):
                 turn.backup(vault, sources_lib.SOURCES_REL, turn_id)
-                write_json_atomic(Path(vault) / sources_lib.SOURCES_REL, raw)
+                write_json_atomic(machine.at(vault, sources_lib.SOURCES_REL), raw)
                 return True
     return False
 
@@ -191,7 +192,7 @@ def blocking(vault, ids):
     for eid, rels in sorted(entities.synthesis_files(vault).items()):
         for rel in rels:
             try:
-                text = (Path(vault) / rel).read_text(encoding="utf-8")
+                text = (machine.at(vault, rel)).read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
             if _refs(text, ids):
@@ -236,7 +237,7 @@ def pending_detail(vault, alias, spec):
     for eid, rels in sorted(entities.synthesis_files(vault).items()):
         for rel in rels:
             try:
-                lines = cards.parse_front((Path(vault) / rel).read_text(encoding="utf-8")).get("整理到")
+                lines = cards.parse_front((machine.at(vault, rel)).read_text(encoding="utf-8")).get("整理到")
             except (OSError, ValueError, UnicodeDecodeError):
                 continue
             hit = [str(x).split(" ")[0] for x in lines or [] if str(x).split(" ")[0] in ids] if isinstance(lines, list) else []
@@ -390,7 +391,7 @@ def _entity_fields(vault, ids, turn_id):
 def _pending_md(data):
     with tempfile.TemporaryDirectory() as d:
         pending.render(d, data)
-        return (Path(d) / pending.MD_POSIX).read_text(encoding="utf-8")
+        return (machine.at(Path(d), pending.MD_POSIX)).read_text(encoding="utf-8")
 
 
 # ---------- 清 ----------
@@ -414,7 +415,7 @@ def _current_state(vault, ids, turn_id, counts):
                  "findings", counts["findings"] + findings._mutate(vault, turn_id, f_change))),
              (entities.ENTITIES_POSIX, lambda: _entity_fields(vault, ids, turn_id)))
     for rel, act in parts:
-        if (Path(vault) / rel).exists():
+        if (machine.at(vault, rel)).exists():
             try:
                 act()
             except (OSError, ValueError):
@@ -486,7 +487,7 @@ def _lint_files(vault, ids, words, turn_id, counts, plain=None, derived=(), gone
     plain = plain or words
 
     def f_archive():
-        p = Path(vault) / findings.ARCHIVE_POSIX
+        p = machine.at(vault, findings.ARCHIVE_POSIX)
         if not p.exists():
             return
         with FileLock(p):
@@ -498,7 +499,7 @@ def _lint_files(vault, ids, words, turn_id, counts, plain=None, derived=(), gone
                 counts["findings"] += n
 
     def s_archive():
-        p = Path(vault) / statements.ARCHIVE_POSIX
+        p = machine.at(vault, statements.ARCHIVE_POSIX)
         if not p.exists():
             return
         with FileLock(p):
@@ -522,7 +523,7 @@ def _lint_files(vault, ids, words, turn_id, counts, plain=None, derived=(), gone
 
     def set_aside():
         from kb._lib import plan
-        p = Path(vault) / plan.SET_ASIDE_POSIX
+        p = machine.at(vault, plan.SET_ASIDE_POSIX)
         if not p.exists():
             return
         with FileLock(p):
@@ -534,7 +535,7 @@ def _lint_files(vault, ids, words, turn_id, counts, plain=None, derived=(), gone
     dropped_pages = set()
 
     def renders_json():
-        p = Path(vault) / renders.RENDERS_POSIX
+        p = machine.at(vault, renders.RENDERS_POSIX)
         if not p.exists():
             return
         with FileLock(p):  # 自己讀寫（renders._edit 會吞寫入失敗，這裡要算進沒清完）
@@ -557,7 +558,7 @@ def _lint_files(vault, ids, words, turn_id, counts, plain=None, derived=(), gone
                 write_json_atomic(p, new)
 
     def pending_texts():
-        if not (Path(vault) / pending.PENDING_POSIX).exists():
+        if not (machine.at(vault, pending.PENDING_POSIX)).exists():
             return
         # 沒改到也重寫一次：待處理.md 的「整理時要問你的」照遮過的寫
         pending._edit(vault, turn_id, lambda items: _mask_pending(items, words, derived, gone) or True)
@@ -575,7 +576,7 @@ def _lint_files(vault, ids, words, turn_id, counts, plain=None, derived=(), gone
         _obsidian_traces(vault, ids, folder, counts)
 
     def texts():
-        for folder in (Path(vault) / renders.HANDEDITS_POSIX, Path(vault) / "系統" / "健檢報告"):
+        for folder in (machine.at(vault, renders.HANDEDITS_POSIX), machine.at(vault, "系統/健檢報告")):
             for f in sorted(folder.glob("*")) if folder.is_dir() else []:
                 if f.is_file() and not _is_link(f):
                     _mask_file(f, words, counts)
@@ -779,7 +780,7 @@ def _drop_synced(vault, gone, turn_id, counts):
         return
     for rels in entities.synthesis_files(vault).values():
         for rel in rels:
-            p = Path(vault) / rel
+            p = machine.at(vault, rel)
             try:
                 text = p.read_text(encoding="utf-8")
                 lines = cards.parse_front(text).get("整理到")
@@ -804,7 +805,7 @@ def _scrub_prompts(vault, words, keep, counts):
     """回合檔（turns/*.json）與回合夾的 turn.json：「問」提到那些卡的編號、標題、那夾路徑的整欄換「（已排除）」，note 照字詞換
     （第七輪）；keep 裡的回合（排除那一句、清那一句）不動。回合檔在它自己的鎖裡改。
     program_notes（kb 指令自帶的「做了」，#46）連 keep 的回合也照字詞換：那一句 Stop 時才寫進日誌，在清之後。"""
-    targets = [(p, "state") for p in sorted((Path(vault) / turn.TURNS_REL).glob("*.json"))]
+    targets = [(p, "state") for p in sorted((machine.at(vault, turn.TURNS_REL)).glob("*.json"))]
     targets += [(d / "turn.json", "backups") for d in _version_dirs(vault)]
     for p, kind in targets:
         if not p.is_file():
@@ -1188,7 +1189,7 @@ def _scrub_moves(vdir, prefix, counts):
 
 def _temp(vault, ids, hashes, counts):
     """.system/temp 的轉出檔與 office 工作區的同名副本（檔名照記的雜湊比）。刪不掉的算進還剩的。回刪了幾份。"""
-    root = Path(vault) / TEMP_POSIX
+    root = machine.at(vault, TEMP_POSIX)
     if not root.is_dir() or _is_link(root):
         return 0
     n = 0
@@ -1214,7 +1215,7 @@ def _temp(vault, ids, hashes, counts):
 
 def _scrub_text(vault, rel, mask):
     """ledger.tsv、hook-errors.log：鎖住讀改寫（hook 追加時不掉行）。檔不在回 True；寫不了回 False。"""
-    p = Path(vault) / rel
+    p = machine.at(vault, rel)
     if not p.exists():
         return True
     try:
@@ -1236,7 +1237,7 @@ PENDING_KEYS = ("titles", "turns", "findings", "words", "gone")  # words、gone�
 
 def load_pending(vault):
     try:
-        with open(Path(vault) / PENDING_POSIX, encoding="utf-8") as f:
+        with open(machine.at(vault, PENDING_POSIX), encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return {"schema_version": 1, "items": {}}
@@ -1268,7 +1269,7 @@ def record(vault, alias, spec, what, values, turn_id, undo=None):
     if undo is not None:
         undo.file(PENDING_POSIX)
     turn.backup(vault, PENDING_POSIX, turn_id)
-    write_json_atomic(Path(vault) / PENDING_POSIX, data)
+    write_json_atomic(machine.at(vault, PENDING_POSIX), data)
     return True
 
 
@@ -1316,7 +1317,7 @@ def _strip_own(vdir, alias, spec):
 
 def clear_titles(vault, alias, spec, turn_id):
     """清完：拿掉那一條；空了整個檔刪掉（先備進回合）。"""
-    p = Path(vault) / PENDING_POSIX
+    p = machine.at(vault, PENDING_POSIX)
     data = load_pending(vault)
     if data["items"].pop(f"{alias}/{spec}", None) is None:
         return
@@ -1400,7 +1401,7 @@ def _snapshots(vault, counts, keep=()):
     """備份還原與換電腦第 8 點：快照是整包 zip、裡面有那夾的卡，整包全刪（不對 zip 做文字遮罩）；客戶自己放在外面的備份程式不碰。
     keep 是這次還原拍的還原前快照（呼叫端確認拍的時候現在的 hidden 排除都已清完，裡面沒有那夾的東西）：跳過、不算刪。
     回刪掉幾份；刪不掉的算進 left（沒清完）。"""
-    folder = Path(vault) / ".system" / "snapshots"
+    folder = machine.at(vault, ".system/snapshots")
     keep_names = {Path(k).name for k in keep}
     n = 0
     for p in sorted(folder.iterdir()) if folder.is_dir() else []:
@@ -1520,10 +1521,10 @@ def _scrub_streams(vault, mask, counts):
         for f in sorted((root / streams.STREAMS_REL).glob(f"*/{own}.jsonl")):
             if f.parent.name in ("card_base", "entities", "agenda", "rulings", "findings", "set_aside", "money"):
                 _mask_file(f, mask, quiet)  # 其他種類（清冊、待處理、口述、來源登記）各有自己的清法，不整檔遮
-        legacy = root / streams.LEGACY_REL
+        legacy = machine.at(root, streams.LEGACY_REL)
         for f in sorted(legacy.rglob("*.json")) if legacy.is_dir() else []:
             _mask_file(f, mask, quiet)
-        cache = root / streams.LOCAL_REL / "cache"
+        cache = machine.at(root, streams.LOCAL_REL) / "cache"
         for f in sorted(cache.glob("*")) if cache.is_dir() else []:
             f.unlink()
         for kind in streams.KINDS:
@@ -1550,7 +1551,7 @@ def mark_done(vault, alias, spec, turn_id):
         streams.hard_delete = False
     clear_titles(vault, alias, spec, turn_id)
     # 收尾這兩步把改前的 sources.json（卡編號）與 purge-pending.json（標題）備進了這一回合：備份清理已經跑過，這裡再拿掉（第八輪）
-    vdir = Path(vault) / turn.VERSIONS_REL / turn_id
+    vdir = machine.at(vault, turn.VERSIONS_REL) / turn_id
     try:
         if vdir.is_dir():
             _strip_own(vdir, alias, spec)

@@ -35,7 +35,8 @@ sys.path.insert(0, HERE)
 _codex = None  # Codex 轉接：Codex 的 payload 才載（_load_codex）；輕判斷之前不載任何 kb 模組（B-698、D-573）
 
 # 輕判斷（D-573）：跟 kb.guard.find_vault 認知識庫的標記一致（test_hooks_guard_light 守著），只用標準函式庫
-SOURCES_REL = (".system", "sources.json")  # 同 kb._lib.sources.SOURCES_REL
+SOURCES_REL = (".system", "sources.json")  # 同 kb._lib.sources.SOURCES_REL（還沒升級的舊位置）
+MACHINES_REL = (".system", "機器")  # 同 kb._lib.machine.ROOT_POSIX：每台一個夾，裡面有 sources.json 就算（#110）
 SOURCES_STREAM = (".system", "streams", "sources")  # 同 streams.stream_dir(…, "sources")；有 *.jsonl 才算（streams.exists）
 SHELL_LIKE = ("Bash", "PowerShell", "Monitor")
 KB_NAME = "kb.py"  # 同 kb.guard 判 kb 呼叫時看的 cmdparse.KB_SCRIPT 檔名
@@ -54,6 +55,9 @@ def _load_codex():
 
 def _marked(d):
     if os.path.isfile(os.path.join(d, *SOURCES_REL)):
+        return True
+    m = os.path.join(d, *MACHINES_REL)
+    if os.path.isdir(m) and any(os.path.isfile(os.path.join(m, n, SOURCES_REL[-1])) for n in os.listdir(m)):
         return True
     s = os.path.join(d, *SOURCES_STREAM)
     return os.path.isdir(s) and any(n.endswith(".jsonl") for n in os.listdir(s))
@@ -436,6 +440,7 @@ def _adopt_agent(vault, agent_id):
 
 def _secret_target(payload, tool, vault):
     """子代理讀 .system/unlock.json 或 .system/temp 的密碼檔暫存（*.secret*）嗎；Glob／Grep 指到 .system 或樣式提到它們也算。"""
+    from kb._lib import machine
     from kb._lib.paths import normalize
 
     ti = payload.get("tool_input") or {}
@@ -447,6 +452,7 @@ def _secret_target(payload, tool, vault):
     rel = t[len(v) + 1:] if t.startswith(v + "/") else ("" if t == v else None)
     if rel is None:
         return False
+    rel = machine.logical(rel)  # 這台夾裡的 unlock.json、temp/（#110）
     if rel == ".system/unlock.json" or (rel.startswith(".system/temp/") and ".secret" in rel):
         return True
     if tool in ("Glob", "Grep"):

@@ -32,6 +32,7 @@ from kb._lib import config, credentials, extract, inventory, ledger, pending, tu
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb._lib.paths import long_path, normalize
+from kb._lib import machine
 
 TEMP_POSIX = ".system/temp"
 NOT_IN_VAULT = "這裡不是知識庫；到知識庫裡執行"  # 不收 --vault，不提示它（裁定 15）
@@ -102,7 +103,7 @@ def _is_reparse(path):
 def clean_temp(vault):
     """.system/temp/ 裡修改時間超過 temp_keep_hours 的一般檔刪掉，不進子夾、不碰連結；刪不掉的留著。
     temp 本身是重解析點（junction、symlink）就整個不清，記一行 hook-errors.log（裁定 17）。"""
-    d = Path(vault) / TEMP_POSIX
+    d = machine.at(vault, TEMP_POSIX)
     if _is_reparse(d):
         ledger.log_error(vault, f"{TEMP_POSIX} 是連結，不清暫存", source="convert")
         return
@@ -190,7 +191,7 @@ SECRET_SUFFIX = ".secret"  # 密碼與守門（設計 session 2026-10-23）：�
 def clean_secrets(vault):
     """刪 .system/temp/ 裡 *.secret*（密碼檔的暫存與掃描頁的圖）：Stop 收尾一律刪，Stop 沒跑到的下一句開頭刪。
     不進子夾、不跟連結；回刪不掉的檔名清單（呼叫端寫 hook-errors.log，不擋那一句）。"""
-    d = Path(vault) / TEMP_POSIX
+    d = machine.at(vault, TEMP_POSIX)
     failed = []
     if not d.is_dir() or _is_reparse(d):
         return failed
@@ -292,7 +293,7 @@ def _mid(vault, chars, pages=None):
 
 def _temp_target(vault, entry, path, secret=False):
     """回 (temp 夾, 暫存檔路徑)；判斷都過了才清舊暫存（裁定 17），父夾不是 temp 就拒（裁定 16）。"""
-    d = Path(vault) / TEMP_POSIX
+    d = machine.at(vault, TEMP_POSIX)
     temp = d / _temp_name(entry, path, secret)
     clean_temp(vault)
     d.mkdir(parents=True, exist_ok=True)

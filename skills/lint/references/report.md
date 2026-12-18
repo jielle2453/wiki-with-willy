@@ -2,7 +2,7 @@
 
 ## 一、`kb lint --json`
 
-- `summary`：一句話（跟上個月比），照講。`month`、`report`：這個月的報告寫在哪（`系統/健檢報告/YYYY-MM.md`，同月重寫）。
+- `summary`：一句話（跟上個月比），照講。`month`、`report`：這個月的報告寫在哪（`系統/<這台>/健檢報告/YYYY-MM.md`，同月重寫）。
 - `done`：這次替她做的（清回合備份、收起被取代的口述、標綜合卡要更新、關掉不成立的待處理、收起放太久的），挑一兩件講。
 - `decide`：要她決定的件數（待處理加整理時要問的）；`most_urgent`：最急的那一件的問句，講這件就好。`set_aside`：先放著的件數。
 - `ingest`：整理擱著的件數。整理做得了的是 `unsorted` 待整理、`unlinked` 沒掛實體、`synthesis_stale` 綜合卡待更新、

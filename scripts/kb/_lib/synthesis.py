@@ -24,6 +24,7 @@ from pathlib import Path
 
 from kb._lib import config, entities, profile
 from kb._lib.io import write_text_atomic
+from kb._lib import machine
 
 TEMPLATE_VERSION = "2"  # D-523：紀事放最後
 OLD_VERSIONS = ("1",)  # 遷移前的舊版面照舊算有效（遷移見 migrate_layout）
@@ -366,7 +367,7 @@ def tag_changes(vault, turn_ids):
             before = {}
         else:
             try:
-                old = json.loads((Path(vault) / turn.VERSIONS_REL / tid / "files" / entities.ENTITIES_POSIX)
+                old = json.loads((machine.at(vault, turn.VERSIONS_REL) / tid / "files" / entities.ENTITIES_POSIX)
                                  .read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, ValueError):
                 return []
@@ -1457,7 +1458,7 @@ def add_events(vault, name, lines, turn_id, synced=False, if_absent=False):
         write_text_atomic(p, new)
         out["written"].append(rel)
         # 同 hook 的做法：她有沒處理的手改（回合備份的內文跟基準不同）留成待處理，基準換成程式寫完的，加的紀事不算她改
-        card_base.record_write(vault, rel, turn_id, Path(vault) / turn.VERSIONS_REL / turn_id / "files" / rel)
+        card_base.record_write(vault, rel, turn_id, machine.at(vault, turn.VERSIONS_REL) / turn_id / "files" / rel)
         ok, why = validate(vault, rel, allow_stale=True)
         if not ok:  # 加之前驗過，照理不會到這裡；只記 log
             from kb._lib import ledger

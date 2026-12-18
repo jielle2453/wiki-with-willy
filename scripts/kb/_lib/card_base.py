@@ -15,6 +15,7 @@ from pathlib import Path
 
 from kb._lib import cards, inventory
 from kb._lib.io import FileLock, read_json, write_json_atomic
+from kb._lib import machine
 
 BASE_POSIX = ".system/card_base.json"
 SCHEMA = 1
@@ -48,7 +49,7 @@ def sha(body):
 
 
 def _path(vault):
-    return Path(vault) / BASE_POSIX
+    return machine.at(vault, BASE_POSIX)
 
 
 def load(vault):

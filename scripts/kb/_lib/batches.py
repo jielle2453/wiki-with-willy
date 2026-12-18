@@ -45,6 +45,7 @@ from pathlib import Path
 from kb._lib import config, inventory, turn
 from kb._lib.io import FileLock, read_json, write_json_atomic
 from kb._lib.paths import plugin_root
+from kb._lib import machine
 
 BATCHES_POSIX = ".system/batches.json"
 SCHEMA_VERSION = 1
@@ -130,7 +131,7 @@ def _now():
 
 
 def _path(vault):
-    return Path(vault) / BATCHES_POSIX
+    return machine.at(vault, BATCHES_POSIX)
 
 
 def empty():
@@ -1031,7 +1032,7 @@ def tag_only(bucket, item):
 
 def adopt_chunks(vault):
     """build adopt --extract 切好的段：檔名（001.txt…）照順序。"""
-    d = Path(vault) / ADOPT_POSIX
+    d = machine.at(vault, ADOPT_POSIX)
     if not d.is_dir():
         return []
     return sorted(p.name for p in d.iterdir() if p.is_file() and p.suffix == ".txt")
@@ -1104,7 +1105,7 @@ def dispatch_adopt(vault, session_id, turn_id):
 
 
 def _adopt_view(vault, b):
-    d = (Path(vault) / ADOPT_POSIX).resolve()
+    d = (machine.at(vault, ADOPT_POSIX)).resolve()
     items = [{"name": n, "chunk": (d / n).as_posix()} for n in b.get("items") or [] if (d / n).is_file()]
     return {"batch": b["batch"], "kind": ADOPT, "prefix": prefix(), "read": read_list(ADOPT),
             "items": items, "report": ADOPT_REPORT.replace("<批次>", b["batch"])}
@@ -1644,14 +1645,14 @@ def _undo_claims(vault, names):
 
 
 def _remember_claims(vault, rows):
-    p = Path(vault) / CLAIMS_LOCAL
+    p = machine.at(vault, CLAIMS_LOCAL)
     p.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(p, {"elsewhere": rows, "time": _now().strftime("%Y-%m-%dT%H:%M:%S")})
 
 
 def elsewhere(vault):
     """被別台認領中的份數與人名（開場變動行用；opening_counts 回傳的形狀不動，另開這支）：{"count", "by": [...]}。"""
-    got = read_json(Path(vault) / CLAIMS_LOCAL, {}) or {}
+    got = read_json(machine.at(vault, CLAIMS_LOCAL), {}) or {}
     rows = got.get("elsewhere") or []
     return {"count": len(rows), "by": sorted({r.get("by") for r in rows if r.get("by")})}
 

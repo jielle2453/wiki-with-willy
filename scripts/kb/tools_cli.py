@@ -10,7 +10,6 @@ from pathlib import Path
 from kb._lib import env, paths, sources as sources_lib, turn
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
 
-ENV_POSIX = env.ENV_REL.as_posix()
 NO_FOLDER = "找不到這個夾：{}"
 IN_VAULT = "{} 在知識庫或登記的資料夾裡面，不能當工具夾"
 WRAPS_VAULT = "{} 包住了知識庫或登記的資料夾，不能當工具夾"
@@ -78,7 +77,7 @@ def _refusal(vault, folder):
 
 
 def _save(vault, dirs):
-    turn.backup(vault, ENV_POSIX, turn.current(vault)["turn"])  # 寫前備進回合，退得回去
+    turn.backup(vault, env.env_rel(vault), turn.current(vault)["turn"])  # 寫前備進回合，退得回去
     env.set_tool_dirs(vault, dirs)
 
 

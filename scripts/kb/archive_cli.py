@@ -18,6 +18,7 @@ from kb._lib import archive, cards, entities, inventory, pending, statements, tu
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb.inventory_cli import NOT_IN_VAULT, find_vault, name_of
+from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
 REASON_LABEL = "原因"
@@ -92,7 +93,7 @@ def run(args):
             changed += [{"path": rel, "action": "modify"} for rel in cards.refresh_synthesis(vault, touched, turn_id)]
             cards.render_index(vault, turn_id)
             changed.append({"path": cards.INDEX_POSIX, "action": "modify"})
-            if (Path(vault) / pending.MD_POSIX).exists():  # 待處理頁換成現在不列封存的樣子
+            if (machine.at(vault, pending.MD_POSIX)).exists():  # 待處理頁換成現在不列封存的樣子
                 pending.refresh(vault, turn_id)
                 changed.append({"path": pending.MD_POSIX, "action": "modify"})
             names = "、".join(_label(k, t) for k, t in done)

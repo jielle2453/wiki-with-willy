@@ -32,6 +32,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 STATE_REL = ".system/local/web/chat.json"
 LOG_REL = ".system/local/web/chat"
@@ -197,7 +198,7 @@ def _usage_total(usage):
 # ---------- 畫面紀錄 ----------
 
 def log_dir(vault):
-    return Path(vault) / LOG_REL
+    return machine.at(vault, LOG_REL)
 
 
 def _lock(vault):
@@ -384,7 +385,7 @@ class Chat:
     def _load_state(self):
         st = {"session_id": None, "baseline_tokens": None, "last_tokens": None, "last_activity": None, "seq": 0}
         try:
-            data = read_json(self.vault / STATE_REL)
+            data = read_json(machine.at(self.vault, STATE_REL))
         except (OSError, ValueError) as e:
             _log(self.vault, f"網頁對話的 chat.json 讀不了，當成沒有：{type(e).__name__}: {e}")
             data = None
@@ -407,7 +408,7 @@ class Chat:
             if self._gone():
                 return
             try:
-                p = self.vault / STATE_REL
+                p = machine.at(self.vault, STATE_REL)
                 p.parent.mkdir(parents=True, exist_ok=True)
                 write_json_atomic(p, state)
             except OSError as e:
@@ -626,7 +627,7 @@ class Chat:
             proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     cwd=str(self.vault), env=env, creationflags=flags)
         else:
-            err_path = self.vault / STDERR_REL
+            err_path = machine.at(self.vault, STDERR_REL)
             err_path.parent.mkdir(parents=True, exist_ok=True)
             _trim(err_path)
             with open(err_path, "ab") as err:

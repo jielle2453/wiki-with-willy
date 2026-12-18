@@ -15,6 +15,7 @@ from pathlib import Path
 
 from kb._lib import paths
 from kb._lib.io import FileLock, read_json, read_text, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 SKELETON_JSON = ".system/skeleton.json"
 SCHEMA_VERSION = 1
@@ -68,7 +69,7 @@ def known(rel, sha):
 def recorded(vault):
     """.system/skeleton.json 的內容；沒檔、壞檔、形狀不對回 None（當沒有紀錄）。"""
     try:
-        data = read_json(Path(vault) / SKELETON_JSON)
+        data = read_json(machine.at(vault, SKELETON_JSON))
     except (ValueError, OSError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
@@ -80,7 +81,7 @@ def record(vault, rels=None):
     """把 rels（沒給就全部）現在這版骨架檔的指紋記進 skeleton.json，其他的記錄保留；version 換成現在的。"""
     now = hashes()
     pick = list(now) if rels is None else [r for r in rels if r in now]
-    p = Path(vault) / SKELETON_JSON
+    p = machine.at(vault, SKELETON_JSON)
     p.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(p):
         data = recorded(vault) or {"files": {}}
@@ -91,7 +92,7 @@ def record(vault, rels=None):
 
 
 def _write_from_skeleton(vault, rel):
-    target = Path(vault) / rel
+    target = machine.at(vault, rel)
     target.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomic(target, read_text(skeleton_root() / rel))
     if rel in HIDDEN_ITEMS:  # 換檔之後隱藏屬性會掉（os.replace 換的是新檔）
@@ -132,7 +133,7 @@ def reconcile(vault, turn_id, from_version=None):
     prev = prev if isinstance(prev, dict) else {}
     created, replaced, ask, settled = [], [], [], []
     for rel in files():
-        new, target = now[rel], vault / rel
+        new, target = now[rel], machine.at(vault, rel)
         if not target.is_file():
             if not claim_rewrite(vault, rel):
                 continue
@@ -141,17 +142,18 @@ def reconcile(vault, turn_id, from_version=None):
             settled.append(rel)
             continue
         cur = _sha(target)
+        bare = _sha_without_machine_rows(target) if rel == ".gitignore" else cur  # 只多這台夾兩行的算沒改過（裁定 21 #12）
         if cur == new:
             settled.append(rel)
             continue
         if have_record and rel in rec:
             if rec[rel] == new:  # 新版沒改這個檔：留著她的，不問
                 continue
-            untouched = cur == rec[rel]
+            untouched = rec[rel] in (cur, bare)
         else:
             if prev.get(rel) == new:  # 她那一版的骨架跟新版一樣：新版沒改，不問
                 continue
-            untouched = known(rel, cur)
+            untouched = known(rel, cur) or known(rel, bare)
         if untouched:
             if not claim_rewrite(vault, rel):
                 continue
@@ -185,6 +187,7 @@ def _log(vault, text):
         pass
 
 
+PAGES_IGNORE = "系統/*/"  # 每台的渲染頁夾（#110），同 skeleton/.gitignore 那行
 UNTRACKED_DIRS = (".obsidian/plugins", ".obsidian/plugins/wiki-with-willy")  # UNTRACKED 裡是資料夾的
 IGNORE_NOTE = "# wiki-with-willy 補的：這幾樣每台電腦各自一份，不同步"
 
@@ -194,11 +197,36 @@ def _allowed(text):
     return {ln.strip().lstrip("!").strip("/") for ln in text.splitlines() if ln.strip().startswith("!")}
 
 
+def _sha_without_machine_rows(path):
+    """.gitignore 拿掉 ensure_ignored 補的這台夾兩行（與只剩它們的註解行、補的時候加的換行）後的指紋。"""
+    data = Path(path).read_bytes()
+    rows = {machine.ROOT_POSIX + "/", PAGES_IGNORE}
+    lines = data.decode("utf-8-sig", errors="replace").splitlines(keepends=True)
+    kept = [ln for ln in lines if ln.strip() not in rows]
+    if len(kept) != len(lines):
+        if kept and kept[-1].strip() == IGNORE_NOTE:
+            kept.pop()
+        out = "".join(kept)
+        bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
+        return hashlib.sha256(bom + out.encode("utf-8")).hexdigest()
+    return hashlib.sha256(data).hexdigest()
+
+
 def _untouched(vault, rel):
     """這個骨架檔她沒改過嗎（指紋等於紀錄，沒紀錄就對歷史任何一版）：沒改過的交給 reconcile 換新版。"""
-    cur = _sha(Path(vault) / rel)
+    cur = _sha(machine.at(vault, rel))
     rec = ((recorded(vault) or {}).get("files") or {}).get(rel)
     return cur == rec if rec else known(rel, cur)
+
+
+def _to_ignore():
+    """ensure_ignored 要擋的：UNTRACKED 裡搬進這台夾的合成一行（#110）：.system/ 底下的成 .system/機器，系統/ 底下的渲染頁成 系統/*/；其他照舊。"""
+    out = [r for r in UNTRACKED if not r.startswith((".system/", "系統/"))]
+    if any(r.startswith(".system/") for r in UNTRACKED):
+        out.append(machine.ROOT_POSIX)
+    if any(r.startswith("系統/") for r in UNTRACKED):
+        out.append(PAGES_IGNORE)
+    return out
 
 
 def ensure_ignored(vault, turn_id=None):
@@ -209,15 +237,24 @@ def ensure_ignored(vault, turn_id=None):
     try:
         from kb._lib.refresh import _ignored_by, _rules
         gi = Path(vault) / ".gitignore"
-        if not gi.is_file() or _untouched(vault, ".gitignore"):  # 沒改過：先補會讓對帳當成她改過（review B1）
+        if not gi.is_file():
             return []
+        only = (machine.ROOT_POSIX, PAGES_IGNORE) if _untouched(vault, ".gitignore") else None
+        # 沒改過：其他行不補（先補會讓對帳當成她改過，review B1）；這台的夾兩行照樣補（#110 裁定 20）
         data = gi.read_bytes()
         text = data.decode("utf-8-sig", errors="replace")
         allowed, rules, add = _allowed(text), _rules(text), []
         let = [(False, d, rx) for neg, d, rx in rules if neg]  # 她的 ! 規則（含萬用字元）
-        for rel in sorted(UNTRACKED, key=lambda r: r.count("/")):  # 上層的夾先補，底下的就算擋住了
-            is_dir = rel in UNTRACKED_DIRS
-            probe = rel + "/manifest.json" if is_dir else rel
+        for rel in sorted(_to_ignore(), key=lambda r: r.count("/")):  # 上層的夾先補，底下的就算擋住了
+            if only and rel not in only:
+                continue
+            is_dir = rel in UNTRACKED_DIRS or rel == machine.ROOT_POSIX
+            if rel == machine.ROOT_POSIX:
+                probe = machine.machine_rel(vault, "env.json")
+            elif rel == PAGES_IGNORE:
+                probe = machine.pages_rel(vault, "客戶設定檔.md")
+            else:
+                probe = rel + "/manifest.json" if is_dir else rel
             if (rel in allowed or _ignored_by(let, probe) or _ignored_by(rules, probe)
                     or (is_dir and any(a.startswith(rel + "/") for a in allowed))):  # 擋上層夾會讓她放行的底下失效
                 continue
@@ -235,10 +272,34 @@ def ensure_ignored(vault, turn_id=None):
         _backup(vault, ".gitignore", turn_id)
         from kb._lib.refresh import _write_bytes
         _write_bytes(gi, data + tail.encode("utf-8"))
+        if only:  # 她沒改過的：指紋跟著換，對帳照舊當沒改過、換新版不問（review B1）
+            p = machine.at(vault, SKELETON_JSON)
+            with FileLock(p):
+                rec = recorded(vault)
+                if rec is not None:
+                    rec["files"] = dict(rec["files"], **{".gitignore": _sha(gi)})
+                    write_json_atomic(p, rec)
         return add
     except Exception as e:  # noqa: BLE001
         _log(vault, f"忽略清單沒能補上不同步的項目：{type(e).__name__}: {e}")
         return []
+
+
+def machine_ignored(vault):
+    """.gitignore 擋住這台的夾了嗎（沒有 .gitignore 算擋住；不是 git 庫也照看）。沒擋住要跑 finish（#110 裁定 20）。"""
+    try:
+        from kb._lib.refresh import _ignored_by, _rules
+        gi = Path(vault) / ".gitignore"
+        if not gi.is_file():
+            return True
+        text = gi.read_bytes().decode("utf-8-sig", errors="replace")
+        rules, allowed = _rules(text), _allowed(text)
+        let = [(False, d, rx) for neg, d, rx in rules if neg]
+        pairs = ((machine.ROOT_POSIX, machine.machine_rel(vault, "env.json")), (PAGES_IGNORE, machine.pages_rel(vault, "客戶設定檔.md")))
+        return all(row.strip("/") in allowed or _ignored_by(let, p) or _ignored_by(rules, p)
+                   for row, p in pairs)  # 她用 ! 放行的算她選的（裁定 21 #11）
+    except Exception:  # noqa: BLE001  看不懂不擋開場
+        return True
 
 
 def untrack_local(vault):
@@ -288,7 +349,7 @@ def keep(vault, rel):
 def replace(vault, rel, turn_id):
     """她說換新：先把她那份備進回合、再寫新版、記指紋。"""
     rel = _check_rel(rel)
-    target = Path(vault) / rel
+    target = machine.at(vault, rel)
     if target.is_file():
         _backup(vault, rel, turn_id)
     _write_from_skeleton(vault, rel)

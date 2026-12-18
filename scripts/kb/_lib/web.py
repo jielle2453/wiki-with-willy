@@ -653,6 +653,41 @@ def probe(port, timeout=None):
     return data if isinstance(data, dict) else None
 
 
+
+RESTART_WAIT = 10  # 秒，停掉舊版後等埠空出來
+
+
+def _kill(pid):
+    """停掉那個 pid（Windows 是 TerminateProcess）；測試換掉它。"""
+    import signal
+    os.kill(pid, signal.SIGTERM)
+
+
+def restart_old(vault, wait=RESTART_WAIT):
+    """kb upgrade --finish 收尾（#110 裁定 25）：網頁開著、這台在回的是別版的 willy 伺服器 → 停掉，排程改指新版並立刻跑；
+    回 True＝重開了，沒在跑、已是這版、關著回 False。舊版自己交棒要等空閒，等不到時會照舊位置寫檔，所以這裡直接換。"""
+    import time
+    from kb._lib import schedule
+    sw = read_switch()
+    if not sw or not sw["on"]:
+        return False
+    got = probe(sw["port"])
+    if not (got and got.get("app") == APP and got.get("machine") is True and isinstance(got.get("pid"), int)) \
+            or got.get("version") == _version():
+        return False
+    try:
+        _kill(got["pid"])
+    except OSError as e:
+        _log(vault, f"升級後停不掉舊版網頁（pid {got['pid']}）：{e}")
+        return False
+    end = time.monotonic() + wait
+    while probe(sw["port"], timeout=0.5) is not None and time.monotonic() < end:
+        time.sleep(0.2)
+    if schedule.ensure_web(vault) == "failed" or not schedule.run_web():
+        _log(vault, "升級後舊版網頁停了，新版沒能立刻開；排程一分鐘內會再開")
+    return True
+
+
 # ---------- 每 60 秒的檢查 ----------
 
 def _identity():

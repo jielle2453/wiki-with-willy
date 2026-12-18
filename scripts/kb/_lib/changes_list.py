@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from kb._lib.io import read_json
+from kb._lib import machine
 
 LIST_REL = ".system/local/changes.json"
 LOCK_REL = ".system/local/changes.lock"
@@ -26,7 +27,7 @@ _NOT_CARD_DIRS = {".system", ".git", ".obsidian", ".claude", ".trash", "系統"}
 
 
 def path(vault):
-    return Path(vault) / LIST_REL
+    return machine.at(vault, LIST_REL)
 
 
 def read(vault):
@@ -139,7 +140,7 @@ def compare(vault):
 
 def acquire(vault):
     """背景比對的鎖：拿到回 True；別的還在跑（LOCK_STALE 內）回 False。"""
-    p = Path(vault) / LOCK_REL
+    p = machine.at(vault, LOCK_REL)
     p.parent.mkdir(parents=True, exist_ok=True)
     for _ in range(2):
         try:
@@ -162,7 +163,7 @@ def acquire(vault):
 
 def release(vault):
     try:
-        (Path(vault) / LOCK_REL).unlink()
+        (machine.at(vault, LOCK_REL)).unlink()
     except OSError:  # 已經不在、防毒暫時佔著：30 分鐘後算殘留
         pass
 
@@ -181,34 +182,9 @@ def slot_dir():
 
 
 def _alive(pid):
-    """這個 pid 的行程還在嗎；判不出來當還在（寧可等下一輪）。Windows 不用 os.kill：signal 0 在 Windows 會結束那個行程。"""
-    if pid <= 0:
-        return False
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except OSError:
-            return True
-        return True
-    import ctypes
-    from ctypes import wintypes
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenProcess.restype = wintypes.HANDLE
-    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not h:
-        return ctypes.get_last_error() != 87  # 87 參數錯：沒有這個 pid；拒絕存取等其他錯當還在
-    try:
-        code = wintypes.DWORD()
-        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
-            return True
-        return code.value == 259  # STILL_ACTIVE
-    finally:
-        k32.CloseHandle(h)
+    """這個 pid 的行程還在嗎（同 io.pid_alive）。"""
+    from kb._lib.io import pid_alive
+    return pid_alive(pid)
 
 
 def _slot_free(p):
@@ -253,7 +229,7 @@ def take_slot():
 
 def beat_lock(vault):
     try:
-        os.utime(Path(vault) / LOCK_REL)
+        os.utime(machine.at(vault, LOCK_REL))
     except OSError:
         pass
 
@@ -294,7 +270,7 @@ def cards_mtime(vault):
     from kb._lib.areas import HOLD_DIR
 
     skip = {s.casefold() for s in _NOT_CARD_DIRS | {HOLD_DIR}}
-    best = _newest_mtime([os.path.join(str(vault), ".system", "entities.json")])
+    best = _newest_mtime([str(machine.at(vault, ".system/entities.json"))])
     stack = [str(vault)]
     top = True
     while stack:
@@ -322,7 +298,7 @@ def card_base_stamp(vault):
     from kb._lib import streams
     d = streams.stream_dir(vault, "card_base")
     out = []
-    for p in (Path(vault) / CARD_BASE_POSIX, d):
+    for p in (machine.at(vault, CARD_BASE_POSIX), d):
         try:
             out.append(os.stat(p).st_mtime_ns)
         except OSError:

@@ -31,6 +31,7 @@ from kb._lib import agenda, batches, card_base, card_index, cards, config, crede
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb.inventory_cli import NOT_IN_VAULT, find_vault, name_of
+from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
 SKIPPED_TEXT = (("credential", "檔名像密碼或金鑰"), ("placeholder", "只在雲端"), ("too_large", "太大"),
@@ -118,7 +119,7 @@ def _todo_lines(vault, data, limit):
     extra = _entity_parts(data)
     if new or stale or moved or unreadable or missing or broken or dups or extra:
         first = (f"待製卡 {new + stale} 份（新 {new}、重做 {stale}）；搬動 {moved}；"
-                 f"讀不到 {unreadable}、原檔不見 {missing}（見 系統/待處理.md）")
+                 f"讀不到 {unreadable}、原檔不見 {missing}（見 {machine.pages_rel(vault, '待處理.md')}）")
         if broken:
             first += f"；檔頭有問題 {broken} 張"
         if dups:
@@ -246,7 +247,7 @@ def _sync(vault, as_json, conversation):
     got = cards.sync(vault, sources_lib.load(vault), turn_id)  # 本體在 _lib（型別改名與合併也叫它）
     moved, updated, skipped, dropped = got["moved"], got["updated"], got["skipped"], got["dropped"]
     changed, touched = got["changed"], got["touched"]
-    rebuilt = cards.index_broken(vault)  # 總目錄不見或壞了：自己重寫（放寬丙 6-3）
+    rebuilt = cards.index_broken(vault) or cards.index_pending(vault)  # 上次沒重產成也補（#110 裁定 28）； 總目錄不見或壞了：自己重寫（放寬丙 6-3）
     if moved or updated or dropped or rebuilt:
         cards.render_index(vault, turn_id)
         changed.append({"path": cards.INDEX_POSIX, "action": "modify"})
@@ -290,7 +291,7 @@ def _drop(vault, fid, as_json, conversation):
     title = None
     touched = cards.entity_names_of(group)
     # 先拿清冊的鎖再刪卡（測試後修正裁定 30）：等不到鎖就什麼都還沒動
-    with kio.FileLock(Path(vault) / inventory.INVENTORY_POSIX):
+    with kio.FileLock(machine.at(vault, inventory.INVENTORY_POSIX)):
         turn.backup(vault, inventory.INVENTORY_POSIX, turn_id)
         if card:
             title = card["front"].get("標題") or card["path"].rpartition("/")[2][:-3]

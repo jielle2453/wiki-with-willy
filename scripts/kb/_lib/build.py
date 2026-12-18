@@ -41,6 +41,7 @@ from kb._lib import batches, config, credentials, entities, extract, inventory, 
 from kb._lib import sources as sources_lib
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
 from kb._lib.paths import read_manifest
+from kb._lib import machine
 
 BUILD_POSIX = ".system/build.json"
 SCHEMA_VERSION = 1
@@ -261,7 +262,7 @@ def _arg(value):
 
 
 def _workspace_report(vault):
-    return (Path(vault) / OFFICE_POSIX / _turn_id(vault) / "建置報告.md").as_posix()
+    return (machine.at(vault, OFFICE_POSIX) / _turn_id(vault) / "建置報告.md").as_posix()
 
 
 def view(vault, data):
@@ -324,7 +325,7 @@ def start(cwd):
             if data is not None:
                 raise Refused(ALREADY if data["step"] == "done" else
                               BUSY.format(step=STEP_TEXT[data["step"]], time=_last_action(data)))
-            if (p / sources_lib.SOURCES_REL).is_file():
+            if (machine.at(p, sources_lib.SOURCES_REL)).is_file():
                 raise Refused(ALREADY)
             buf = _io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -1068,7 +1069,7 @@ HEAD_MAX = 200  # 段頭那行（來源路徑）最多佔的字數
 
 def _clear_adopt(vault):
     """.system/temp/adopt/ 的段刪掉、夾空了拿掉；是連結不碰。刪不掉的留著（下次 --extract 也會先清）。"""
-    d = Path(vault) / batches.ADOPT_POSIX
+    d = machine.at(vault, batches.ADOPT_POSIX)
     if not d.is_dir() or d.is_symlink() or os.path.realpath(d) != os.path.abspath(d):
         return
     for p in d.iterdir():
@@ -1096,7 +1097,7 @@ def adopt_extract(vault, path):
         if p is not None and _credential_name(root, p):
             skipped.append(p.relative_to(root).as_posix())
             order.remove(p)
-    temp = Path(vault) / ".system" / "temp"
+    temp = machine.at(vault, ".system/temp")
     d = temp / "adopt"
     for x in (temp, d):
         if x.is_symlink() or (x.exists() and os.path.realpath(x) != os.path.abspath(x)):
@@ -1238,7 +1239,7 @@ def report_from(cwd, src):
     target = Path(src)
     if not target.is_absolute():
         target = p / target
-    ws = (vault / OFFICE_POSIX).resolve()
+    ws = (machine.at(vault, OFFICE_POSIX)).resolve()
     try:
         real = target.resolve()
         real.relative_to(ws)
@@ -1266,8 +1267,8 @@ def report_from(cwd, src):
     out.append(f"## {NUMBERS}\n\n" + "\n".join(numbers_lines(report_facts(vault))) + "\n")
     tid = _turn_id(vault)
     turn.backup(vault, REPORT_POSIX, tid)
-    (vault / REPORT_POSIX).parent.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(vault / REPORT_POSIX, "\n".join(out))
+    (machine.at(vault, REPORT_POSIX)).parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(machine.at(vault, REPORT_POSIX), "\n".join(out))
     if _path(vault).is_file():
         with lock(vault):
             data = load(vault)

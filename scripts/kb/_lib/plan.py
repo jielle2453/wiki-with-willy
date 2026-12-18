@@ -34,6 +34,7 @@ from pathlib import Path
 from kb._lib import agenda, batches, cards, entities, inventory, pending, profile, rulings, turn
 from kb._lib.paths import plugin_root
 from kb._lib.shellarg import CURLY_QUOTES, shell_arg  # noqa: F401  搬到 shellarg（B-698），這裡照舊叫得到
+from kb._lib import machine
 
 SYNC = "kb cards sync"
 CARDING = "references/carding.md"
@@ -63,7 +64,7 @@ BATCH_QUESTION = {"ask": "有 {n} 份要整理，份數多，會用掉比平常�
                   "always": "有 {n} 份要整理，大約{helper}；份數多，會用掉比平常多的額度。現在做嗎？",
                   "never": "有 {n} 份要整理，大約{alone}；份數多，會用掉比平常多的額度。現在做嗎？"}
 UNREADABLE_LISTED = 5
-PENDING_FILE = "記在 系統/待處理.md"
+PENDING_FILE = "記在 {page}"
 # 讀不到的原因（convert 會記進待處理的那幾種）→ 客戶怎麼辦；這是講法的唯一來源，commands.md 只指向 tell
 PDF_LOCKED_ADVICE = "給我密碼就能打開，要我記住也可以"  # 密碼與守門：只解 PDF（D-182）
 OFFICE_LOCKED_ADVICE = "這種檔這版還打不開，用 Office 打開另存一份沒密碼的再放進來"
@@ -778,7 +779,7 @@ def set_aside_keys(vault):
     """.system/set_aside.json 記的鍵 {key: {at, by, question}}（不住在 pending.json 的問題先放著）；沒檔、壞檔回空。"""
     try:
         from kb._lib.io import read_json
-        data = read_json(Path(vault) / SET_ASIDE_POSIX)
+        data = read_json(machine.at(vault, SET_ASIDE_POSIX))
     except (ValueError, OSError):
         return {}
     keys = data.get("keys") if isinstance(data, dict) else None
@@ -1014,7 +1015,7 @@ def _tell(out, vault):
             lines.append(_unreadable_line(name, item.get("reason")))
         if len(unreadable) > UNREADABLE_LISTED:
             lines.append(f"另有 {len(unreadable) - UNREADABLE_LISTED} 份讀不到")
-        lines[-1] += f"；{PENDING_FILE}"
+        lines[-1] += "；" + PENDING_FILE.format(page=machine.pages_rel(vault, "待處理.md"))  # 這台的實際位置（#110 裁定 23 #3）
     skipped = out.get("skipped") or {}
     counted = [f"{text} {skipped[k]}" for k, text in SKIPPED_TEXT if skipped.get(k)]
     if counted:

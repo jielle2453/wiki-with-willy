@@ -17,6 +17,7 @@ from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb._lib import turn
 from kb._lib.io import FileLock
+from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
 NOT_IN_VAULT = "這裡不是知識庫；到知識庫裡執行，或加 --vault"
@@ -130,7 +131,7 @@ def _move(vault, args, as_json, conversation, op):
     results, lines, failed = [], [], False
     contents_auto = False
     multi = len(targets) > 1 or getattr(args, "contents", False)
-    with FileLock(Path(vault) / sources_lib.SOURCES_REL):
+    with FileLock(machine.at(vault, sources_lib.SOURCES_REL)):
         turn_id = None if args.check else turn.current(vault)["turn"]
         for target in targets:
             use_contents = getattr(args, "contents", False)
@@ -228,7 +229,7 @@ def _trash(vault, args, as_json, conversation):
     targets = _targets(args)
     results, lines, failed = [], [], False
     multi = len(targets) > 1
-    with FileLock(Path(vault) / sources_lib.SOURCES_REL):
+    with FileLock(machine.at(vault, sources_lib.SOURCES_REL)):
         for target in targets:
             sources = sources_lib.load(vault)
             row = {"target": _display(vault, target)}

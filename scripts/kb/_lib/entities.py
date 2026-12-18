@@ -27,6 +27,7 @@ from pathlib import Path
 
 from kb._lib import config, profile
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 ENTITIES_POSIX = ".system/entities.json"
 SCHEMA_VERSION = 3
@@ -50,7 +51,7 @@ def _today():
 
 
 def _path(vault):
-    return Path(vault) / ENTITIES_POSIX
+    return machine.at(vault, ENTITIES_POSIX)
 
 
 def empty():
@@ -933,7 +934,8 @@ class _Undo:
             turn.record_folder(self.v, turn_id, op, src, dst)
 
     def file(self, rel):
-        p = self.v / rel
+        from kb._lib import machine
+        p = machine.at(self.v, rel)  # 本機檔在這台的夾（#110）；卡照原路徑
         if not p.is_file():  # 副本是衍生的，不在不代表那種是空的（#78 第二輪裁定 7、review）：有流水檔就先照它畫出來再記；
             from kb._lib import streams  # 真的什麼都沒有（沒副本、沒流水檔）才記成「原本是空的」，倒回時吸收成空的
             v = streams.virtual_kind(p)
@@ -968,7 +970,8 @@ class _Undo:
     def rollback(self):
         for kind, a, b in reversed(self.steps):
             if kind == "file":
-                p = self.v / a
+                from kb._lib import machine
+                p = machine.at(self.v, a)
                 if b is None:
                     if p.is_file():
                         os.remove(p)
@@ -1463,7 +1466,7 @@ def _knowledge_snapshot(vault, undo):
     """口述清單、裁示與裁示.md、推算清單在動手之前記進 undo（同 _agenda_snapshot）；沒有的檔不記。"""
     from kb._lib import findings, rulings, statements
     for rel in (statements.STATEMENTS_POSIX, rulings.RULINGS_POSIX, rulings.MD_POSIX, findings.FINDINGS_POSIX):
-        if (Path(vault) / rel).exists():
+        if machine.at(vault, rel).exists():  # 本機副本在這台的夾（#110）
             undo.file(rel)
 
 
@@ -1486,7 +1489,7 @@ def _drop_close_items(vault, entry, how, turn_id, undo):
     """實體移除或合併掉：它 open 的 close 待處理一起 dismiss（確認後裁定 7a），不然永遠留在待處理.md、asks 不問、客戶清不掉。
     先把待處理兩檔記進 undo（動手出錯一起還原）；回給日誌的 changed。"""
     from kb._lib import pending
-    if not (Path(vault) / pending.PENDING_POSIX).exists():
+    if not (machine.at(vault, pending.PENDING_POSIX)).exists():
         return []
     undo.file(pending.PENDING_POSIX)
     undo.file(pending.MD_POSIX)
@@ -1498,7 +1501,7 @@ def _drop_close_items(vault, entry, how, turn_id, undo):
 def _agenda_snapshot(vault, undo):
     """日程檔與 md 在動手之前記進 undo：實體這一步出錯，日程也照樣還原（驗收 9）。沒有日程檔就什麼都不記。"""
     from kb._lib import agenda
-    if (Path(vault) / agenda.AGENDA_POSIX).exists():
+    if (machine.at(vault, agenda.AGENDA_POSIX)).exists():
         undo.file(agenda.AGENDA_POSIX)
         undo.file(agenda.MD_POSIX)
 
@@ -1521,7 +1524,7 @@ def _export_agenda(vault):
 def _agenda_md(vault, turn_id):
     """實體清單寫完之後重渲染日程.md（擱置段、名稱住實體清單）；內容沒變不寫。回給日誌的 changed。"""
     from kb._lib import agenda
-    if (Path(vault) / agenda.AGENDA_POSIX).exists() and agenda.render(vault, turn_id):
+    if (machine.at(vault, agenda.AGENDA_POSIX)).exists() and agenda.render(vault, turn_id):
         return [{"path": agenda.MD_POSIX, "action": "modify"}]
     return []
 

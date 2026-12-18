@@ -25,6 +25,7 @@ from kb._lib import cards, config as config_lib, entities, pending, plan, turn
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
+from kb._lib import machine
 
 NOTHING = "沒有要問的"
 ASKS_MAX = 1  # 回答末尾一次最多幾題（D-135；放寬乙改成一件）
@@ -95,7 +96,7 @@ def _pick(asks, ents, files):
 
 
 def _seen_path(vault):
-    return Path(vault) / ASKS_SEEN_POSIX
+    return machine.at(vault, ASKS_SEEN_POSIX)
 
 
 def _read_seen(vault):
@@ -107,7 +108,7 @@ def _read_seen(vault):
 
 
 def _seen_lock(vault):
-    p = Path(vault) / plan.SET_ASIDE_POSIX  # 跟 set_aside.json 同一把鎖
+    p = machine.at(vault, plan.SET_ASIDE_POSIX)  # 跟 set_aside.json 同一把鎖
     p.parent.mkdir(parents=True, exist_ok=True)
     return kio.FileLock(p)
 
@@ -207,7 +208,7 @@ def _set_aside(vault, key, as_json):
 
 
 def _write_key(vault, key, question, turn_id, by="customer"):
-    p = Path(vault) / plan.SET_ASIDE_POSIX
+    p = machine.at(vault, plan.SET_ASIDE_POSIX)
     p.parent.mkdir(parents=True, exist_ok=True)
     with kio.FileLock(p):
         keys = plan.set_aside_keys(vault)

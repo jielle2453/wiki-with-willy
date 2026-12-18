@@ -1,4 +1,4 @@
-"""按機器記的提示記號 .system/env.json（schema 1，D-021 補、D-094 補）：找不到的來源每台電腦只在開場報一次。
+"""按機器記的提示記號 .system/機器/<這台>/env.json（#110 起每台一份）（schema 1，D-021 補、D-094 補）：找不到的來源每台電腦只在開場報一次。
 {"schema_version": 1, "machines": {"<機器名>": {"missing_sources_reported": {"<來源 id 或別名>": "YYYY-MM-DD"},
                                               "vault_path": "D:/知識庫", "backup_dir": "E:/備份"}}}
 vault_path、backup_dir 是備份還原與換電腦加的選填欄（D-206、D-204）：這台電腦上次記的知識庫位置（realpath、正斜線）與備份放哪；
@@ -17,8 +17,8 @@ from pathlib import Path
 
 from kb._lib.io import FileLock, write_json_atomic
 
-ENV_REL = Path(".system") / "env.json"
-MINE_REL = Path(".system") / "local" / "env.mine.json"  # 這台那份的備份（被忽略、不會被同步帶走；#78 第二段第 6 點）
+ENV_NAME = "env.json"  # 在這台的夾裡（#110）：machine.machine_dir(vault) / ENV_NAME
+MINE_PARTS = ("local", "env.mine.json")  # 這台那份的備份（被忽略、不會被同步帶走；#78 第二段第 6 點）
 KEY = "missing_sources_reported"
 
 
@@ -33,8 +33,18 @@ def machine_name():
     return name or "unknown"
 
 
+def env_rel(vault):
+    from kb._lib import machine
+    return machine.machine_rel(vault, ENV_NAME)
+
+
+def mine_path(vault):
+    from kb._lib import machine
+    return machine.machine_dir(vault, *MINE_PARTS)
+
+
 def _path(vault):
-    return Path(vault) / ENV_REL
+    return Path(vault) / env_rel(vault)
 
 
 _RECOVER_TRIED = set()
@@ -53,7 +63,7 @@ def _recover(vault):
         from kb._lib import refresh
         _path(vault).parent.mkdir(parents=True, exist_ok=True)
         with FileLock(str(_path(vault)) + ".recover"):
-            refresh.recover_local(vault, ENV_REL.as_posix())
+            refresh.recover_local(vault, env_rel(vault))
     except Exception:  # noqa: BLE001  拿不回照舊
         pass
 
@@ -64,7 +74,7 @@ def _save(vault, p, data, mine=False):
     mine（產生代號、測試換代號）一律蓋。備份寫不了不擋。"""
     write_json_atomic(p, data)
     try:
-        mp = Path(vault) / MINE_REL
+        mp = mine_path(vault)
         if not mine:
             old = _backup_id(vault)  # 備份壞了當沒有，照蓋（review 7）
             if old and old != mine_id(data):
@@ -78,7 +88,7 @@ def _save(vault, p, data, mine=False):
 def _backup_id(vault):
     """env.mine.json 記的這台代號；沒有、壞了回 None。"""
     try:
-        return mine_id(json.loads((Path(vault) / MINE_REL).read_text(encoding="utf-8")))
+        return mine_id(json.loads(mine_path(vault).read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return None
 
@@ -104,7 +114,7 @@ def _own_id(vault, got):
             with FileLock(p):
                 data = _load(vault)
                 if mine_id(data) == got:
-                    mp = Path(vault) / MINE_REL
+                    mp = mine_path(vault)
                     mp.parent.mkdir(parents=True, exist_ok=True)
                     write_json_atomic(mp, data)
         except OSError:
@@ -145,6 +155,11 @@ def _machine(data, create=False):
     """這台電腦的紀錄（物件）；沒有回 None，create 時補一份空的。"""
     machine = data["machines"].get(machine_name())
     if not isinstance(machine, dict):
+        others = [k for k, v in data["machines"].items() if isinstance(v, dict)]
+        if len(others) == 1:  # 這台的夾只放這台一筆：改了電腦名稱照代號認，那一筆跟著改名（#110 第 3 點）
+            machine = data["machines"].pop(others[0])
+            data["machines"][machine_name()] = machine
+            return machine
         if not create:
             return None
         machine = {}
@@ -229,16 +244,32 @@ def set_backup_dir(vault, path):
 
 def other_machines(vault):
     """別台電腦有紀錄的機器名（照檔案裡的順序）；這台自己不算。"""
-    data = _load(vault)
-    return [name for name, rec in data["machines"].items() if name != machine_name() and isinstance(rec, dict)]
+    return [name for name, rec in _all_machines(vault) if name != machine_name()]
 
 
 def vault_paths_elsewhere(vault):
     """別台電腦記的知識庫位置（沒記的略過）。"""
-    data = _load(vault)
-    return [rec["vault_path"] for name, rec in data["machines"].items()
-            if name != machine_name() and isinstance(rec, dict) and isinstance(rec.get("vault_path"), str)
-            and rec["vault_path"]]
+    return [rec["vault_path"] for name, rec in _all_machines(vault)
+            if name != machine_name() and isinstance(rec.get("vault_path"), str) and rec["vault_path"]]
+
+
+def _all_machines(vault):
+    """各台夾裡 env.json 的紀錄 [(機器名, 紀錄)]（#110：每台一份，別台的在別台的夾）；照夾名排。"""
+    from kb._lib import machine
+    out = []
+    try:
+        dirs = sorted(d for d in (Path(vault) / machine.ROOT_POSIX).iterdir() if d.is_dir())
+    except OSError:
+        dirs = []
+    for d in dirs:
+        try:
+            with open(d / ENV_NAME, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("machines"), dict):
+            out += [(k, v) for k, v in data["machines"].items() if isinstance(v, dict)]
+    return out
 
 
 def update_check(vault):
@@ -271,13 +302,20 @@ def set_daily_done(vault, day):
 def machine_id(vault):
     """這台的流水檔代號（m- 加 8 碼 hex）：env.json 這台那一筆的 machine_id，沒有就產生寫回（多人共用 1）。"""
     got = _text_of(vault, "machine_id")
+    from kb._lib import machine as machine_dir
+    if got and not machine_dir.valid_id(got):  # 壞值不用、重算並記一行（#110 裁定 17）
+        from kb._lib import ledger
+        ledger.log_error(vault, f"env.json 這台的 machine_id 格式不對（{got[:40]!r}），重算一個", source="env")
+        got = bad = None
+    else:
+        bad = False
     if got:
         return _own_id(vault, got)
     try:  # env.json 被同步換成別台的（沒有這台那一筆）：先用這台的備份換回，不產新代號（#78 第二段第 6 點）
         from kb._lib import refresh
-        if refresh.restore_env(vault):
+        if bad is False and refresh.restore_env(vault):
             got = _text_of(vault, "machine_id")
-            if got:
+            if machine_dir.valid_id(got):
                 return got
     except Exception:  # noqa: BLE001  換不回照舊
         pass
@@ -287,8 +325,9 @@ def machine_id(vault):
     with FileLock(p):
         data = _load(vault)  # env.json 被同步刪掉時 _load 先拿回（確認 #1）
         machine = _machine(data, create=True)
-        if not (isinstance(machine.get("machine_id"), str) and machine["machine_id"]):
-            machine["machine_id"] = "m-" + secrets.token_hex(4)
+        if not machine_dir.valid_id(machine.get("machine_id")):
+            machine["machine_id"] = "m-" + machine_dir.folder(vault)[-6:] + secrets.token_hex(1)  # 前 6 碼照這台的夾名（#110）
+            machine["host"] = machine_dir.host_key()  # 同名的兩台找回夾時分得開（#110 驗收 3）
             _save(vault, p, data, mine=True)
         return machine["machine_id"]
 

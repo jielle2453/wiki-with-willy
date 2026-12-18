@@ -6,6 +6,7 @@ from pathlib import Path
 
 from kb._lib import journal, ledger
 from kb.lint import runner
+from kb._lib import machine
 
 SCOPE = "local"
 NAME = "守門"
@@ -13,7 +14,7 @@ STALE_DAYS = 2  # 對話那天跟守門最後跑的那天差幾天以上才算�
 
 
 def _denies(vault, today):
-    p = Path(vault) / ledger.LEDGER_REL
+    p = machine.at(vault, ledger.LEDGER_REL)
     week = prev = 0
     if not p.is_file():
         return 0, 0
@@ -36,7 +37,7 @@ def _denies(vault, today):
 
 
 def _last_guard(vault):
-    d = Path(vault) / ledger.STATUS_DIR_REL
+    d = machine.at(vault, ledger.STATUS_DIR_REL)
     days = []
     for p in sorted(d.glob("*.json")) if d.is_dir() else []:
         try:

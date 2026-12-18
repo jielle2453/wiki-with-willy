@@ -37,6 +37,7 @@ from pathlib import Path
 from kb._lib import agenda, cards, entities, hold_migrate, inventory, profile
 from kb._lib import pending as pending_lib  # 這支自己有 pending()
 from kb._lib.io import FileLock, read_json, write_text_atomic
+from kb._lib import machine
 
 Migration = namedtuple("Migration", "rel current stored rewrite")
 
@@ -49,7 +50,7 @@ def _raw_version(rel):
     """磁碟上那個檔記的 schema_version（沒檔、壞檔、不是整數回 None；沒寫版本當 1，清冊與實體清單最早的版本）。"""
     def read(vault):
         try:
-            data = read_json(Path(vault) / rel)
+            data = read_json(machine.at(vault, rel))
         except (ValueError, OSError):
             return None
         if not isinstance(data, dict):
@@ -90,7 +91,7 @@ def _rewrite_entities(vault, turn_id):
             if not rel:
                 continue
             try:
-                front = synthesis.read_front((Path(vault) / rel).read_text(encoding="utf-8"))
+                front = synthesis.read_front((machine.at(vault, rel)).read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, ValueError) as err:
                 skipped.append({"rel": rel, "why": f"綜合卡的標籤沒搬成（{_first_line(err)}）"})
                 continue
@@ -179,7 +180,7 @@ MONEY_GONE_NOTE = "記帳改成另外的客製功能，你之前記的帳還在 
 def _raw_profile(vault):
     """磁碟上 profile.json 原樣（profile.load 讀進來就丟了第九、十節，這裡要看有沒有）；沒檔、讀不了回 None。"""
     try:
-        data = read_json(Path(vault) / profile.PROFILE_POSIX)
+        data = read_json(machine.at(vault, profile.PROFILE_POSIX))
     except (ValueError, OSError):
         return None
     return data if isinstance(data, dict) else None
@@ -286,7 +287,7 @@ def _synthesis_cards(vault):
         rel = entities.locate(vault, e)
         if not rel:
             continue
-        p = Path(vault) / rel
+        p = machine.at(vault, rel)
         try:
             version = synthesis.read_front(p.read_text(encoding="utf-8")).get("範本版本")
             version = ValueError("檔頭沒有範本版本") if version is None else str(version)
@@ -341,7 +342,7 @@ def _migrate_synthesis(vault, turn_id, skipped):
         mig = _synthesis_due(version)
         if mig is None:
             continue
-        target = Path(vault) / rel
+        target = machine.at(vault, rel)
         try:
             new = mig["fn"](target.read_bytes().decode("utf-8"))  # 不經 read_text 的換行轉換，CRLF、混用照原樣
             if str(synthesis.read_front(new).get("範本版本")) != str(mig["to"]):
@@ -352,7 +353,7 @@ def _migrate_synthesis(vault, turn_id, skipped):
             skipped.append({"rel": rel, "why": f"綜合卡版面沒遷成（{_first_line(e)}）"})
             continue
         # 同 add_events：她沒處理的手改留成待處理，基準換成搬完的（搬的段不算她改）
-        card_base.record_write(vault, rel, turn_id, Path(vault) / turn.VERSIONS_REL / turn_id / "files" / rel)
+        card_base.record_write(vault, rel, turn_id, machine.at(vault, turn.VERSIONS_REL) / turn_id / "files" / rel)
         count += 1
     return count
 
@@ -398,7 +399,7 @@ def _migrate_cards(vault, turn_id, skipped):
         mig = next((m for m in CARD_HEADER_MIGRATIONS if str(m["from"]) == version), None)
         if mig is None:
             continue
-        target = Path(vault) / rel
+        target = machine.at(vault, rel)
         try:
             text = target.read_text(encoding="utf-8")
             new = mig["fn"](text)
@@ -447,7 +448,7 @@ def converted_turn(vault, token):
     """token（回合代號或「回合#序」）是做了格式轉換的那一句 → True。"""
     turn_code = str(token).split("#", 1)[0]
     try:
-        lines = (Path(vault) / CONVERTED_REL).read_text(encoding="utf-8").splitlines()
+        lines = (machine.at(vault, CONVERTED_REL)).read_text(encoding="utf-8").splitlines()
     except OSError:
         return False
     for ln in lines:
@@ -483,10 +484,242 @@ def migrate_streams(vault, turn_id=None):
         pass
     if done and turn_id:
         try:
-            p = Path(vault) / CONVERTED_REL
+            p = machine.at(vault, CONVERTED_REL)
             p.parent.mkdir(parents=True, exist_ok=True)
             with open(p, "a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps({"turn": turn_id, "version": version, "kinds": done}, ensure_ascii=False) + "\n")
         except OSError:
             pass
     return done
+
+
+# ---------- 每台一個夾（#110 第 5 點）：舊位置的本機檔、渲染頁搬進這台的夾 ----------
+
+APPEND_EXT = (".jsonl", ".tsv", ".log")  # 只往後加的：兩邊都有時舊的接在前面
+RELOCATE_SKIP = (".lock", ".tmp")
+RELOCATED_MARK = "relocated.json"  # 這台搬完的標記（在這台的夾裡）：之後舊位置再出現的是別台舊版寫的，不搬（#110 裁定 18 #4）
+STALE_TEXT = "有電腦還是舊版的外掛，還在舊位置寫本機檔（{rels}）；請那台也升級，它升級時會自己搬"
+STALE_KEY = "relocate:stale"
+LINKED_TEXT = "{rel} 的路上有捷徑（junction、symlink），沒搬進這台的夾；請服務人員看一下"
+
+
+def relocated(vault):
+    return machine.machine_dir(vault, RELOCATED_MARK).is_file()
+
+
+def _linked(vault, *paths):
+    """路上（每一層，到知識庫根為止）有重新剖析點（#110 裁定 17 (3)）。"""
+    v = Path(vault)
+    for p in paths:
+        for d in [p, *p.parents]:
+            if d == v or v not in d.parents:
+                break
+            if inventory._is_link(d):
+                return True
+    return False
+
+
+def _old_items(vault):
+    """舊位置還在的：[(來源, 目的)]。.system/ 底下共用的（streams、vault.json…）與鎖檔不算；系統/ 底下各台的夾不算。"""
+    v = Path(vault)
+    out = []
+    sysd = v / machine.SYSTEM
+    if sysd.is_dir():
+        for p in sorted(sysd.iterdir()):
+            if p.name in machine.SHARED or p.name.endswith(RELOCATE_SKIP):
+                continue
+            out.append((p, machine.machine_dir(vault, p.name)))
+    pages = v / machine.PAGES
+    if pages.is_dir():
+        for p in sorted(pages.iterdir()):
+            if p.is_dir() and (machine.is_folder_name(vault, p.name) or machine._FOLDER.search(p.name)):
+                continue  # 名稱像 <電腦名稱>-<短碼> 的一律當別台的（裁定 18 #5）
+            out.append((p, machine.pages_dir(vault, p.name)))
+    if (v / "總目錄.md").is_file():
+        out.append((v / "總目錄.md", machine.pages_dir(vault, "總目錄.md")))
+    return out
+
+
+def _movable(vault):
+    """(要搬的, 不搬要記待處理的 [(rel, 文字)])。"""
+    items, skip = [], []
+    if (Path(vault) / machine.SYSTEM).is_dir() and _linked(vault, machine.machine_dir(vault)):
+        return [], []
+    done = relocated(vault)
+    for src, dst in _old_items(vault):
+        rel = src.relative_to(vault).as_posix()
+        if _linked(vault, src, dst):
+            skip.append(("linked", rel))
+        elif done:
+            skip.append(("stale", rel))
+        else:
+            items.append((src, dst))
+    return items, skip
+
+
+def needs_relocate(vault):
+    """要不要先搬（開場、finish 判斷「要不要先跑 finish」看這個，不只看版號；裁定 17 (1)）。"""
+    try:
+        return bool(_movable(vault)[0])
+    except OSError:
+        return False
+
+
+def _move(src, dst):
+    """搬一項；目的已有時：夾逐項合併、只往後加的檔舊的接在前面、其他留新的（新程式已經寫過的那份）、舊的拿掉。重跑接著搬。"""
+    import os
+    import shutil
+    if inventory._is_link(src):  # 夾裡的捷徑不跟（裁定 17 (3)）
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists():
+        try:
+            os.replace(src, dst)
+        except OSError:  # 跨磁碟、被占用：複製後刪
+            (shutil.copytree if src.is_dir() else shutil.copy2)(src, dst, **({"symlinks": True} if src.is_dir() else {}))
+            (shutil.rmtree if src.is_dir() else os.remove)(src)
+        return
+    if src.is_dir() and dst.is_dir():
+        for child in sorted(src.iterdir()):
+            _move(child, dst / child.name)
+        try:
+            src.rmdir()
+        except OSError:
+            pass  # 裡面留著捷徑
+        return
+    if src.is_file() and dst.is_file() and src.name.endswith(APPEND_EXT):
+        write_text_atomic(dst, src.read_text(encoding="utf-8", errors="replace") + dst.read_text(encoding="utf-8", errors="replace"))
+    elif src.is_file() and dst.is_file() and src.name.endswith(".json"):  # 設定類：逐欄合併，不丟舊的（裁定 22）
+        try:
+            old, new = (json.loads(x.read_text(encoding="utf-8")) for x in (src, dst))
+        except (OSError, ValueError):
+            old = new = None
+        if isinstance(old, dict) and isinstance(new, dict):
+            from kb._lib.io import write_json_atomic
+            write_json_atomic(dst, _merged(new, old))
+    (shutil.rmtree if src.is_dir() else os.remove)(src)
+
+
+def _split_env(vault, old):
+    """舊的共用 env.json（每台一筆）：這台那筆搬進這台的夾；別台的各自寫進「那台名稱-代號」的夾，別台升級時照代號找回。"""
+    from kb._lib import env
+    from kb._lib.io import write_json_atomic
+    try:
+        data = json.loads(old.read_text(encoding="utf-8"))
+        machines = data["machines"]
+        assert isinstance(machines, dict)
+    except (OSError, ValueError, KeyError, AssertionError, TypeError):
+        return
+    me = env.machine_name()
+    for name, rec in machines.items():
+        if not isinstance(rec, dict):
+            continue
+        mid = rec.get("machine_id")
+        if name == me:
+            d = machine.machine_dir(vault)
+        elif machine.valid_id(mid):
+            d = Path(vault) / machine.ROOT_POSIX / machine.folder_name(name, mid)
+        else:
+            continue  # 代號壞了（#110 裁定 17）：那台升級時自己重算
+        if d.parent != Path(vault) / machine.ROOT_POSIX:
+            continue
+        p = d / env.ENV_NAME
+        piece = {"schema_version": data.get("schema_version", 1), "machines": {name: rec}}
+        d.mkdir(parents=True, exist_ok=True)
+        if p.exists():  # 開場在搬家前先寫了新夾的 env.json：逐欄合併，不跳過（#110 裁定 22）
+            try:
+                new = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                new = None
+            piece = _merged(new, piece) if isinstance(new, dict) else piece
+        write_json_atomic(p, piece)
+    old.unlink()
+
+
+def _fill(new, old):
+    """old 有、new 沒有的欄補進 new（巢狀的 dict 逐層）；兩邊都有的照 new。"""
+    for k, v in old.items():
+        if k not in new:
+            new[k] = v
+        elif isinstance(new[k], dict) and isinstance(v, dict):
+            _fill(new[k], v)
+    return new
+
+
+def _merged(new, old):
+    """新夾已有的 JSON 與舊位置那份合併（裁定 22）：新的沒有的從舊補、兩邊都有的照新的；machines 底下的 machine_id 一律用舊的。"""
+    out = _fill(new, old)
+    om, nm = old.get("machines"), out.get("machines")
+    if isinstance(om, dict) and isinstance(nm, dict):
+        for name, rec in om.items():
+            if isinstance(rec, dict) and isinstance(nm.get(name), dict) and rec.get("machine_id"):
+                nm[name]["machine_id"] = rec["machine_id"]
+    return out
+
+
+def relocate_machine(vault, turn_id=None):
+    """舊位置（0.62 以前：.system/<本機檔>、系統/<頁>、總目錄.md）搬進這台的夾（#110 第 5 點）。回搬了幾項。
+    別台已經搬走的就沒東西可搬，這台的衍生檔、渲染頁照新 clone 重算。搬到一半中斷，重跑接著搬（每項各自搬完才拿掉舊的）。
+    呼叫端先拍快照（upgrade.finish）。"""
+    old_env = Path(vault) / machine.SYSTEM / "env.json"
+    if old_env.is_file() and not relocated(vault) and not _linked(vault, old_env):
+        _split_env(vault, old_env)
+    items, skip = _movable(vault)
+    for src, dst in items:
+        _move(src, dst)
+    if not _linked(vault, machine.machine_dir(vault)):
+        from kb._lib.io import write_json_atomic
+        mark = machine.machine_dir(vault, RELOCATED_MARK)
+        if not mark.exists():
+            write_json_atomic(mark, {"schema_version": 1})
+    _note_skipped(vault, skip, turn_id)
+    _drop_old_locks(vault)
+    return len(items)
+
+
+def _drop_old_locks(vault):
+    """舊位置留下的空鎖檔（.system/<檔>.lock）沒人持有就清掉（#110 裁定 23 #4）。Windows 有人開著刪不掉；
+    其他系統看不出有沒有人開著，只清超過殘留秒數的。"""
+    import os
+    import time
+    from kb._lib import io as kio
+    for p in (Path(vault) / machine.SYSTEM).glob("*.lock"):
+        try:
+            st = p.stat()
+            if not p.is_file() or st.st_size or (os.name != "nt" and time.time() - st.st_mtime <= kio.STALE_LOCK_SECONDS):
+                continue
+            p.unlink()
+        except OSError:
+            pass  # 有人持有：留著
+
+
+def note_skipped(vault, turn_id=None):
+    """沒東西要搬時也看一次：舊位置又出現的、路上有捷徑的記待處理（#110 裁定 20 #8）。"""
+    try:
+        _note_skipped(vault, _movable(vault)[1], turn_id)
+    except OSError:
+        pass
+
+
+def _note_skipped(vault, skip, turn_id):
+    """捷徑的各記一條；舊版又寫的合成一條（列舊位置有哪些），舊位置空了就收掉（#110 裁定 21 #10）。"""
+    stale = [rel for kind, rel in skip if kind == "stale"]
+    todo = [("relocate:" + rel, LINKED_TEXT.format(rel=rel), {"rel": rel}) for kind, rel in skip if kind == "linked"]
+    if stale:
+        todo.append((STALE_KEY, STALE_TEXT.format(rels="、".join(stale)), {"rels": stale}))
+    try:
+        if todo and turn_id is None:
+            from kb._lib import turn
+            turn_id = turn.start(vault, None, "升級搬家")["turn"]
+        for key, text, data in todo:
+            pending_lib.add_lint(vault, key, text, data, turn_id, once=True, fp="、".join(data.get("rels") or [data.get("rel")]))
+        if not stale and pending_lib._path(vault).exists():
+            ids = [i["id"] for i in pending_lib.load(vault)["items"]
+                   if i.get("kind") == "lint" and i.get("key") == STALE_KEY and i.get("status") == "open"]
+            if ids:
+                if turn_id is None:
+                    from kb._lib import turn
+                    turn_id = turn.start(vault, None, "升級搬家")["turn"]
+                pending_lib.close_ids(vault, ids, pending_lib.LINT_GONE_HOW, turn_id)
+    except Exception:  # noqa: BLE001  待處理寫不了不擋升級
+        pass

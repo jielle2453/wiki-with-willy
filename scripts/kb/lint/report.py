@@ -140,15 +140,16 @@ def _suggest(numbers, ingest):
 
 
 def write(ctx, month, done, got, numbers, ingest, notes, failed, last_counts):
-    """寫 系統/健檢報告/<month>.md（同月重寫）；回相對路徑。"""
+    """寫 系統/<這台>/健檢報告/<month>.md（同月重寫，#110）；回實際的相對路徑（給她看、用 Read 開的那個）。"""
     decide = [a["question"] for a in got.get("asks") or []]
     body = text(month, summary(got["decide"], len(done), last_counts, failed=len(failed)), done, decide, _aside_lines(ctx),
                 _suggest(numbers, ingest), _numbers(ctx, got, numbers, ingest, notes, failed))
-    rel = f"{REPORT_DIR}/{month}.md"
-    p = Path(ctx.vault) / rel
+    from kb._lib import machine
+    rel = f"{REPORT_DIR}/{month}.md"  # 回合備份的鍵照舊寫法（turn.backup 也會換回）
+    p = machine.at(ctx.vault, rel)
     p.parent.mkdir(parents=True, exist_ok=True)
     if ctx.turn_id:  # 備進健檢回合：退回那個回合時報告跟著拿掉或還原（B-454）
         from kb._lib import turn
         turn.backup(ctx.vault, rel, ctx.turn_id)
     write_text_atomic(p, body)
-    return rel
+    return p.relative_to(ctx.vault).as_posix()

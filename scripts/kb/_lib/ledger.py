@@ -11,6 +11,7 @@ import socket
 import tempfile
 from datetime import date, datetime
 from pathlib import Path
+from kb._lib import machine
 
 LEDGER_REL = ".system/ledger.tsv"
 STATUS_DIR_REL = ".system/guard-status"
@@ -58,7 +59,7 @@ def fallback_error_log():
 
 def log_error(vault, text, source="guard"):
     """追加一行 `時間\\t<source>\\t訊息`，source 是哪支 hook（guard／turn／output_log）。找不到 vault 就寫到 %TEMP%。"""
-    target = (Path(vault) / ERROR_LOG_REL) if vault else fallback_error_log()
+    target = (machine.at(vault, ERROR_LOG_REL)) if vault else fallback_error_log()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         _append_line(target, f"{_now()}\t{_clean(source)}\t{_clean(text)[:200]}")
@@ -77,7 +78,7 @@ def _masked(head):
 
 def append(vault, row):
     """row：{tool, decision, zone, reason_code, head}。檔不存在就建含表頭。head 先遮值再截。"""
-    target = Path(vault) / LEDGER_REL
+    target = machine.at(vault, LEDGER_REL)
     line = "\t".join([
         _now(), _clean(row.get("tool")), _clean(row.get("decision")), _clean(row.get("zone")),
         _clean(row.get("reason_code")), _masked(row.get("head")),
@@ -99,7 +100,7 @@ def touch_status(vault):
         host = socket.gethostname()  # 不叫 platform.node：走 WMI，守門每次都跑（裁定 25）；值一樣、OSError 一樣當 ''
     except OSError:
         host = ""
-    target = Path(vault) / STATUS_DIR_REL / f"{_safe_host(host)}.json"
+    target = machine.at(vault, STATUS_DIR_REL) / f"{_safe_host(host)}.json"
     today = date.today().isoformat()
     try:
         with open(target, encoding="utf-8") as f:

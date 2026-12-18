@@ -22,6 +22,7 @@ from kb._lib import vault as vault_lib
 from kb._lib import sources as sources_lib
 from kb._lib.io import read_text, write_json_atomic, write_text_atomic
 from kb._lib.paths import plugin_root
+from kb._lib import machine
 
 SKELETON_REL = "skeleton"
 PROFILE_FILES = (profile.PROFILE_POSIX, profile.MD_POSIX)  # 不住 skeleton：由 profile 的預設值與渲染寫（D-067）
@@ -73,7 +74,7 @@ def _fill_profile(p, have_json, have_md, notes):
     if have_json and have_md:
         return [], []
     if have_md:
-        write_json_atomic(p / profile.PROFILE_POSIX, profile.defaults())
+        write_json_atomic(machine.at(p, profile.PROFILE_POSIX), profile.defaults())
         return [profile.PROFILE_POSIX], []
     if have_json:
         try:
@@ -83,9 +84,9 @@ def _fill_profile(p, have_json, have_md, notes):
             return [], []
     else:
         data = profile.defaults()
-    (p / profile.PROFILE_POSIX).parent.mkdir(parents=True, exist_ok=True)
+    (machine.at(p, profile.PROFILE_POSIX)).parent.mkdir(parents=True, exist_ok=True)
     data["md_sha256"] = profile.sha256_text(profile.render(p, data))
-    write_json_atomic(p / profile.PROFILE_POSIX, data)
+    write_json_atomic(machine.at(p, profile.PROFILE_POSIX), data)
     if have_json:
         return [profile.MD_POSIX], [profile.PROFILE_POSIX]
     return [profile.PROFILE_POSIX, profile.MD_POSIX], []
@@ -93,7 +94,7 @@ def _fill_profile(p, have_json, have_md, notes):
 
 def _profile_upgrade(p):
     """兩份設定檔都在、JSON 是 schema 1～6：md 沒改過回 upgrade，改過回 blocked；其他回 None。"""
-    if not ((p / profile.PROFILE_POSIX).is_file() and (p / profile.MD_POSIX).is_file()):
+    if not ((machine.at(p, profile.PROFILE_POSIX)).is_file() and (machine.at(p, profile.MD_POSIX)).is_file()):
         return None
     if profile.stored_schema(p) not in UPGRADE_LINES:
         return None
@@ -108,7 +109,7 @@ def _upgrade_profile(p):
     """寫遷移後的 JSON（produce 第 6 點補第七節、標籤字典補第八節、偏好分用在哪補 use；schema 7 不補型別的 dir）、重渲染 md、回填 sha（不開回合、不備份：md 沒改過，內容照 JSON 重寫）。"""
     data = profile.load(p)
     data["md_sha256"] = profile.sha256_text(profile.render(p, data))
-    write_json_atomic(p / profile.PROFILE_POSIX, data)
+    write_json_atomic(machine.at(p, profile.PROFILE_POSIX), data)
 
 
 def _vault_above(p):
@@ -149,8 +150,8 @@ def run(args):
     if above is not None:
         print(f"上層 {above} 已經是知識庫，不能在知識庫裡再建一個")
         return 3
-    existed = (p / sources_lib.SOURCES_REL).is_file()
-    status = [(rel, kind, (p / rel).exists()) for rel, kind in plan_items()]
+    existed = (machine.at(p, sources_lib.SOURCES_REL)).is_file()
+    status = [(rel, kind, machine.at(p, rel).exists()) for rel, kind in plan_items()]
     profile_state = _profile_upgrade(p)
     upgrade_note = UPGRADE_LINES.get(profile.stored_schema(p)) if profile_state else None
     upgrade_line = {"upgrade": upgrade_note, "blocked": UPGRADE_BLOCKED}.get(profile_state)
@@ -173,8 +174,8 @@ def run(args):
             print(upgrade_line)
         return 0
     for rel, kind, have in status:
-        if have and (p / rel).is_dir() != (kind == "dir"):
-            print(f"{p / rel} 已存在但不是{'資料夾' if kind == 'dir' else '檔案'}，請先移開")
+        if have and machine.at(p, rel).is_dir() != (kind == "dir"):
+            print(f"{machine.at(p, rel)} 已存在但不是{'資料夾' if kind == 'dir' else '檔案'}，請先移開")
             return 3
     created, existing, notes = [], [], []
     for rel, kind, have in status:
@@ -183,7 +184,7 @@ def run(args):
             continue
         if rel in GENERATED_FILES:
             continue  # 設定檔兩份互相牽動、日程.md 要渲染，下面各自補
-        target = p / rel
+        target = machine.at(p, rel)
         if kind == "dir":
             target.mkdir(parents=True, exist_ok=True)
         else:

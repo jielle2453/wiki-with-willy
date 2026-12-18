@@ -24,6 +24,7 @@ from pathlib import Path
 from kb._lib import config, ledger, pending, turn
 from kb._lib import io as kio
 from kb.lint import state
+from kb._lib import machine
 
 LOCK_POSIX = ".system/lint.lock"
 LOCK_WAIT = 1
@@ -109,7 +110,7 @@ class Context:
                 if not rel:
                     continue
                 try:
-                    out.append((e, rel, (self.vault / rel).read_text(encoding="utf-8")))
+                    out.append((e, rel, (machine.at(self.vault, rel)).read_text(encoding="utf-8")))
                 except (OSError, UnicodeDecodeError):
                     continue
             return out
@@ -177,7 +178,7 @@ def run(vault, background=False, today=None):
     """跑一次健檢。回結果 dict（kb lint --json 的欄位，另帶 numbers、notes）。另一個健檢在跑丟 Busy(BUSY)。"""
     vault = Path(vault)
     # 等一秒就放棄；健檢在大的知識庫可能跑超過一般鎖的殘留秒數，殘留改算一小時（不然另一個會把跑到一半的鎖清掉）
-    lock = kio.FileLock(vault / LOCK_POSIX, timeout=LOCK_WAIT, stale=LOCK_STALE)
+    lock = kio.FileLock(machine.at(vault, LOCK_POSIX), timeout=LOCK_WAIT, stale=LOCK_STALE)
     try:
         lock.__enter__()
     except TimeoutError:

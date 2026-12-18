@@ -40,6 +40,7 @@ from kb._lib import sources as sources_lib
 from kb._lib.areas import HOLD_DIR, OLD_INBOX, OLD_OUTPUT
 from kb._lib.io import FileLock, read_json, write_json_atomic
 from kb._lib.paths import inside, long_path, normalize
+from kb._lib import machine
 
 INVENTORY_REL = Path(".system") / "inventory.json"
 INVENTORY_POSIX = ".system/inventory.json"
@@ -67,7 +68,7 @@ _MEMO = {}  # vault 絕對路徑 → (靠的檔的樣子, 清冊的 marshal 快�
 
 
 def _path(vault):
-    return Path(vault) / INVENTORY_REL
+    return machine.at(vault, INVENTORY_REL)
 
 
 def _now():
@@ -1538,7 +1539,7 @@ def learning(vault):
         from kb._lib import streams
         if not streams.exists(vault, "inventory"):  # 還沒轉成流水檔的舊庫（升級前）不是新 clone
             return False
-        if (Path(vault) / LEARNED_REL).is_file():
+        if (machine.at(vault, LEARNED_REL)).is_file():
             return False
         try:  # 本機清冊大於 4 KB 就當有東西，不讀整份（3 萬份 0.2 s，裁定 32）
             if streams.local_path(vault, "inventory").stat().st_size > LOCAL_BIG:
@@ -1598,7 +1599,7 @@ def learn(vault):
             entry.setdefault("locs", {})[loc.get("uri")] = {"size": st.st_size, "mtime": mtime_str(st.st_mtime)}
             out["learned"] += 1
     streams._write_local(vault, "inventory", {k: v for k, v in local.items() if v})
-    p = Path(vault) / LEARNED_REL
+    p = machine.at(vault, LEARNED_REL)
     p.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(p, {"schema_version": 1, "date": _now(), **out})
     return out

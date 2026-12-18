@@ -20,6 +20,7 @@ from pathlib import Path
 
 from kb._lib import git
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 LOCAL = ".system/local"
 LAST_HEAD = LOCAL + "/last_head"
@@ -48,7 +49,7 @@ def empty():
 
 def read_last_head(vault):
     try:
-        return (Path(vault) / LAST_HEAD).read_text(encoding="utf-8").strip() or None
+        return (machine.at(vault, LAST_HEAD)).read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
 
@@ -69,9 +70,9 @@ def run(vault, turn_id=None):
     own = git.is_repo(vault)
     if not own and git.outer_repo(vault) is None:
         return out
-    (Path(vault) / LOCAL).mkdir(parents=True, exist_ok=True)
+    (machine.at(vault, LOCAL)).mkdir(parents=True, exist_ok=True)
     try:
-        lock = FileLock(Path(vault) / LOCAL / "refresh", timeout=0.5)
+        lock = FileLock(machine.at(vault, LOCAL) / "refresh", timeout=0.5)
         lock.__enter__()
     except TimeoutError:
         return dict(out, skipped=True)
@@ -115,7 +116,7 @@ def _run(vault, turn_id, out, own=True):
         out["rendered"] = _render_pages(vault, turn_id, also=gone_pages, only=True)
     _daily_untrack(vault, turn_id)
     if head and not failed:
-        write_text_atomic(Path(vault) / LAST_HEAD, head + "\n")
+        write_text_atomic(machine.at(vault, LAST_HEAD), head + "\n")
     if own:
         _remember_pulled(vault, out["pulled"])
     return out
@@ -197,6 +198,7 @@ def classify(rel):
     """willy 自己的檔是哪一類：copies（流水檔合起來的副本）、rendered（渲染頁）、local（本機狀態）；
     不是 willy 自己的回 None，一律不碰（測試 #1：名單由 willy 定，不靠 git 的忽略規則）。"""
     from kb._lib import streams
+    rel = machine.logical(rel)  # 各台夾裡的照舊寫法分類（#110）
     if rel.startswith("系統/") or rel == "總目錄.md":
         return "rendered"
     if not rel.startswith(".system/") or rel.startswith(".system/streams/"):
@@ -269,7 +271,7 @@ def ask_data(summary):
 
 def _daily_untrack(vault, turn_id):
     """每天最多查一次（日期記在 .system/local/untrack_checked），有就開一件 sync_untrack 待處理。出錯只記 log。"""
-    stamp = Path(vault) / UNTRACK_STAMP
+    stamp = machine.at(vault, UNTRACK_STAMP)
     today = date.today().isoformat()
     try:
         if stamp.read_text(encoding="utf-8").strip() == today:
@@ -326,10 +328,10 @@ def restore_env(vault):
     import json
     from kb._lib import env
     from kb._lib.io import FileLock
-    mp = Path(vault) / env.MINE_REL
+    mp = env.mine_path(vault)
     if not mp.is_file():
         return False
-    p = Path(vault) / env.ENV_REL
+    p = Path(vault) / env.env_rel(vault)
     with FileLock(p):  # 備份在鎖裡讀：換代號的人也拿這把鎖（review 8）
         try:
             raw = mp.read_bytes()
@@ -352,7 +354,7 @@ def restore_env(vault):
 def recover_local(vault, rel):
     """被 pull 進來的 commit 刪掉（別台停止追蹤）、現在被 .gitignore 列的本機檔（相對知識庫夾）寫回原位；
     檔還在、不是 pull 刪的、拿不回回 False（env._load 在 env.json 不見時叫，確認 #1）。"""
-    target = Path(vault) / rel
+    target = machine.at(vault, rel)
     if target.exists() or git.outer_repo(vault) is None:
         return False
     _base, orig, gone = _pulled_deleted(vault)
@@ -363,6 +365,16 @@ def recover_local(vault, rel):
         return False
     _write_bytes(target, data)
     return True
+
+
+def _other_machine(vault, rel):
+    """rel 在別台的夾（.system/機器/<別台>/…）或別台的頁（系統/<別台>/…）裡。"""
+    parts = rel.split("/")
+    if rel.startswith(machine.ROOT_POSIX + "/") and len(parts) > 3:
+        return parts[2] != machine.folder(vault)
+    if parts[0] == machine.PAGES and len(parts) > 2:
+        return machine._FOLDER.search(parts[1]) is not None and parts[1] != machine.folder(vault)
+    return False
 
 
 def _keep_local(vault, old, head):
@@ -377,13 +389,14 @@ def _keep_local(vault, old, head):
             return 0, [], True
         gone = git.deleted_by_others(vault, base, head)
         deleted = own_ignored(vault, gone)
-        pages = [r for r in deleted if classify(r) == "rendered" and not (Path(vault) / r).exists()]
-        need = [r for r in deleted if classify(r) == "local" and (not (Path(vault) / r).exists() or r.endswith(APPEND_EXT))]
-        need += [r for r in machine_ignored(vault, gone) if not (Path(vault) / r).exists()]  # 別的外掛、Claude 設定：這台的寫回
+        deleted = [r for r in deleted if not _other_machine(vault, r)]  # 別台的夾、別台的頁不寫回（#110）
+        pages = [r for r in deleted if classify(r) == "rendered" and not (machine.at(vault, r)).exists()]
+        need = [r for r in deleted if classify(r) == "local" and (not (machine.at(vault, r)).exists() or r.endswith(APPEND_EXT))]
+        need += [r for r in machine_ignored(vault, gone) if not (machine.at(vault, r)).exists()]  # 別的外掛、Claude 設定：這台的寫回
         old_data = _old_contents(vault, need, orig) if need else {}
         n = 0
         for rel in need:
-            target, data = Path(vault) / rel, old_data.get(rel)
+            target, data = machine.at(vault, rel), old_data.get(rel)
             if data is None:
                 continue
             if not target.exists():
@@ -447,7 +460,7 @@ def spawn_background(vault):
     """開 kb refresh --background（DETACHED、不等）；同一個狀態已經開過（或正在跑）就不再開，回有沒有開。"""
     import time
     key = state_key(vault)
-    mark = Path(vault) / SPAWNED
+    mark = machine.at(vault, SPAWNED)
     try:
         if mark.read_text(encoding="utf-8").strip() == key and time.time() - mark.stat().st_mtime < SPAWN_STALE:
             return False
@@ -490,7 +503,7 @@ def run_background(vault):
 def save_result(vault, got):
     """背景做完：要給 AI 的結果（衝突、pull 進來的檔、太大的檔、rebase）存起來，下一句開頭 take_result 拿；
     上一次的還沒被拿就併在一起。"""
-    p = Path(vault) / RESULT_CACHE
+    p = machine.at(vault, RESULT_CACHE)
     p.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(p):
         cur = read_json(p, None) or {}
@@ -502,7 +515,7 @@ def save_result(vault, got):
 
 def take_result(vault):
     """拿背景存的結果並刪掉（給一次）；沒有回 None。"""
-    p = Path(vault) / RESULT_CACHE
+    p = machine.at(vault, RESULT_CACHE)
     if not p.exists():
         return None
     with FileLock(p):
@@ -524,7 +537,7 @@ def _render_pages(vault, turn_id, also=(), only=False):
     also = set(also or ())
 
     def want(rel, always=False):
-        return rel in also if only else (always or rel in also or (Path(vault) / rel).exists())
+        return rel in also if only else (always or rel in also or (machine.at(vault, rel)).exists())
 
     def step(rel, fn):
         try:
@@ -600,7 +613,7 @@ def check_big(vault):
         if st.strip() != "??" or rel.startswith(SYSTEM_PREFIXES) or rel.startswith("暫存區/"):
             continue
         try:
-            size = (Path(vault) / rel).stat().st_size
+            size = (machine.at(vault, rel)).stat().st_size
         except OSError:
             continue
         if size > limit and not git.tracked(vault, rel):
@@ -630,10 +643,10 @@ def _remember_pulled(vault, pulled):
     """這次 pull 進來的卡與它們現在的 sha（問 1 (a)）：line_card_edits 遇到內容跟這裡一樣的卡就跳過。"""
     if not pulled:
         return
-    p = Path(vault) / PULLED
+    p = machine.at(vault, PULLED)
     cur = read_json(p, {}) or {}
     for rel in pulled:
-        f = Path(vault) / rel
+        f = machine.at(vault, rel)
         if f.is_file() and rel.endswith(".md"):
             try:
                 cur[rel] = _sha(f.read_text(encoding="utf-8"))
@@ -645,7 +658,7 @@ def _remember_pulled(vault, pulled):
 
 def pulled_same(vault, rel, text):
     """這張卡現在的內文跟 pull 進來時一樣嗎（一樣就不是這台的人手改）。"""
-    got = read_json(Path(vault) / PULLED, {}) or {}
+    got = read_json(machine.at(vault, PULLED), {}) or {}
     return got.get(rel) == _sha(text)
 
 
@@ -687,7 +700,7 @@ def resolve_conflicts(vault, turn_id, own=True):
         _log(vault, "合併衝突收拾不了：讀不到這台的版本，下次再試")
         return got
     for rel in drop:
-        target = Path(vault) / rel
+        target = machine.at(vault, rel)
         mine = mine_all.get(stages[rel].get(2))
         if mine is not None:
             _write_bytes(target, mine)
@@ -701,7 +714,7 @@ def resolve_conflicts(vault, turn_id, own=True):
     authors = git.authors_between(vault, "HEAD", "MERGE_HEAD") if any(not r.startswith(".system/streams/") for r in rest) else {}
     for rel in rest:
         other = authors.get(rel) or "同事"
-        target = Path(vault) / rel
+        target = machine.at(vault, rel)
         if rel.startswith(".system/streams/"):
             _merge_streams(vault, rel)
             git.add(vault, [rel])
@@ -741,7 +754,7 @@ def resolve_conflicts(vault, turn_id, own=True):
         return got
     if not git.unmerged(vault):
         # 標重做與 pending 改到的這台流水檔（.system/streams/<種類>/<代號>.jsonl）一起進這個合併 commit
-        git.add(vault, [rel for _st, rel in git.status_untracked_and_modified(vault) if rel.startswith(".system/") and not rel.startswith(".system/local/")])
+        git.add(vault, [rel for _st, rel in git.status_untracked_and_modified(vault) if rel.startswith(".system/") and not rel.startswith((".system/local/", ".system/機器/"))])
         git.commit_merge(vault)
     return got
 
@@ -767,7 +780,7 @@ def _mark_redo(vault, rel, turn_id):
     """卡標重做：檔案卡用 cards.mark_redo；綜合卡把「整理到」每一行的指紋欄改成 redo。標不了只記 log。"""
     from kb._lib import cards, synthesis
     try:
-        text = (Path(vault) / rel).read_text(encoding="utf-8")
+        text = (machine.at(vault, rel)).read_text(encoding="utf-8")
         if rel.startswith(cards.CARDS_DIR + "/"):
             by_path = {c["path"]: fid for fid, grp in cards._scan_groups(vault)[0].items() for c in grp}
             fid = by_path.get(rel)
@@ -779,7 +792,7 @@ def _mark_redo(vault, rel, turn_id):
             new = [f"{str(x).split(' ')[0]} {synthesis.REDO}" for x in lines]
             from kb._lib import turn
             turn.backup(vault, rel, turn_id, by="program")
-            write_text_atomic(Path(vault) / rel, synthesis.replace_front(text, {"整理到": new}))
+            write_text_atomic(machine.at(vault, rel), synthesis.replace_front(text, {"整理到": new}))
     except Exception as e:  # noqa: BLE001
         _log(vault, f"衝突的卡標不了重做 {rel}：{type(e).__name__}: {str(e)[:100]}")
 
@@ -790,7 +803,7 @@ def _merge_streams(vault, rel):
     a = git.show_stage(vault, rel, 2) or ""
     b = git.show_stage(vault, rel, 3) or ""
     try:
-        work = _work_lines((Path(vault) / rel).read_text(encoding="utf-8"))
+        work = _work_lines((machine.at(vault, rel)).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         work = []
     seen, lines = set(), []
@@ -798,7 +811,7 @@ def _merge_streams(vault, rel):
         if ln.strip() and ln not in seen:
             seen.add(ln)
             lines.append(ln)
-    write_text_atomic(Path(vault) / rel, "\n".join(lines) + "\n")
+    write_text_atomic(machine.at(vault, rel), "\n".join(lines) + "\n")
 
 
 def _work_lines(text):
@@ -834,7 +847,7 @@ COPY_SUFFIX = "退回前的版本"
 
 
 def _file_sha(vault, rel):
-    f = Path(vault) / rel
+    f = machine.at(vault, rel)
     try:
         return hashlib.sha256(f.read_bytes()).hexdigest() if f.is_file() else None
     except OSError:
@@ -854,7 +867,7 @@ def write_after(vault, turn_id):
         rows.append({"path": rel, "sha256": _file_sha(vault, rel)})
     if not rows:
         return 0
-    d = Path(vault) / turn.VERSIONS_REL / turn_id
+    d = machine.at(vault, turn.VERSIONS_REL) / turn_id
     d.mkdir(parents=True, exist_ok=True)
     write_text_atomic(d / AFTER, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
     return len(rows)
@@ -863,7 +876,7 @@ def write_after(vault, turn_id):
 def changed_after(vault, turn_id, rel):
     """這個檔現在的 sha 跟那回合收尾時記的不同嗎（沒記就是沒有，回 False）。"""
     from kb._lib import turn
-    p = Path(vault) / turn.VERSIONS_REL / turn_id / AFTER
+    p = machine.at(vault, turn.VERSIONS_REL) / turn_id / AFTER
     try:
         for ln in p.read_text(encoding="utf-8").splitlines():
             r = json.loads(ln) if ln.strip() else {}

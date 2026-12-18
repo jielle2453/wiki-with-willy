@@ -34,6 +34,7 @@ from kb._lib.areas import HOLD_DIR
 from kb._lib import sources as sources_lib
 from kb._lib.plan import cmd
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
+from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
 MISSING = "還沒有客戶設定檔，跑 kb init 補"
@@ -484,7 +485,7 @@ def _apply_from(vault, from_md, as_json, conversation):
     except profile.ProfileError as e:
         _refuse(as_json, st, APPLY_ERROR.format(error=e.message))
         return 3
-    md = vault / profile.MD_POSIX
+    md = machine.at(vault, profile.MD_POSIX)
     old = md.read_text(encoding="utf-8") if md.is_file() else None
     turn.backup(vault, profile.MD_POSIX, turn.current(vault)["turn"])
     kio.write_text_atomic(md, text)
@@ -1063,11 +1064,11 @@ def _follow_paths(vault, moves, turn_id, undo):
     if not mapping:
         return []
     changed = []
-    if (vault / LINT_POSIX).is_file():
+    if (machine.at(vault, LINT_POSIX)).is_file():
         undo.file(LINT_POSIX)
         if state.follow_dirs(vault, mapping, turn_id):
             changed.append({"path": LINT_POSIX, "action": "modify"})
-    if (vault / batches.BATCHES_POSIX).is_file():
+    if (machine.at(vault, batches.BATCHES_POSIX)).is_file():
         undo.file(batches.BATCHES_POSIX)
         if batches.follow_dirs(vault, mapping, turn_id):
             changed.append({"path": batches.BATCHES_POSIX, "action": "modify"})

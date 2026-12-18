@@ -36,6 +36,7 @@ from kb._lib.areas import HOLD_DIR
 from kb._lib import sources as sources_lib
 from kb._lib.io import FileLock, write_json_atomic
 from kb._lib.paths import compress_spec, decode_uri, inside, is_abs_spec, normalize, resolve_spec
+from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
 NOT_IN_VAULT = "這裡不是知識庫；到知識庫裡執行，或加 --vault"
@@ -180,7 +181,7 @@ def _warnings(t, spec, files):
 
 
 def _sources_path(vault):
-    return Path(vault) / sources_lib.SOURCES_REL
+    return machine.at(vault, sources_lib.SOURCES_REL)
 
 
 def _journal(vault, note, command, inventory_changed=False, more=()):
@@ -240,7 +241,7 @@ def _inventory_step(vault, original, step, *args):
 
 def _inventory_bytes(vault):
     try:
-        return (Path(vault) / inventory.INVENTORY_REL).read_bytes()
+        return (machine.at(vault, inventory.INVENTORY_REL)).read_bytes()
     except FileNotFoundError:
         return None
 
@@ -321,8 +322,8 @@ def _guarded_drop(vault, ids, turn_id, original, inv_before, before_write=None):
     except Exception as e:  # noqa: BLE001  任何一步不行就整段倒回
         for step in (lambda: _restore_sources(vault, original),
                      lambda: inv_before is not None and (kio.write_text_atomic(
-                         Path(vault) / inventory.INVENTORY_REL, inv_before.decode("utf-8")),
-                         _adopt_back(vault, Path(vault) / inventory.INVENTORY_REL)),
+                         machine.at(vault, inventory.INVENTORY_REL), inv_before.decode("utf-8")),
+                         _adopt_back(vault, machine.at(vault, inventory.INVENTORY_REL))),
                      undo.rollback):
             try:
                 step()

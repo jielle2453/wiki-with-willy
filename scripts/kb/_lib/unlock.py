@@ -18,6 +18,7 @@ from datetime import date
 from pathlib import Path
 
 from kb._lib.io import FileLock, read_json, write_json_atomic
+from kb._lib import machine
 
 PREFIX = "wiki-with-willy"
 KIND_NOTE = "記下的密碼"
@@ -327,7 +328,7 @@ def forget(vault, name, turn_id):
 # ---------- .system/unlock.json ----------
 
 def _path(vault):
-    return Path(vault) / UNLOCK_POSIX
+    return machine.at(vault, UNLOCK_POSIX)
 
 
 def empty():

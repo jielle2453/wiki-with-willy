@@ -59,6 +59,8 @@ def add_arguments(sub):
     on = subs.add_parser("on", help="打開網頁：記下開關與連接埠、設排程", description="記下開關與連接埠，接著設排程，回網址。")
     off = subs.add_parser("off", help="關掉網頁：刪排程，伺服器 60 秒內自己停", description="記成關、刪排程。")
     en = subs.add_parser("ensure", help="照開關把排程設對", description="開著：排程不在或不對就重設；關著：有就刪。")
+    rs = subs.add_parser("restart", help="這台跑著別版的網頁就換成這版（開場背景叫）",
+                         description="網頁開著、在回的是別版的 willy 伺服器：停掉、排程立刻跑這版；其他不動。")
     st = subs.add_parser("status", help="開關、連接埠、排程、伺服器有沒有在回", description="只讀。")
     sv = subs.add_parser("serve", help="前景跑小伺服器（排程跑的就是這個）", description="一直跑到關掉、知識庫不見或換版。")
     pb = subs.add_parser("public", help="設手機用的對外網址與 Access（建置時）",
@@ -85,7 +87,7 @@ def add_arguments(sub):
     mc_on = mcs.add_parser("on", help="這個庫開給 Duet", description="記進整台的網頁設定，立即生效。")
     mc_off = mcs.add_parser("off", help="這個庫不再開給 Duet", description="立即不能讀寫。")
     mc_st = mcs.add_parser("status", help="列開給 Duet 的庫", description="只讀。")
-    for p in (on, off, en, st, sv, pb, tk_set, tk_forget, ac_list, ac_add, ac_rm, mc_on, mc_off, mc_st):
+    for p in (on, off, en, rs, st, sv, pb, tk_set, tk_forget, ac_list, ac_add, ac_rm, mc_on, mc_off, mc_st):
         p.add_argument("--vault", help="總資料夾；沒給就從目前目錄往上找")
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 輸出")
     for p in (on, sv):
@@ -316,6 +318,10 @@ def run(args):
         return web.serve(args.port, args.task)
     if cmd == "ensure":
         return _ensure(vault, as_json)
+    if cmd == "restart":  # #110 裁定 29
+        done = web.restart_old(vault)
+        _print(as_json, {"restarted": done}, "網頁已重開" if done else "網頁不用重開")
+        return 0
     if cmd == "status":
         return _status(as_json)
     if cmd == "public":

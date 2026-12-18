@@ -13,6 +13,7 @@ from kb import journal_cli
 from kb._lib import config, turn
 from kb._lib import io as kio
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
+from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
 PROTECTED = "「{key}」是保護用的，不給改"
@@ -58,13 +59,13 @@ def _parse(default, raw):
 
 
 def _client(vault):
-    got = kio.read_json(Path(vault) / config.CLIENT_REL, default={})
+    got = kio.read_json(machine.at(vault, config.CLIENT_REL), default={})
     return got if isinstance(got, dict) else {}
 
 
 def _write(vault, data, turn_id):
     turn.backup(vault, CONFIG_POSIX, turn_id)
-    kio.write_json_atomic(Path(vault) / config.CLIENT_REL, data)
+    kio.write_json_atomic(machine.at(vault, config.CLIENT_REL), data)
 
 
 def _show(vault, as_json):
@@ -91,7 +92,7 @@ def _set(vault, key, raw, as_json, conversation):
         print(BAD_CHOICE.format(key=key, choices="、".join(f"{v}（{w}）" for v, w in config.CHOICES[key].items())))
         return 3
     turn_id = turn.current(vault)["turn"]
-    with kio.FileLock(Path(vault) / config.CLIENT_REL):
+    with kio.FileLock(machine.at(vault, config.CLIENT_REL)):
         data = _client(vault)
         data[key] = value
         _write(vault, data, turn_id)
@@ -108,7 +109,7 @@ def _reset(vault, key, as_json, conversation):
         print(PROTECTED.format(key=key))
         return 3
     turn_id = turn.current(vault)["turn"]
-    with kio.FileLock(Path(vault) / config.CLIENT_REL):
+    with kio.FileLock(machine.at(vault, config.CLIENT_REL)):
         data = _client(vault)
         had = key in data
         if had:

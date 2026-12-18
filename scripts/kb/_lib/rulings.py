@@ -16,6 +16,7 @@ from datetime import date
 from pathlib import Path
 
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 RULINGS_POSIX = ".system/rulings.json"
 MD_POSIX = "系統/裁示.md"
@@ -54,7 +55,7 @@ def _today():
 
 
 def _path(vault):
-    return Path(vault) / RULINGS_POSIX
+    return machine.at(vault, RULINGS_POSIX)
 
 
 def empty():
@@ -472,7 +473,7 @@ def render(vault, turn_id=None, data=None, base=None, hand=None):
         return False
     titles, names = agenda.card_titles(vault), file_names(vault)
     text = render_text(data, titles, names, renders.carried_section(vault, MD_POSIX))
-    target = Path(vault) / MD_POSIX
+    target = machine.at(vault, MD_POSIX)
     try:
         if target.is_file() and target.read_text(encoding="utf-8") == text:
             renders.record(vault, MD_POSIX, text, lines=item_lines(data, titles, names))

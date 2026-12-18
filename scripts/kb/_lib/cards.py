@@ -18,9 +18,11 @@ from pathlib import Path
 from kb._lib import config, profile
 from kb._lib.areas import HOLD_DIR
 from kb._lib.io import FileLock, write_text_atomic
+from kb._lib import machine
 
 CARDS_DIR = "檔案索引"
 INDEX_POSIX = "總目錄.md"
+INDEX_PENDING = ".system/index-pending"  # 寫卡前記、總目錄重產成功才刪：hook 被取消時開場補產（#110 裁定 28）
 KEYS = ("編號", "出處", "收件", "原檔", "指紋", "內容指紋", "標題", "卡型", "實體", "提到", "待補型別", "文件日期", "讀取", "製卡日期",
         "範本版本", "敏感資料種類", "開原檔")
 OPTIONAL = ("內容指紋", "收件", "提到")  # 收件：只有 kb intake 收的檔有（收件匣第 2 點）；提到：範本第三版加的選填欄，舊卡沒有全算主要（放寬丙 7）
@@ -614,7 +616,7 @@ def current_text(vault, sources, entry):
 
 
 def _textcache(vault, fid):
-    return Path(vault) / TEXTCACHE_DIR / f"{fid}.txt"
+    return machine.at(vault, TEXTCACHE_DIR) / f"{fid}.txt"
 
 
 def read_textcache(vault, fid):
@@ -1316,7 +1318,7 @@ def skip(vault, sources, fid, kind, turn_id):
     整段在清冊的鎖裡（測試後修正裁定 13，同 drop）：等不到鎖丟 TimeoutError 時什麼都還沒動。
     回 {"id", "card"（第一張刪掉的卡或 None）, "kind", "removed"（刪掉的全部卡）}。"""
     from kb._lib import inventory, turn
-    with FileLock(Path(vault) / inventory.INVENTORY_POSIX):
+    with FileLock(machine.at(vault, inventory.INVENTORY_POSIX)):
         entry = next((e for e in inventory.load(vault)["entries"] if e.get("id") == fid), None)
         if entry is None:
             raise SkipRefused(f"清冊沒有 {fid}")
@@ -1618,7 +1620,7 @@ def _link_text(text):
 def index_broken(vault):
     """總目錄.md 不見、讀不了（不是 UTF-8）或開頭不是總目錄的標題（放寬丙 6-3，D-311(2)）：該由 render_index 重寫。"""
     try:
-        text = (Path(vault) / INDEX_POSIX).read_text(encoding="utf-8")
+        text = (machine.at(vault, INDEX_POSIX)).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return True
     return not text.startswith(INDEX_HEAD.split("\n", 1)[0])
@@ -1627,8 +1629,28 @@ def index_broken(vault):
 def render_index(vault, turn_id=None):
     """寫總資料夾根的 總目錄.md：巢狀清單（第一層來源別名、往下鏡射夾、葉子是卡），同層夾在前卡在後、各自按名稱排；
     解析不了的卡用檔名當標題。有 turn_id 就先備進回合（實作疑義裁定 4）。整段在 總目錄.md 的鎖裡（裁定 26）。回卡數。"""
-    with FileLock(Path(vault) / INDEX_POSIX):
-        return _render_index(vault, turn_id)
+    with FileLock(machine.at(vault, INDEX_POSIX)):
+        n = _render_index(vault, turn_id)
+    try:
+        machine.at(vault, INDEX_PENDING).unlink()
+    except OSError:
+        pass
+    return n
+
+
+def mark_index_pending(vault):
+    """要寫卡了：記一筆「總目錄待重產」；寫不了不擋寫卡。"""
+    try:
+        p = machine.at(vault, INDEX_PENDING)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+    except OSError:
+        pass
+
+
+def index_pending(vault):
+    """上次寫卡後總目錄沒重產成（hook 被取消、鎖逾時）。"""
+    return machine.at(vault, INDEX_PENDING).exists()
 
 
 def icon_of(name):
@@ -1735,7 +1757,7 @@ def _render_index(vault, turn_id):
     if turn_id:
         from kb._lib import turn
         turn.backup(vault, INDEX_POSIX, turn_id)
-    write_text_atomic(Path(vault) / INDEX_POSIX, text)
+    write_text_atomic(machine.at(vault, INDEX_POSIX), text)
     renders.record(vault, INDEX_POSIX, text)
     return count
 

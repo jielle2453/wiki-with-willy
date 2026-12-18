@@ -32,6 +32,7 @@ import tempfile
 import threading
 from pathlib import Path
 from urllib.parse import parse_qs, quote
+from kb._lib import machine
 
 KB_TIMEOUT = 60
 KB_PARALLEL = 4
@@ -78,7 +79,7 @@ NOTE_APPEND = "{text}（手機離線時記的，{at}）"
 NOTE_APPEND_MAX = 2000
 EXPECT_KEYS = ("date", "start", "time", "status", "text", "whose", "owner", "repeat", "lead_days", "note")
 EXPECT_ACTIONS = ("done", "edit", "set")
-QUEUE_EXPECT = ("date", "start", "time", "status")  # done、edit（離線排隊）收的
+QUEUE_EXPECT = ("date", "start", "time", "end_time", "status")  # done、edit（離線排隊）收的
 SET_EXPECT = ("text", "whose", "owner", "repeat", "lead_days", "note")  # set（「詳細」區塊，D-575）收的
 SET_LABEL = {"text": "說明", "whose": "誰的", "owner": "負責人", "repeat": "重複", "lead_days": "提前天數", "note": "註記"}
 REPEATS = ("每週", "每月", "每年", "不重複")
@@ -313,7 +314,7 @@ def _body(handler):
 # ---------- 首頁、找卡 ----------
 
 def _opened_path(vault):
-    return Path(vault) / OPENED_REL
+    return machine.at(vault, OPENED_REL)
 
 
 def _read_opened(vault):
@@ -442,7 +443,7 @@ def _exts(vault):
     取每份第一個位置的副檔名；網址條目、讀不到、形狀不對都當沒有（圖示退回照卡型）。"""
     from kb._lib.io import read_json
     try:
-        data = read_json(Path(vault) / ".system" / "inventory.json")
+        data = read_json(machine.at(vault, ".system/inventory.json"))
     except (OSError, ValueError):
         return {}
     out = {}
@@ -518,13 +519,14 @@ def resolve_page(vault, rel):
     if not text.strip() or "\x00" in text or text.startswith("/") or re.match(r"^[A-Za-z]:", text):
         return None
     real_v, vault_n, sources = _guard_ctx(vault)
+    text = machine.legacy_to_new(vault, text)  # 系統/日程.md、總目錄.md 是這台夾裡那份（#110）
     target = os.path.realpath(os.path.join(real_v, text))
     target_n = paths.normalize(target, None)
     if not paths.inside(target_n, vault_n) or target_n == vault_n:
         return None
     if not target.lower().endswith(".md") or not os.path.isfile(target):
         return None
-    rel_out = os.path.relpath(target, real_v).replace("\\", "/")
+    rel_out = machine.logical(os.path.relpath(target, real_v).replace("\\", "/"))  # 網頁照舊寫法認頁（#110）
     if rel_out.lower() in ROOT_HIDDEN:
         return None
     if _refused(target_n, vault_n, sources, rel_out.split("/")):
@@ -584,9 +586,9 @@ def _page(handler, vault, params):
 
 def _latest(handler, vault, params):
     """健檢報告最新的一份（檔名排最後的 .md）；沒有回 null。"""
-    folder = Path(vault) / REPORT_DIR
+    folder = machine.at(vault, REPORT_DIR)
     names = sorted(p.name for p in folder.glob("*.md") if p.is_file()) if folder.is_dir() else []
-    rel = f"{REPORT_DIR}/{names[-1]}" if names else None
+    rel = f"{REPORT_DIR}/{names[-1]}" if names else None  # 舊寫法；resolve_page 對到這台的夾
     _json(handler, 200, {"path": rel if rel and resolve_page(vault, rel) else None})
 
 
@@ -730,7 +732,7 @@ def _id(body, key="id"):
 
 
 OPT_BAD = {"date": "日期要寫成 2026-12-17 這樣", "start": "開始日要寫成 2026-12-17 這樣",
-           "time": "時間要寫成 14:30 這樣"}  # 給她看的中文（#105 第 7 條）
+           "time": "時間要寫成 14:30 這樣", "end_time": "結束時間要寫成 17:00 這樣"}  # 給她看的中文（#105 第 7 條）
 OPT_LABEL = {"date": "日期", "start": "開始日"}
 
 
@@ -770,7 +772,8 @@ def _item(vault, aid):
 
 def _orig(it):
     it = it or {}
-    return {"date": it.get("date") or "", "start": it.get("start") or "", "time": it.get("time") or ""}
+    return {"date": it.get("date") or "", "start": it.get("start") or "", "time": it.get("time") or "",
+            "end_time": it.get("end_time") or ""}
 
 
 PARTIAL = "只改了一部分：主機正忙，後面的沒做到，請看一下這件再補"
@@ -882,7 +885,7 @@ def _expect(vault, body):
         if k == "status":
             said = name + STATUS_SAID.get(now, f"狀態變成 {now}")
         else:
-            label = {"date": "日期", "start": "開始日", "time": "時間"}[k]
+            label = {"date": "日期", "start": "開始日", "time": "時間", "end_time": "結束時間"}[k]
             said = f"{name}的{label}已經{'改成 ' + now if now else '拿掉了'}"
         return 409, {"ok": False, "message": CHANGED.format(said), "undo": None}
     return None
@@ -909,12 +912,13 @@ def _done(vault, body):
 def _edit(vault, body):
     """改日期、時間：只送有給、跟原本不同的；復原改回原值（原本空的沒辦法清掉，那一項不復原）。"""
     aid = _id(body)
-    change = {"date": _opt(body, "date", _DATE), "start": _opt(body, "start", _DATE), "time": _opt(body, "time", _TIME)}
+    change = {"date": _opt(body, "date", _DATE), "start": _opt(body, "start", _DATE), "time": _opt(body, "time", _TIME),
+              "end_time": _opt(body, "end_time", _TIME)}
     orig = _orig(_item(vault, aid))
-    keys = [k for k in ("date", "start", "time") if change[k] and change[k] != orig[k]]
+    keys = [k for k in ("date", "start", "time", "end_time") if change[k] and change[k] != orig[k]]
     if not keys:
         return 200, {"ok": False, "message": NOTHING_TO_EDIT, "undo": None}
-    ok, msg, _out = _run_act(vault, ["agenda", "edit", aid] + [f"--{k}={change[k]}" for k in keys])
+    ok, msg, _out = _run_act(vault, ["agenda", "edit", aid] + [f"--{k.replace('_', '-')}={change[k]}" for k in keys])
     back = {k: orig[k] for k in keys if orig[k]}
     return 200, {"ok": ok, "message": msg, "undo": dict({"action": "edit", "id": aid}, **back) if ok and back else None}
 
@@ -930,12 +934,14 @@ def _add(vault, body):
         raise Bad("種類不對")
     date = _opt(body, "date", _DATE) or agenda._today()
     start, time = _opt(body, "start", _DATE), _opt(body, "time", _TIME)
+    end_time = _opt(body, "end_time", _TIME)
     entity = body.get("entity")
     if entity is not None and not isinstance(entity, str):
         raise Bad("entity 不對")
     args = ["agenda", "add", f"--kind={kind}", f"--date={date}", f"--text={text.strip()}"]
     args += [f"--start={start}"] if start else []
     args += [f"--time={time}"] if time else []
+    args += [f"--end-time={end_time}"] if end_time else []  # B-814
     args += [f"--entity={entity.strip()}"] if entity and entity.strip() else []
     if body.get("owner") not in (None, []):  # 新增時就給負責人、標籤（#105 第 7 條）
         args += ["--owner=" + ",".join(_names(vault, body["owner"], "負責人"))]
@@ -1364,7 +1370,7 @@ def _tell_chat(handler, text):
 # ---------- 隨手記 ----------
 
 def _note_bytes(vault):
-    p = Path(vault) / NOTE_REL
+    p = machine.at(vault, NOTE_REL)
     try:
         return p.read_bytes()
     except FileNotFoundError:
@@ -1399,7 +1405,7 @@ def _note_post(handler, vault, params):
         if _sha(raw) != body["base"]:
             _json(handler, 409, {"ok": False, "message": NOTE_CONFLICT, "text": raw.decode("utf-8", "replace"), "base": _sha(raw)})
             return
-        p = Path(vault) / NOTE_REL
+        p = machine.at(vault, NOTE_REL)
         p.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(p, body["text"])
         new = _note_bytes(vault)
@@ -1415,7 +1421,7 @@ def _note_append(handler, vault, body):
         _error(handler, 400, "要有 at（記的時間）")
         return
     line = NOTE_APPEND.format(text=" ".join(text.split()), at=" ".join(at.split()))
-    p = Path(vault) / NOTE_REL
+    p = machine.at(vault, NOTE_REL)
     with _lock:
         raw = _note_bytes(vault)
         p.parent.mkdir(parents=True, exist_ok=True)

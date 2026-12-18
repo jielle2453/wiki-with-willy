@@ -17,6 +17,7 @@ from datetime import date
 from pathlib import Path
 
 from kb._lib.io import FileLock, read_json, write_json_atomic
+from kb._lib import machine
 
 FINDINGS_POSIX = ".system/findings.json"
 ARCHIVE_POSIX = ".system/findings-archive.json"
@@ -41,7 +42,7 @@ def _today():
 
 
 def _path(vault):
-    return Path(vault) / FINDINGS_POSIX
+    return machine.at(vault, FINDINGS_POSIX)
 
 
 def empty():
@@ -273,7 +274,7 @@ def rename_entity(vault, mapping, turn_id, undo=None):
 def load_archive(vault):
     """封存檔；沒檔回空的，壞了丟 ValueError（帶檔名）。"""
     try:
-        data = read_json(Path(vault) / ARCHIVE_POSIX)
+        data = read_json(machine.at(vault, ARCHIVE_POSIX))
     except ValueError as e:
         raise ValueError(f"{ARCHIVE_POSIX}（JSON 壞了：{e}）") from e
     if data is None:
@@ -295,7 +296,7 @@ def archive(vault, ids, turn_id):
         arch = load_archive(vault)
         turn.backup(vault, ARCHIVE_POSIX, turn_id)
         arch["findings"].extend(dict(c, archived=_today()) for c in moving)
-        write_json_atomic(Path(vault) / ARCHIVE_POSIX, arch)
+        write_json_atomic(machine.at(vault, ARCHIVE_POSIX), arch)
         data["findings"] = [c for c in data["findings"] if c not in moving]
         return len(moving), True
     return _mutate(vault, turn_id, fn)

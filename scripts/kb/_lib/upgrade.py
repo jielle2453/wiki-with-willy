@@ -34,6 +34,7 @@ from pathlib import Path
 from kb._lib import backup, config, env, migrate, paths, skeleton
 from kb._lib import vault as vault_lib
 from kb._lib.io import FileLock, read_json, write_json_atomic
+from kb._lib import machine
 
 HISTORY_REL = ".system/upgrade-history.json"
 HISTORY_SCHEMA = 1
@@ -462,7 +463,7 @@ def _clean_why(text):
 # ---------- 歷史（.system/upgrade-history.json） ----------
 
 def _history_path(vault):
-    return Path(vault) / HISTORY_REL
+    return machine.at(vault, HISTORY_REL)
 
 
 def load_history(vault):
@@ -510,7 +511,7 @@ def _snapshot_for_downgrade(vault, hist):
     for row in reversed((hist or {}).get("history") or []):
         if isinstance(row, dict) and row.get("to") == plugin and row.get("kind") != "downgrade":
             name = row.get("snapshot")
-            if name and (Path(vault) / backup.SNAPSHOT_REL / name).is_file():
+            if name and (machine.at(vault, backup.SNAPSHOT_REL) / name).is_file():
                 return name
             return None
     return None
@@ -946,12 +947,12 @@ _INDEX_TARGET = re.compile(r"\]\(([^)]*)")
 
 
 def _index_stale(vault):
-    """總目錄.md 要不要重寫（#66 甲裁定 2）：不在、壞了，或有連結目標不是 ./ 開頭（舊寫法）。"""
+    """總目錄.md 要不要重寫（#66 甲裁定 2）：不在、壞了，或有連結目標不是 ../../ 開頭（舊寫法；#110 起總目錄在 系統/<這台>/）。"""
     from kb._lib import cards
     if cards.index_broken(vault):
         return True
-    text = (Path(vault) / cards.INDEX_POSIX).read_text(encoding="utf-8")
-    return any(not m.startswith("./") for m in _INDEX_TARGET.findall(text))
+    text = (machine.at(vault, cards.INDEX_POSIX)).read_text(encoding="utf-8")
+    return any(not m.startswith("../../") for m in _INDEX_TARGET.findall(text))
 
 
 def _relink(vault, turn_id):
@@ -971,7 +972,7 @@ def _snapshot_file(vault, name):
     """pending 記的快照名 → 快照夾裡那個 .zip（只收單純的檔名，../ 這類一律不認）；不在回 None。"""
     if not isinstance(name, str) or not name.endswith(".zip") or Path(name).name != name or name in (".", ".."):
         return None
-    p = Path(vault) / backup.SNAPSHOT_REL / name
+    p = machine.at(vault, backup.SNAPSHOT_REL) / name
     return p if p.is_file() else None
 
 
@@ -984,8 +985,8 @@ def _pending_snapshot(vault, hist, plugin):
 
 
 UPGRADE_LINE = "第一層的「_個人」現在跟其他夾一樣：你說整理我才整理；裡面有不想讓我讀的，跟我說一句設成不讀。"
-NOTE_BOTH = "系統/隨手記.md 已經有了，_個人/隨手記.md 沒有搬過去；首頁便條現在用 系統/隨手記.md"
-NOTE_NOT_MOVED = "_個人/隨手記.md 沒搬到 系統/（{why}）；首頁便條現在用 系統/隨手記.md，要留舊的請自己搬過去"
+NOTE_BOTH = "{note} 已經有了，_個人/隨手記.md 沒有搬過去；首頁便條現在用 {note}"
+NOTE_NOT_MOVED = "_個人/隨手記.md 沒搬到 系統/（{why}）；首頁便條現在用 {note}，要留舊的請自己搬過去"
 LINKED = "它或 系統/ 是連結"
 OLD_AREA_UNTIL = "0.33.0"  # 這一版（含）以前第一層的 _個人 是彈性區（#51 撤回，D-532）
 
@@ -1005,18 +1006,19 @@ def _old_area(vault, cur):
     except (ValueError, OSError):
         return []
     notes = []
-    note, dest = root / "隨手記.md", Path(vault) / "系統" / "隨手記.md"
+    note, dest = root / "隨手記.md", machine.at(vault, "系統/隨手記.md")
     if note.is_file() or inventory._is_link(note):
-        if inventory._is_link(note) or inventory._is_link(dest.parent):
-            notes.append(NOTE_NOT_MOVED.format(why=LINKED))  # 連結不跟：搬過去可能落在知識庫外（security-review）
+        ups = [d for d in dest.parents if d != Path(vault) and Path(vault) in d.parents]  # 系統/、系統/<這台>/（#110 多一層）
+        if inventory._is_link(note) or any(inventory._is_link(d) for d in ups):
+            notes.append(NOTE_NOT_MOVED.format(why=LINKED, note=machine.pages_rel(vault, "隨手記.md")))  # 連結不跟：搬過去可能落在知識庫外（security-review）
         elif dest.exists():
-            notes.append(NOTE_BOTH)
+            notes.append(NOTE_BOTH.format(note=machine.pages_rel(vault, "隨手記.md")))
         else:
             try:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 os.rename(note, dest)
             except OSError as e:
-                notes.append(NOTE_NOT_MOVED.format(why=backup.oserror_sentence(e) or type(e).__name__))
+                notes.append(NOTE_NOT_MOVED.format(why=backup.oserror_sentence(e) or type(e).__name__, note=machine.pages_rel(vault, "隨手記.md")))
     try:
         rest = [p for p in root.iterdir() if p.name != ".gitkeep"]
         if not rest:
@@ -1029,28 +1031,62 @@ def _old_area(vault, cur):
     return notes
 
 
+def _relocate(vault, turn_id=None):
+    """舊位置還有東西：拍快照（升級前那種）、搬進這台的夾；回快照檔名，沒搬回 None。鎖被占丟 backup.Refused，什麼都沒動。
+    快照沒拍成就不搬（升級前一律先備份）。"""
+    if not migrate.needs_relocate(vault):
+        migrate.note_skipped(vault, turn_id)  # 舊位置又出現的照樣記待處理（裁定 20 #8）
+        return None
+    with backup.acquire(vault):
+        _room_for_snapshot(vault)
+        try:
+            name = backup.snapshot(vault, "upgrade").name
+        except (OSError, ValueError) as e:
+            why = (backup.oserror_sentence(e) if isinstance(e, OSError) else None) or type(e).__name__
+            raise backup.Refused(UPDATE_FAILED.format(why=f"快照沒拍成：{why}")) from None
+        migrate.relocate_machine(vault, turn_id)
+    _rerender(vault, turn_id)
+    return name
+
+
+def _rerender(vault, turn_id):
+    """搬完重產這台的渲染頁（#110 裁定 27）：搬過去的是舊內容、多一層夾後相對連結全壞；一頁失敗只記 log，不擋升級。"""
+    from kb._lib import agenda, cards, ledger, pending, rulings
+    for name, run in (("總目錄", lambda: cards.render_index(vault, turn_id)),
+                      ("日程", lambda: agenda.render(vault, turn_id=turn_id)),
+                      ("待處理", lambda: pending.render(vault, turn_id=turn_id)),
+                      ("裁示", lambda: rulings.render(vault, turn_id=turn_id))):
+        try:
+            run()
+        except Exception as e:  # noqa: BLE001
+            ledger.log_error(vault, f"搬家後重產{name}失敗：{type(e).__name__}: {e}", source="upgrade")
+
+
 def finish(vault, turn_id):
     """kb upgrade --finish。回 {"already": True, "to": X}（一樣版本、第一次記錄）或
     {"already": False, "from","to","kind","snapshot","migrated","migrate_skipped","migrate_notes","cards_migrated",
     "skeleton_created","skeleton_replaced","skeleton_ask","note","by"}。鎖被占丟 backup.Refused，什麼都沒動。
     已裝的版本不比 update_check 記的驗不過那一版舊時，那筆清掉（裁定 13：例如她在外面換上了那一版）。"""
     plugin = plugin_version()
+    moved_snapshot = _relocate(vault, turn_id)  # 每台一個夾（#110）：先把舊位置搬進這台的夾，升級紀錄才讀得到
     _clear_verify_failed(vault, plugin)
     hist = load_history(vault)
-    if hist is None:
-        ensure_history(vault)
+    if hist is None or hist["current"] == plugin:
+        if hist is None:
+            ensure_history(vault)
+        # 版號已是新的：照樣對 .gitignore、停止追蹤（裁定 17 (1)、20 #7：新電腦 clone 舊庫、紀錄不見都會走到這裡）
+        skeleton.ensure_ignored(vault, turn_id)
+        skeleton.untrack_local(vault)
         return {"already": True, "to": plugin}
     cur = hist["current"]
-    if cur == plugin:
-        return {"already": True, "to": plugin}
     k = kind(cur, plugin)
     k = "major" if k == "none" else k  # 紀錄的版本看不懂：照大升級（先拍快照）處理
     with backup.acquire(vault):
         result = {"already": False, "from": cur, "to": plugin, "kind": k, "snapshot": None, "migrated": [],
                   "migrate_skipped": [], "migrate_notes": [], "cards_migrated": 0, "skeleton_created": [], "skeleton_replaced": [],
                   "skeleton_ask": [], "left_in_output": []}
-        snapshot = _pending_snapshot(vault, hist, plugin)
-        by = "customer" if snapshot else "outside"
+        snapshot = _pending_snapshot(vault, hist, plugin) or moved_snapshot
+        by = "customer" if _pending_snapshot(vault, hist, plugin) else "outside"
         if k in ("minor", "major") and snapshot is None:
             _room_for_snapshot(vault)
             try:
@@ -1065,12 +1101,12 @@ def finish(vault, turn_id):
                 by = "auto"
         if k != "downgrade":
             mig = migrate.apply(vault, turn_id)  # 先於 kb init：init 自己也會升設定檔 schema，但不備進回合（驗收 8 要退得回）
-            had = {rel for rel in skeleton.files() if (Path(vault) / rel).exists()}
+            had = {rel for rel in skeleton.files() if (machine.at(vault, rel)).exists()}
             _run_init(vault, turn_id)
             _relink(vault, turn_id)
             sk = skeleton.reconcile(vault, turn_id, from_version=cur)
             old_area = _old_area(vault, cur)  # init 之後：系統/ 已在
-            created = sorted({rel for rel in skeleton.files() if rel not in had and (Path(vault) / rel).exists()}
+            created = sorted({rel for rel in skeleton.files() if rel not in had and (machine.at(vault, rel)).exists()}
                              | set(sk["created"]))  # 缺的骨架檔多半是 init 補的，reconcile 看到時已經在了
             result.update(migrated=mig["migrated"], migrate_skipped=mig["skipped"], cards_migrated=mig["cards"],
                           left_in_output=mig.get("left_in_output") or [],
@@ -1232,6 +1268,8 @@ def opening(vault):
     except Exception as e:  # noqa: BLE001  清單寫不了不擋開場（D-580）
         from kb._lib import ledger
         ledger.log_error(vault, f"更新知識庫清單出錯：{type(e).__name__}: {e}", source="upgrade")
+    if migrate.needs_relocate(vault) or not skeleton.machine_ignored(vault):  # 還沒搬、.gitignore 沒擋住這台的夾：要跑 finish（裁定 17、20）
+        return {"finish": True, "line": FINISH_LINE.format(version=plugin)}
     hist = ensure_history(vault)
     finish_needed = hist["current"] != plugin
     chk = env.update_check(vault)

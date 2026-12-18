@@ -32,6 +32,7 @@ from kb._lib import backup, env, paths
 from kb._lib import io as kio
 from kb._lib import vault as vault_lib
 from kb._lib.areas import HOLD_DIR, OLD_INBOX, OLD_OUTPUT
+from kb._lib import machine
 
 EXAMPLES_MAX = 3
 SYSTEM = ".system"
@@ -179,9 +180,15 @@ def _labels(root, names):
     return out
 
 
+def _local(root, name):
+    """root 裡這台的本機檔（.system/機器/<這台>/name）；0.62 以前的備份在 .system/name（#110）。"""
+    old = Path(root) / SYSTEM / name
+    return old if old.exists() else machine.machine_dir(root, name)
+
+
 def _journal_turns(root):
     got = set()
-    folder = Path(root) / SYSTEM / "journal"
+    folder = _local(root, "journal")
     for f in sorted(folder.glob("*.jsonl")) if folder.is_dir() else []:
         try:
             for line in f.read_text(encoding="utf-8").splitlines():
@@ -204,7 +211,7 @@ def _vault_names(vault):
 def _hidden_keys(root):
     """sources.json 裡 hidden 排除的 (別名, spec)。讀不到當沒有。"""
     try:
-        data = json.loads((Path(root) / SYSTEM / "sources.json").read_text(encoding="utf-8"))
+        data = json.loads(_local(root, "sources.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return set()
     return {(s.get("alias"), ex.get("spec")) for s in data.get("sources", []) if isinstance(s, dict)
@@ -411,15 +418,24 @@ def _unpack(zip_path, dest, meta):
         raise backup.Refused(backup.BROKEN.format(why="解出來的檔數對不上"))
 
 
-def _top_moves(root, vault_exists):
+def _top_moves(root, vault_exists, folder=None):
     """root 底下要處理的項目：[(來源, 相對路徑 parts)]。.system 底下逐項看保留；KEEP_CURRENT 的兩邊都不動
-    （看硬碟上真的名字，不只看 zip 成員名）；.obsidian 底下逐項、plugins 不動；其他頂層整個。"""
+    （看硬碟上真的名字，不只看 zip 成員名）；.obsidian 底下逐項、plugins 不動；其他頂層整個。
+    每台一個夾（#110）：.system/機器/<這台 folder>/ 底下照 .system 的保留規則逐項；別台的夾、系統/ 底下別台的夾兩邊都不動。"""
     items = []
     for entry in sorted(Path(root).iterdir()):
         if entry.name == SYSTEM:
             for sub in sorted(entry.iterdir()):
-                if not _keep_now(sub.name, vault_exists, True):
+                if sub.name == machine.MACHINES:
+                    mine = sub / folder if folder else None
+                    if mine is not None and mine.is_dir():
+                        items += [(x, (SYSTEM, machine.MACHINES, folder, x.name)) for x in sorted(mine.iterdir())
+                                  if not _keep_now(x.name, vault_exists, True)]
+                elif not _keep_now(sub.name, vault_exists, True):
                     items.append((sub, (SYSTEM, sub.name)))
+        elif entry.name == machine.PAGES and entry.is_dir() and folder:
+            items += [(x, (entry.name, x.name)) for x in sorted(entry.iterdir())
+                      if x.name == folder or not (x.is_dir() and machine._FOLDER.search(x.name))]
         elif kept_current((entry.name,)):
             continue
         elif _seg(entry.name) in KEEP_CURRENT_SUB and entry.is_dir() and not backup._is_link(entry):
@@ -450,15 +466,31 @@ def _undo(done):
     return bad
 
 
+def _new_layout(extracted, target, vault_exists):
+    """解出來的是 0.62 以前的排法（.system/<本機檔>、系統/<頁>）：照升級的搬法搬進這台的夾（#110 裁定 4）。回這台的夾名；
+    解出來那份的夾名跟知識庫現在的不同（別的知識庫的備份）就改成現在的名字。"""
+    from kb._lib import migrate
+    folder = machine.folder(target) if vault_exists else machine.folder(extracted)
+    if migrate.needs_relocate(extracted):
+        migrate.relocate_machine(extracted)
+    got = machine.folder(extracted)
+    if got != folder:
+        for base in (Path(extracted) / machine.ROOT_POSIX, Path(extracted) / machine.PAGES):
+            if (base / got).is_dir() and not (base / folder).exists():
+                _rename(base / got, base / folder)
+    return folder
+
+
 def _swap_in(target, extracted, old_dir, vault_exists, need_mb=None, free_mb=None):
     """把現在的移到 old_dir、解出來的移到位；任何例外（含中斷）都全部移回。
     倒不回丟 _Incomplete（說還原前的東西放在哪，restore-old 不刪）；倒得回的 OSError 依 errno 說、其他 Exception 說沒有做成，
     KeyboardInterrupt 這類倒回後照原樣往外丟。"""
     moved_old, placed = [], []
+    folder = _new_layout(extracted, target, vault_exists)
     try:
-        _move_all([(src, Path(old_dir).joinpath(*parts)) for src, parts in _top_moves(target, vault_exists)
+        _move_all([(src, Path(old_dir).joinpath(*parts)) for src, parts in _top_moves(target, vault_exists, folder)
                    if parts != (SYSTEM, "temp")], moved_old)
-        _move_all([(src, Path(target).joinpath(*parts)) for src, parts in _top_moves(extracted, vault_exists)],
+        _move_all([(src, Path(target).joinpath(*parts)) for src, parts in _top_moves(extracted, vault_exists, folder)],
                   placed)
     except BaseException as e:  # noqa: BLE001  中斷也要倒回，不然還原前的資料會留在 restore-old 裡被刪掉
         bad = _undo(placed) + _undo(moved_old)
@@ -475,7 +507,7 @@ def _swap_in(target, extracted, old_dir, vault_exists, need_mb=None, free_mb=Non
 def _hidden_rows(vault):
     """現在 sources.json 的 hidden 排除原列：[(別名, spec, 列)]。"""
     try:
-        data = json.loads((Path(vault) / SYSTEM / "sources.json").read_text(encoding="utf-8"))
+        data = json.loads(_local(vault, "sources.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     return [(s.get("alias"), ex.get("spec"), dict(ex)) for s in data.get("sources", []) if isinstance(s, dict)
@@ -496,7 +528,7 @@ def _reapply_hidden(vault, hidden_now, keep_snapshots=()):
     from kb._lib import cards, inventory, purge, turn
     from kb._lib import sources as sources_lib
     done, left = [], []
-    sources_path = Path(vault) / sources_lib.SOURCES_REL
+    sources_path = machine.at(vault, sources_lib.SOURCES_REL)
     for alias, spec, row in hidden_now:
         name = f"{alias}/{spec}"
         try:
@@ -590,9 +622,10 @@ def apply(cwd, source, conversation=False):
         raise backup.Refused(backup.NO_SPACE.format(need=need_mb, free=free_mb))
     (target / SYSTEM).mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    temp = target / SYSTEM / "temp"
+    # 這台夾裡的暫存（#110）；還不是知識庫的夾還沒有「這台的夾」（夾名要等解出來才定），先放 .system/temp、做完收掉
+    temp = machine.at(target, ".system/temp") if vault is not None else target / SYSTEM / "temp"
     extracted, old_dir = temp / f"restore-{stamp}", temp / f"restore-old-{stamp}"
-    source_is_snapshot = vault is not None and zip_path.parent.resolve() == (vault / backup.SNAPSHOT_REL).resolve()
+    source_is_snapshot = vault is not None and zip_path.parent.resolve() == (machine.at(vault, backup.SNAPSHOT_REL)).resolve()
     with backup.acquire(target):
         snapshot = None
         hidden_now = _hidden_rows(target) if vault is not None else []
@@ -628,6 +661,12 @@ def apply(cwd, source, conversation=False):
             raise
         shutil.rmtree(paths.long_path(old_dir), ignore_errors=True)
         shutil.rmtree(paths.long_path(extracted), ignore_errors=True)
+        if vault is None:
+            try:
+                temp.rmdir()
+            except OSError:
+                pass
+            machine.forget()
         not_finished = []  # 換入已經成功：後面哪一步出例外都不再往外丟（客戶會以為還原失敗），照實說哪一步沒做完（N-3）
         for label, fix, fn in (("補知識庫編號 vault.json", "請跑 kb init", lambda: vault_lib.ensure_vault_id(target)),
                                ("補骨架與遷移狀態檔", "請跑 kb init", lambda: _run_init(target)),

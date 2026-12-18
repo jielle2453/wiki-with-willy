@@ -32,6 +32,7 @@ from pathlib import Path
 from kb._lib import credentials
 from kb._lib.areas import HOLD_DIR, OLD_INBOX, OLD_OUTPUT
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib import machine
 
 PROFILE_POSIX = ".system/profile.json"
 MD_POSIX = "系統/客戶設定檔.md"
@@ -187,7 +188,7 @@ def default_sections(types, today=None):
 
 
 def _path(vault):
-    return Path(vault) / PROFILE_POSIX
+    return machine.at(vault, PROFILE_POSIX)
 
 
 def stored_schema(vault):
@@ -1375,7 +1376,7 @@ def sha256_text(text):
 
 
 def md_sha256(vault):
-    p = Path(vault) / MD_POSIX
+    p = machine.at(vault, MD_POSIX)
     if not p.is_file():
         return None
     return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -1392,7 +1393,7 @@ def card_titles(vault, data):
 def render(vault, data):
     """寫 系統/客戶設定檔.md，回寫出的文字；備份與 md_sha256 由呼叫端管。"""
     text = render_text(data, card_titles(vault, data), preference_limits(vault))
-    target = Path(vault) / MD_POSIX
+    target = machine.at(vault, MD_POSIX)
     target.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomic(target, text)
     return text
@@ -1404,7 +1405,7 @@ def write_locked(vault, data, turn_id):
     舊 JSON 沒記 sha（半份）就照磁碟上的備，人寫的不丟。"""
     from kb._lib import turn
     old = load(vault)
-    md = Path(vault) / MD_POSIX
+    md = machine.at(vault, MD_POSIX)
     if (old is not None and old.get("md_sha256") and md.is_file() and md_sha256(vault) != old["md_sha256"]
             and not any(e.get("path") == MD_POSIX for e in turn.entries(vault, turn_id))):
         write_text_atomic(md, render_text(old, card_titles(vault, old), preference_limits(vault)))
@@ -1431,7 +1432,7 @@ def render_if_missing(vault):
     """設定檔在、md 還沒畫（#42 之後 md 不進 git，新 clone 第一句 hook 畫之前）：畫出來、記這台的 md_sha256，回 True。
     md 本來就不在，沒東西要備份，不開回合；沒有設定檔（真的還沒 init）或 md 已在什麼都不做。
     畫不出來（設定檔壞、鎖忙）回 False 不丟，呼叫端照原本那條路報。"""
-    md = Path(vault) / MD_POSIX
+    md = machine.at(vault, MD_POSIX)
     drawn = False
     try:
         if md.is_file() or read_json(_path(vault)) is None:
@@ -1872,7 +1873,7 @@ def status(vault):
     out = {"state": "missing", "diff": None, "error": None, "unlisted": [], "to_create": [], "removed_empty": [],
            "removed_nonempty": [], "pending_types": [], "data": data, "new": None, "renamed": [], "moves": [], "adopted": [],
            "plan_types": None, "removed_dirs": {}, "refusal": None}
-    md = Path(vault) / MD_POSIX
+    md = machine.at(vault, MD_POSIX)
     if data is None or not md.is_file():
         return out
     types = data["types"]

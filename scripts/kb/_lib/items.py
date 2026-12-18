@@ -14,6 +14,7 @@ from pathlib import Path
 
 from kb._lib import inventory, turn
 from kb._lib.io import read_json
+from kb._lib import machine
 
 RECORD_FILES = {  # .system/ 的 JSON → 條目清單的鍵（每筆有 id）
     ".system/agenda.json": "items",
@@ -76,7 +77,7 @@ class Ledger:
 
     def __init__(self, vault):
         self.vault = Path(vault)
-        root = self.vault / turn.VERSIONS_REL
+        root = machine.at(self.vault, turn.VERSIONS_REL)
         self.tids = sorted(d.name for d in root.iterdir() if d.is_dir()) if root.is_dir() else []
         self._items = {}
         self._backups = None
@@ -84,14 +85,14 @@ class Ledger:
 
     def session_of(self, tid):
         if tid not in self._sessions:
-            info = read_json(self.vault / turn.VERSIONS_REL / tid / "turn.json", {}) or {}
+            info = read_json(machine.at(self.vault, turn.VERSIONS_REL) / tid / "turn.json", {}) or {}
             self._sessions[tid] = str(info.get("session_id") or "")
         return self._sessions[tid]
 
     # ---------- 備份與「改完的樣子」 ----------
 
     def backup_file(self, tid, path):
-        return self.vault / turn.VERSIONS_REL / tid / "files" / path
+        return machine.at(self.vault, turn.VERSIONS_REL) / tid / "files" / path
 
     def _backup_index(self):
         if self._backups is None:
@@ -107,7 +108,7 @@ class Ledger:
         for t in self._backup_index().get(path, []):
             if t > tid:
                 return self.backup_file(t, path)
-        now = self.vault / path
+        now = machine.at(self.vault, path)
         return now if now.is_file() else None
 
     # ---------- 項目 ----------
@@ -133,7 +134,7 @@ class Ledger:
     def undone(self, tid):
         """這個回合的哪些項目已經改回過：{項目編號: 改回它的回合}。"""
         out = {}
-        for row in _read_lines(self.vault / turn.VERSIONS_REL / tid / "undone.jsonl"):
+        for row in _read_lines(machine.at(self.vault, turn.VERSIONS_REL) / tid / "undone.jsonl"):
             if row.get("item"):
                 out[row["item"]] = row.get("by_turn")
         return out

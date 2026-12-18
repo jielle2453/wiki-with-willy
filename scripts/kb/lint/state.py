@@ -14,6 +14,7 @@ from pathlib import Path
 
 from kb._lib import ledger
 from kb._lib.io import FileLock, read_json, write_json_atomic
+from kb._lib import machine
 
 LINT_POSIX = ".system/lint.json"
 SCHEMA_VERSION = 1
@@ -24,7 +25,7 @@ TYPES = {"last_background": str, "last_spawn": str, "last_report": str, "synthes
 
 
 def _path(vault):
-    return Path(vault) / LINT_POSIX
+    return machine.at(vault, LINT_POSIX)
 
 
 def exists(vault):
@@ -78,7 +79,7 @@ def card_sha(vault, rel):
             return None
         return entities.tags_fingerprint(entry) if entry is not None else None
     try:
-        return hashlib.sha256((Path(vault) / rel).read_bytes()).hexdigest()[:12]
+        return hashlib.sha256((machine.at(vault, rel)).read_bytes()).hexdigest()[:12]
     except OSError:
         return None
 

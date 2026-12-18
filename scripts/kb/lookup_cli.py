@@ -113,7 +113,7 @@ def _lines(got):
             when = agenda.with_weekday(i["date"])
             if i.get("start"):
                 when = f"{agenda.with_weekday(i['start'])}～{when}"
-            out.append(f"- {when}{i.get('time', '') + ' ' if i.get('time') else ''}{i['kind']} {i['text']}")
+            out.append(f"- {when}{agenda.clock_text(i) + ' ' if i.get('time') else ''}{i['kind']} {i['text']}")
     if got.get("in_progress"):  # 製作中（D-525）：還沒整理，問到讀原檔
         out.append("製作中：" + "、".join(cards.wip_label(r) for r in got["in_progress"]))
     return out

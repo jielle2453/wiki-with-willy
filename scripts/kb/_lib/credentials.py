@@ -157,7 +157,8 @@ def known_names(vault):
     import json
     if not vault:
         return []
-    p = os.path.join(str(vault), *INVENTORY_POSIX.split("/"))
+    from kb._lib import machine
+    p = str(machine.at(vault, INVENTORY_POSIX))  # 這台夾裡的清冊副本（#110）
     try:
         stamp = os.stat(p).st_mtime_ns
     except OSError:
@@ -165,7 +166,7 @@ def known_names(vault):
     hit = _NAMES_CACHE.get(p)
     if hit and hit[0] == stamp:
         return hit[1]
-    saved = os.path.join(str(vault), ".system", "local", "known-names.json")
+    saved = str(machine.at(vault, ".system/local/known-names.json"))
     try:
         with open(saved, encoding="utf-8") as f:
             d = json.load(f)

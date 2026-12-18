@@ -888,7 +888,7 @@
   }
 
   function expectOf(it) {
-    return { date: it.date || "", start: it.start || "", time: it.time || "", status: it.status || "open" };
+    return { date: it.date || "", start: it.start || "", time: it.time || "", end_time: it.end_time || "", status: it.status || "open" };
   }
 
   /** 離線（或送的時候斷了）可以排隊的動作：打勾、改日期、新增；其他的說要主機。 */
@@ -1321,6 +1321,11 @@
     ]);
   }
 
+  /** " 14:00" 或 " 14:00–17:00"；沒時間空字串（B-814）。 */
+  function clockText(it) {
+    return it.time ? " " + it.time + (it.end_time ? "\u2013" + it.end_time : "") : "";
+  }
+
   function whenText(it, home) {
     if (it.late) {
       var a = utc(it.date);
@@ -1329,8 +1334,9 @@
       return n && n > 0 ? "過期 " + n + " 天" : "過期";
     }
     if (it.passed) return "已過 " + shortDay(it.date);
-    if (it.date === home.today) return "今天" + (it.time ? " " + it.time : "");
-    return shortDay(it.date) + (it.time ? " " + it.time : "");
+    var clock = clockText(it);
+    if (it.date === home.today) return "今天" + clock;
+    return shortDay(it.date) + clock;
   }
 
   /** 照卡的編號開那張卡；別的庫的卡要先設成主要的庫（看卡只看主要的庫）。 */
@@ -1403,7 +1409,7 @@
         row.classList.add("queued-done");
       } else {
         var e = queued.edit[it.id];
-        when.textContent = shortDay(e.date || it.date) + (e.time || it.time ? " " + (e.time || it.time) : "");
+        when.textContent = shortDay(e.date || it.date) + clockText({ time: e.time || it.time, end_time: e.end_time || it.end_time });
       }
       row.appendChild(h("span", { cls: "queued" }, [icon("clock"), h("span", { text: QUEUED_TEXT })]));
     }
@@ -1423,13 +1429,16 @@
   function editForm(it, close) {
     var date = h("input", { cls: "input", attrs: { type: "date", value: it.date || "", "aria-label": "日期" } });
     var time = h("input", { cls: "input", attrs: { type: "time", value: it.time || "", "aria-label": "時間" } });
+    var end = h("input", { cls: "input", attrs: { type: "time", value: it.end_time || "", "aria-label": "結束時間（可不填）" } });
     return h("div", { cls: "form-row" }, [
       date,
       time,
+      end,
       button("好", function () {
         var body = { action: "edit", id: it.id };
         if (date.value) body.date = date.value;
         if (time.value) body.time = time.value;
+        if (end.value) body.end_time = end.value;
         close();
         act(body, false, it);
       }, "btn primary"),
@@ -1859,6 +1868,7 @@
       if (wrap.querySelector(".form-row")) return;
       var date = h("input", { cls: "input", attrs: { type: "date", value: home.today || "", "aria-label": "日期" } });
       var time = h("input", { cls: "input", attrs: { type: "time", "aria-label": "時間（可不填）" } });
+      var end = h("input", { cls: "input", attrs: { type: "time", "aria-label": "結束時間（可不填）" } });
       var text = h("input", { cls: "input grow", attrs: { type: "text", placeholder: "要做什麼", "aria-label": "要做什麼" } });
       var kind = h("select", { cls: "input", attrs: { "aria-label": "種類" } }, ADD_KINDS.map(function (k) { return h("option", { text: k, attrs: { value: k } }); }));
       var tags = h("input", { cls: "input", attrs: { type: "text", maxlength: 100, placeholder: "標籤（逗號分開）", "aria-label": "標籤" } });
@@ -1921,6 +1931,7 @@
         var body = { action: "add", text: text.value.trim(), kind: kind.value };
         if (date.value) body.date = date.value;
         if (time.value) body.time = time.value;
+        if (end.value) body.end_time = end.value;
         var who = Array.prototype.slice.call(owners.querySelectorAll("input:checked")).map(function (b) { return b.value; });
         if (who.length) body.owner = who;
         var tg = typedTags();
@@ -1954,7 +1965,7 @@
       drawOwners();
       drawHints();
       var ok = button("送出", send, "btn primary");
-      var form = h("div", { cls: "form-row add-form" }, [text, kind, date, time, where, owners, tagHintBox, tags, ok,
+      var form = h("div", { cls: "form-row add-form" }, [text, kind, date, time, end, where, owners, tagHintBox, tags, ok,
         button("取消", function () { form.remove(); }, "btn ghost"), err]);
       wrap.appendChild(form);
       text.focus();
@@ -2086,7 +2097,7 @@
       if (!pick.length) list.appendChild(emptyState("calendar-days", state.weekDay ? "這天沒排事" : "這週沒排事", true));
       pick.forEach(function (it) {
         var wrow = h("div", { cls: "week-row", attrs: { "data-agenda-id": it.id } }, [
-          h("span", { cls: "when", text: shortDay(it.date) + (it.time ? " " + it.time : "") }),
+          h("span", { cls: "when", text: shortDay(it.date) + clockText(it) }),
           line1("button", it.text || "", "linkish", { attrs: { type: "button" }, on: { click: function () { openItem(it); } } }),
           bitsEl(it)
         ]);
@@ -2915,7 +2926,7 @@
     card.appendChild(line1("button", it.text || "", "linkish board-text", { attrs: { type: "button" }, on: { click: open } }));
     card.appendChild(h("div", { cls: "board-meta" }, [arr(it.owner).length > 1 ? h("span", { cls: "tag board-shared", text: "共同" }) : null,
       it.date ? h("span", { cls: "when " + (it.late ? "late" : it.passed ? "passed" : it.date === today ? "today" : ""),
-        text: shortDay(it.date) + (it.time ? " " + it.time : "") }) : null, bitsEl(it), swap]));  // 「換人」在這行最右邊，不擠標題（#96 裁定 6）
+        text: shortDay(it.date) + clockText(it) }) : null, bitsEl(it), swap]));  // 「換人」在這行最右邊，不擠標題（#96 裁定 6）
     return withDot(card, it);
   }
 

@@ -32,8 +32,8 @@ sys.path.insert(0, HERE)  # 共用的 _checks.py 在同一夾
 import _checks  # noqa: E402
 
 COMPACT_LINE = "對話剛摺疊，規則已重新帶入；做到一半的事以工作日誌為準。"
-ERROR_LINE = "【wiki-with-willy】開場有一段出錯（{}），已記在 .system/hook-errors.log；其他照常做，跑 kb selftest 看原因。"  # D-322 第 7 件：非致命，其他照常
-ERROR_LINE_FATAL = "【wiki-with-willy】開場程式出錯（{}），詳見 .system/hook-errors.log；跑 kb selftest 看原因，修好之前不改任何檔。"  # 只有 kb 前綴行或讀 core.md 失敗
+ERROR_LINE = "【wiki-with-willy】開場有一段出錯（{}），已記在這台的 hook-errors.log（.system/機器/ 底下）；其他照常做，跑 kb selftest 看原因。"  # D-322 第 7 件：非致命，其他照常
+ERROR_LINE_FATAL = "【wiki-with-willy】開場程式出錯（{}），詳見這台的 hook-errors.log（.system/機器/ 底下）；跑 kb selftest 看原因，修好之前不改任何檔。"  # 只有 kb 前綴行或讀 core.md 失敗
 
 
 def line_kb(vault):
@@ -192,6 +192,39 @@ def emit(context):
             pass
 
 
+def _spawn_kb(vault, *argv):
+    """背景開 kb 子行程、不等（G 槽同步做會讓開場被取消，#110 裁定 29）。"""
+    if os.environ.get("WIKI_WITH_WILLY_NO_BACKGROUND"):
+        return
+    import subprocess
+    from kb._lib import paths
+    kw = {"cwd": str(vault), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+          "stderr": subprocess.DEVNULL, "close_fds": True}
+    if os.name == "nt":
+        kw["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                               | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen([sys.executable, str(paths.plugin_root() / "scripts" / "kb.py"), *argv], **kw)
+
+
+def _finish_index(vault):
+    """總目錄待重產（寫卡後沒重產成、這台第一次跑這版）：背景 kb cards index（#110 裁定 28、29）；平常只多一次 stat。
+    這台的網頁還是別版：背景 kb web restart（裁定 29；沒開網頁只讀一個小檔）。"""
+    try:
+        from kb._lib import cards
+        if cards.index_pending(vault):
+            _spawn_kb(vault, "cards", "index")
+    except BaseException as e:  # noqa: BLE001  補不成下次再補
+        _log_vault(vault, e)
+    try:
+        from kb._lib import web_stale
+        if web_stale.stale_server():
+            _spawn_kb(vault, "web", "restart")
+    except BaseException as e:  # noqa: BLE001
+        _log_vault(vault, e)
+
+
 def main():
     payload = {}
     try:
@@ -206,6 +239,7 @@ def main():
         return
     if vault is None:
         return
+    _finish_index(vault)
     try:  # 致命：kb 前綴行、讀 core.md 失敗才印「不改任何檔」那句（D-322 第 7 件）
         kb_line = line_kb(vault)
         core = read_core()

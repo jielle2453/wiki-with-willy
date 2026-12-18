@@ -742,6 +742,12 @@ const SOURCES_STREAM = ['.system', 'streams', 'sources']; // kb 的來源流水�
 /** 這個夾是不是知識庫根：有 .system/sources.json（檔案），或來源流水檔夾裡有 *.jsonl（同 kb 的 guard.find_vault）。 */
 function hasKbMark(dir, io) {
   if (io.exists(path.join(dir, ...SOURCES_FILE))) return true;
+  try { // 每台一個夾（#110）：.system/機器/<這台>/sources.json
+    const m = path.join(dir, '.system', MACHINES_DIR);
+    if (asArray(io.readdir(m)).some((n) => io.exists(path.join(m, String(n), 'sources.json')))) return true;
+  } catch (e) {
+    // 沒有機器夾：往下看流水檔
+  }
   try {
     return asArray(io.readdir(path.join(dir, ...SOURCES_STREAM))).some((n) => String(n).endsWith('.jsonl'));
   } catch (e) {
@@ -795,6 +801,68 @@ function findKbRoots(opts) {
 /** 庫內路徑 → vault 路徑。 */
 function joinRoot(root, rel) {
   return root ? `${root}/${rel}` : String(rel);
+}
+
+// ---- 每台一個夾（#110）：渲染頁在 系統/<電腦名稱>-<短碼>/，這台的本機檔在 .system/機器/<同名>/（同 kb 的 _lib/machine.py） ----
+const MACHINES_DIR = '機器';
+const FOLDER_RE = /-[0-9a-f]{6}$/;
+const machineCache = new Map();
+
+function safeName(name) {
+  const s = String(name || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'unknown';
+  return s.replace(/[. ]+$/, (m) => '_'.repeat(m.length));
+}
+
+function homeFile() {
+  const base = process.env.WIKI_WITH_WILLY_HOME_DIR;
+  return base ? path.join(base, 'machines.json') : path.join(os.homedir(), '.wiki-with-willy', 'machines.json');
+}
+
+/** 知識庫夾（絕對）→ 這台的夾名：家目錄 machines.json 照 vault_id 記的；沒記就找 .system/機器/ 底下電腦名稱開頭的那一個（只有一個時）。找不到回 null。 */
+function machineFolder(dir, io) {
+  const r = io || { exists: fs.existsSync, readdir: fs.readdirSync, read: (q) => fs.readFileSync(q, 'utf8') };
+  if (machineCache.has(dir)) return machineCache.get(dir);
+  let got = null;
+  try {
+    const vid = JSON.parse(r.read(path.join(dir, '.system', 'vault.json'))).vault_id;
+    const v = JSON.parse(r.read(homeFile())).vaults || {};
+    if (vid && typeof v[vid] === 'string') got = v[vid];
+  } catch (e) {
+    // 讀不到照電腦名稱找
+  }
+  if (!got) {
+    try {
+      const want = safeName(os.hostname());
+      const all = asArray(r.readdir(path.join(dir, '.system', MACHINES_DIR))).map(String);
+      const mine = all.filter((n) => n.startsWith(want + '-') && FOLDER_RE.test(n));
+      if (mine.length === 1) got = mine[0];
+    } catch (e) {
+      // 還沒升級：沒有機器夾
+    }
+  }
+  if (got) machineCache.set(dir, got);
+  return got;
+}
+
+/** 舊寫法的頁（系統/日程.md、總目錄.md）→ 這台夾裡那頁；已是新寫法、不是頁的照回。folder 是 null（還沒升級）照回。 */
+function pageRel(rel, folder) {
+  const s = String(rel).replace(/\\/g, '/');
+  if (!folder) return s;
+  if (s === '總目錄.md') return `系統/${folder}/總目錄.md`;
+  const parts = s.split('/');
+  if (parts[0] === '系統' && parts.length > 1 && !FOLDER_RE.test(parts[1])) return ['系統', folder, ...parts.slice(1)].join('/');
+  return s;
+}
+
+/** 反過來：系統/<夾>/x → 系統/x（系統/<夾>/總目錄.md → 總目錄.md），給認頁用。 */
+function logicalRel(rel) {
+  const s = String(rel || '').replace(/\\/g, '/');
+  const parts = s.split('/');
+  if (parts[0] === '系統' && parts.length > 2 && FOLDER_RE.test(parts[1])) {
+    const rest = parts.slice(2).join('/');
+    return rest === '總目錄.md' ? rest : `系統/${rest}`;
+  }
+  return s;
 }
 
 /** vault 路徑 → 庫內路徑；不在這個庫裡回 null。 */
@@ -1341,12 +1409,12 @@ async function openOriginal(ctx, open) {
 // ---------------------------------------------------------------------------------------------------------------
 
 function isManagedPage(p) {
-  const s = String(p || '').replace(/\\/g, '/');
+  const s = logicalRel(p);
   return MANAGED_PAGES.includes(s);
 }
 
 function isGeneratedPage(p) {
-  const s = String(p || '').replace(/\\/g, '/');
+  const s = logicalRel(p);
   return s === '總目錄.md' || s.startsWith('系統/工作日誌/') || s.startsWith('系統/健檢報告/');
 }
 
@@ -3362,7 +3430,8 @@ class WikiWithWillyPlugin extends Plugin {
 
   /** 庫內路徑 → vault 路徑；root 沒給就是首頁目前看的那個。 */
   vp(rel, root) {
-    return joinRoot(root === undefined ? this.cur() : root, rel);
+    const r = root === undefined ? this.cur() : root;
+    return joinRoot(r, pageRel(rel, machineFolder(this.rootDir(r)))); // 系統/ 底下的頁是這台夾裡那份（#110）
   }
 
   rootDir(root) {
@@ -3648,7 +3717,8 @@ class WikiWithWillyPlugin extends Plugin {
 
   startWatch() {
     if (this.cur() === null) return;
-    const dir = path.join(this.rootDir(this.cur()), '.system');
+    const folder = machineFolder(this.rootDir(this.cur()));
+    const dir = folder ? path.join(this.rootDir(this.cur()), '.system', MACHINES_DIR, folder) : path.join(this.rootDir(this.cur()), '.system'); // 副本在這台的夾（#110）
     try {
       this.watcher = fs.watch(dir, { persistent: false }, (evt, name) => {
         if (name && !WATCH_FILES.includes(String(name))) return;
@@ -4551,6 +4621,10 @@ module.exports.lib = {
   openOriginal,
   isManagedPage,
   isGeneratedPage,
+  machineFolder,
+  pageRel,
+  logicalRel,
+  safeName,
   findPageLine,
   panelModel,
   createApplyTracker,

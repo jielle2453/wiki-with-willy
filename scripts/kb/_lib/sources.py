@@ -8,6 +8,7 @@ new_id、RESERVED_ALIASES。條目不是物件、excludes 不是清單也丟 Val
 PURGE_PENDING、pending_purges 給 cards todo 與 kb folders purge 找還沒清的那幾條。
 """
 import json
+import os
 import secrets
 from pathlib import Path
 
@@ -19,6 +20,11 @@ SOURCES_REL = ".system/sources.json"
 # 舊名（收件匣、AI 產出）也留著保留，免得被登記成來源別名、跟升級遷移前的舊資料撞名
 VAULT_ALIAS = "知識庫"
 RESERVED_ALIASES = ("知識庫", HOLD_DIR, OLD_OUTPUT, OLD_INBOX)
+
+
+def _fold(p):
+    """normalize 在 Windows 的最後一步（小寫）；None 照回。"""
+    return p.lower() if p is not None and os.name == "nt" else p
 
 
 class Sources:
@@ -38,24 +44,26 @@ class Sources:
         for s in data["sources"]:
             alias, spec, src_id = s.get("alias", "?"), s.get("spec", ""), s.get("id", "")
             where = local_paths.get(src_id) or spec
-            root = resolve_spec(where, self.vault) if where else None
+            # path 是磁碟上的大小寫（走訪、開檔用；Drive 捷徑夾 .shortcut-targets-by-id/<id> 分大小寫，0.63.1），root 是它的小寫（比對用）。
+            # 一律從有大小寫的路徑展開：拿小寫的去問 Drive，每一層都查不到、一層要 0.4 秒（B-816 量到排除檔一份 1.9 秒）
+            path = resolve_spec(where, self.vault_path, True) if where else None
+            root = _fold(path)
             if root is None:
                 self.unresolved.append({"alias": alias, "spec": spec, "id": src_id, "kind": "source"})
                 continue
             excludes = []
             for ex in s.get("excludes", []) or []:
-                ex_root = resolve_spec(ex.get("spec", ""), root) if ex.get("spec") else None
+                ex_root = _fold(resolve_spec(ex.get("spec", ""), path, True)) if ex.get("spec") else None
                 if ex_root is None:
                     self.unresolved.append({"alias": alias, "spec": ex.get("spec", ""), "id": src_id, "kind": "exclude"})
                     continue
                 excludes.append({"root": ex_root, "kind": ex.get("kind", "hidden"), "reason": ex.get("reason", ""),
                                  "spec": ex.get("spec", ""), "purge": ex.get("purge")})
-            # root 小寫給比對；path 是磁碟上的大小寫，走訪、開檔用（Drive 捷徑夾 .shortcut-targets-by-id/<id> 分大小寫，0.63.1）
-            self.entries.append({"id": src_id, "alias": alias, "root": root, "path": resolve_spec(where, self.vault, True),
+            self.entries.append({"id": src_id, "alias": alias, "root": root, "path": path,
                                  "excludes": excludes,
                                  "shared": bool(s.get("shared"))})
         for ex in data.get("vault_excludes", []) or []:
-            ex_root = resolve_spec(ex.get("spec", ""), self.vault) if ex.get("spec") else None
+            ex_root = _fold(resolve_spec(ex.get("spec", ""), self.vault_path, True)) if ex.get("spec") else None
             if ex_root is None:
                 self.unresolved.append({"alias": VAULT_ALIAS, "spec": ex.get("spec", ""), "id": "", "kind": "exclude"})
                 continue

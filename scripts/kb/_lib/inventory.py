@@ -746,14 +746,14 @@ def roots(vault, sources):
         if u.get("kind") == "source":
             missing.append({"alias": u["alias"], "spec": u["spec"], "id": u.get("id", "")})
     for src in sources.entries:
-        if not os.path.isdir(long_path(src["root"])):
+        if not os.path.isdir(long_path(src["path"])):
             missing.append({"alias": src["alias"], "spec": specs.get(src["id"] or src["alias"], src["root"]),
                             "id": src["id"]})
             continue
         skip = [ex["root"] for ex in src["excludes"]]
         if inside(vault_n, src["root"]):
             skip.append(vault_n)
-        out.append({"alias": src["alias"], "path": src["root"], "origin": "client_file", "kind": "source",
+        out.append({"alias": src["alias"], "path": src["path"], "origin": "client_file", "kind": "source",
                     "skip": skip, "credential": True})
     vskip = [ex["root"] for ex in getattr(sources, "vault_excludes", [])]  # 知識庫裡使用者的不讀夾（放寬甲 四.2）
     out.append({"alias": KNOWLEDGE, "path": vault_s, "origin": "client_file", "kind": "knowledge", "skip": vskip,
@@ -1512,13 +1512,13 @@ def path_of(vault, sources, uri):
     if a == KNOWLEDGE.casefold():
         return _contained(vault, parts)
     if a == HOLD.casefold():  # 多人把暫存區登記在雲端（D-324）：照登記的位置（#41）
-        root = next((s["root"] for s in sources.entries if s["alias"].casefold() == a), None)
+        root = next((s["path"] for s in sources.entries if s["alias"].casefold() == a), None)
         return _contained(root, parts) if root else _contained(Path(vault) / HOLD, parts)
     if a in (OLD_INBOX.casefold(), OLD_OUTPUT.casefold()):  # 舊資料（升級遷移還沒跑）的舊別名：照舊夾名找
         return _contained(Path(vault) / (OLD_INBOX if a == OLD_INBOX.casefold() else OLD_OUTPUT), parts)
     for src in sources.entries:
         if src["alias"].casefold() == a:
-            return _contained(src["root"], parts)
+            return _contained(src["path"], parts)
     return None
 
 
@@ -1559,7 +1559,7 @@ def learn(vault):
     算完寫 .system/local/learned.json。回 {"learned", "placeholder", "skipped"}。"""
     from kb._lib import streams
     sources = sources_lib.load(vault)
-    roots_ = {s["alias"].casefold(): s["root"] for s in sources.entries}
+    roots_ = {s["alias"].casefold(): s["path"] for s in sources.entries}
     local = dict(_local_items(vault))
     size_cap = config.get(vault, "fingerprint_max_bytes")
     out = {"learned": 0, "placeholder": 0, "skipped": 0}

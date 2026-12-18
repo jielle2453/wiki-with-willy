@@ -254,7 +254,7 @@ def uri_of(vault, sources, path):
     if src is None:  # 本來就在知識庫外沒登記的地方的檔（outside）：清冊記的是可攜 spec
         out = inventory.outside_uri(path)
         return out if out and inventory.entry_for(vault, out) is not None else None
-    rel = os.path.relpath(_real(path), _real(src["root"])).replace("\\", "/")
+    rel = os.path.relpath(_real(path), _real(src["path"])).replace("\\", "/")
     return f"file://{src['alias']}" if rel == "." else inventory.make_uri(src["alias"], rel)
 
 
@@ -355,7 +355,7 @@ def _unread_dir(vault, sources, dest, parts):
         src = _source_of(sources, dest)
         if src is None:
             return False
-        base = Path(_real(src["root"]))
+        base = Path(_real(src["path"]))
         segs = os.path.relpath(_real(dest), base).replace("\\", "/").split("/")
     cur = base
     for seg in segs:

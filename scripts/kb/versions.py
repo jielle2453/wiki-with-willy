@@ -676,7 +676,7 @@ def _move_root(vault, sources, alias):
         return Path(os.path.realpath(str(vault)))
     for src in sources.entries:  # 暫存區登記在團隊雲端（D-324）也先照登記的位置（#41）
         if src["alias"].casefold() == a:
-            return Path(os.path.realpath(src["root"]))
+            return Path(os.path.realpath(src["path"]))
     if a == inventory.HOLD.casefold():
         return Path(os.path.realpath(str(vault))) / inventory.HOLD
     return None
@@ -810,7 +810,7 @@ def _drive_gone(vault, sources, entries):
             continue
         alias, _rel = inventory.split_uri(uri)
         src = next((x for x in sources.entries if x["alias"] == alias), None)
-        if src is not None and not os.path.isdir(src["root"]):
+        if src is not None and not os.path.isdir(src["path"]):
             return Path(str(uri)).name, Path(src["root"]).name or alias
     return None
 

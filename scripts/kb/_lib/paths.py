@@ -160,8 +160,8 @@ def _drive_of(cwd):
     return os.path.splitdrive(os.getcwd())[0]
 
 
-def normalize(p, cwd):
-    """相對路徑接 cwd；統一正斜線；去尾斜線；Windows 上小寫。回 str。
+def normalize(p, cwd, keep_case=False):
+    """相對路徑接 cwd；統一正斜線；去尾斜線；Windows 上小寫（keep_case 不轉，給要碰磁碟的路徑：Drive 捷徑夾分大小寫，0.63.1）。回 str。
     B-022（密碼與守門）：Windows 上以 \\ 或 / 開頭、不是 \\\\ UNC、也不是 Git Bash /c/ 的路徑，補上目前所在的磁碟代號。"""
     p, drive_rel = _text_forms(p)
     if os.name == "nt" and p.startswith("/") and not p.startswith("//"):
@@ -182,7 +182,7 @@ def normalize(p, cwd):
         p += "/"
     if _DRIVE_ABS.match(p):
         p = _canonical(p)
-    if os.name == "nt":
+    if os.name == "nt" and not keep_case:
         p = p.lower()
     return p
 
@@ -228,7 +228,7 @@ def long_path(p):
     return "\\\\?\\" + s
 
 
-def resolve_spec(spec, base):
+def resolve_spec(spec, base, keep_case=False):
     """D-021 可攜 spec：~/x、${VAR}/x、相對 base 的 x 或 ../x、絕對 C:/x。展不開的環境變數回 None。"""
     spec = str(spec).strip()
     if "${" in spec:
@@ -236,4 +236,4 @@ def resolve_spec(spec, base):
         if missing:
             return None
         spec = _ENV_VAR.sub(lambda m: os.environ[m.group(1)], spec)
-    return normalize(spec, base)
+    return normalize(spec, base, keep_case)

@@ -24,6 +24,7 @@ RESERVED_ALIASES = ("知識庫", HOLD_DIR, OLD_OUTPUT, OLD_INBOX)
 class Sources:
     def __init__(self, vault, data):
         self.vault = normalize(vault, None)
+        self.vault_path = normalize(vault, None, keep_case=True)
         self.entries = []
         self.unresolved = []  # [{"alias", "spec", "id", "kind"}]，kind 是 source｜exclude（清冊審閱裁定 2）
         self.vault_excludes = []  # 知識庫裡使用者的夾設成不讀（放寬甲一.6）：sources.json 頂層 vault_excludes，spec 相對知識庫根
@@ -49,7 +50,9 @@ class Sources:
                     continue
                 excludes.append({"root": ex_root, "kind": ex.get("kind", "hidden"), "reason": ex.get("reason", ""),
                                  "spec": ex.get("spec", ""), "purge": ex.get("purge")})
-            self.entries.append({"id": src_id, "alias": alias, "root": root, "excludes": excludes,
+            # root 小寫給比對；path 是磁碟上的大小寫，走訪、開檔用（Drive 捷徑夾 .shortcut-targets-by-id/<id> 分大小寫，0.63.1）
+            self.entries.append({"id": src_id, "alias": alias, "root": root, "path": resolve_spec(where, self.vault, True),
+                                 "excludes": excludes,
                                  "shared": bool(s.get("shared"))})
         for ex in data.get("vault_excludes", []) or []:
             ex_root = resolve_spec(ex.get("spec", ""), self.vault) if ex.get("spec") else None
@@ -61,7 +64,7 @@ class Sources:
 
     def exclude_owners(self):
         """有排除可找的「來源」：登記的來源，加上知識庫（vault_excludes）當一個別名叫知識庫的假來源（purge 找排除用）。"""
-        return list(self.entries) + [{"id": "", "alias": VAULT_ALIAS, "root": self.vault, "excludes": self.vault_excludes}]
+        return list(self.entries) + [{"id": "", "alias": VAULT_ALIAS, "root": self.vault, "path": self.vault_path, "excludes": self.vault_excludes}]
 
     def vault_excluded(self, path):
         """path（已 normalize、在知識庫裡）在知識庫的不讀夾底下嗎。"""

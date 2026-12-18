@@ -1010,7 +1010,7 @@ FIND_HIDDEN = 0x2 | 0x4 | 0x400  # 隱藏、系統、重解析點（連結、jun
 
 def _find_roots(vault, sources):
     vault_s = str(vault)
-    out = [(s["alias"], s["root"], [ex["root"] for ex in s["excludes"]]) for s in sources.entries]
+    out = [(s["alias"], s["path"], [ex["root"] for ex in s["excludes"]]) for s in sources.entries]
     out.append((inventory.KNOWLEDGE, vault_s, []))
     out += [(a, os.path.join(vault_s, a), []) for a in (inventory.HOLD,)]
     return out

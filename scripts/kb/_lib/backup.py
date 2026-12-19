@@ -120,6 +120,8 @@ def collect(vault):
     """要放進 zip 的：(檔案 [(絕對路徑, zip 內路徑)], 空夾 [zip 內路徑/], 未壓縮總位元組)。連結與排除項目略過。"""
     root = Path(vault)
     files, empty, total = [], [], 0
+    if machine.local_on(root):  # B-816：回合、回合備份在本機那份，先抄回庫裡再打包
+        machine.sync_local(root)
     for dirpath, dirs, names in os.walk(str(root)):
         here = Path(dirpath)
         rel_dir = here.relative_to(root).as_posix()

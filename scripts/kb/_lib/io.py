@@ -327,7 +327,12 @@ class FileLock:
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
-        try:
-            os.remove(self.path)
-        except FileNotFoundError:
-            pass
+        for _ in range(20):  # Windows：別的程序正開著鎖檔讀持有者（_owner_gone）時刪不掉，等一下再刪（B-816 寫得快了才撞到）
+            try:
+                os.remove(self.path)
+                return
+            except FileNotFoundError:
+                return
+            except PermissionError:
+                time.sleep(0.05)
+        # 還是刪不掉：不讓呼叫端失敗；下一個人照持有者已不在（_owner_gone）收掉

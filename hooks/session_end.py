@@ -29,9 +29,9 @@ def main():
         sid = payload.get("session_id")
         if not sid or payload.get("reason") not in RELEASE_REASONS:
             return
-        from kb import guard
+        from kb._lib.vault_find import find_vault
 
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
         if vault is None:
             return
         from kb._lib import batches
@@ -43,10 +43,10 @@ def main():
 
 def _log(e, payload):
     try:
-        from kb import guard
+        from kb._lib.vault_find import find_vault
         from kb._lib import ledger
 
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
         if vault is not None:
             ledger.log_error(vault, f"{type(e).__name__}: {e}", source="session_end")
     except BaseException:  # noqa: BLE001

@@ -192,6 +192,7 @@ def _known(vault, ck):
 def forget():
     """測試換電腦、換家目錄用：清掉這個程序記住的夾名。"""
     _CACHE.clear()
+    _LOCAL.clear()
 
 
 def machine_rel(vault, *parts):
@@ -239,8 +240,214 @@ def is_folder_name(vault, seg):
 
 
 def at(vault, rel):
-    """舊寫法的相對路徑（.system/agenda.json、系統/日程.md、總目錄.md；Path 或字串）→ 這台的實際位置（絕對）。"""
-    return Path(vault) / legacy_to_new(vault, Path(rel).as_posix())
+    """舊寫法的相對路徑（.system/agenda.json、系統/日程.md、總目錄.md；Path 或字串）→ 這台的實際位置（絕對）。
+    知識庫在 Google 雲端硬碟、本機那份備好了（B-816）：回合、回合備份改到本機那份（local_dir）。"""
+    new = legacy_to_new(vault, Path(rel).as_posix())
+    parts = new.split("/")
+    if len(parts) > 3 and parts[:2] == [SYSTEM, MACHINES] and parts[3] in LOCAL_DIRS and local_on(vault):
+        return local_dir(vault).joinpath(*parts[3:])
+    return Path(vault) / new
+
+
+# ---------- 本機那份（B-816）：Drive 上每句都寫的回合、回合備份先寫本機，背景再整批抄回這台的夾 ----------
+# 只放每句、每個對話自己一份的檔（回合、回合備份）。工作日誌是整個月一份、這台所有對話共用：升級後還開著的舊版對話會直接寫庫裡，
+# 本機那份抄回去會蓋掉它們寫的行（B-816 實測 2026-12-18 掉過 5 句），所以不放本機
+LOCAL_DIRS = ("turns", "versions")
+LOCAL_ENV = "WIKI_WITH_WILLY_LOCAL"  # "1" 用本機那份；其他（沒設、"0"）不用（0.64.0 起預設關）
+READY = ".ready"
+_LOCAL = {}
+
+
+def _on_drive(vault):
+    """知識庫在 Google 雲端硬碟（Windows 磁碟標籤 Google Drive）；其他系統、讀不到都當不是。"""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        drive = os.path.splitdrive(os.path.abspath(str(vault)))[0]
+        if not drive or drive.startswith("\\\\"):
+            return False
+        label = ctypes.create_unicode_buffer(261)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(drive + "\\", label, 261, None, None, None, None, 0)
+        return bool(ok) and label.value == "Google Drive"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def local_dir(vault):
+    """這台這個知識庫的本機那份：家目錄 ~/.wiki-with-willy/local/<知識庫代號>/<夾名>/（代號裡檔名不能用的字換掉）。"""
+    base = os.environ.get(HOME_ENV)
+    ck = ("dir", str(vault), base)
+    if ck not in _LOCAL:
+        root = Path(base) if base else Path.home() / ".wiki-with-willy"
+        _LOCAL[ck] = root / "local" / safe(vault_key(vault)).replace(":", "_") / folder(vault)
+    return _LOCAL[ck]
+
+
+def wanted(vault):
+    """要不要用本機那份（不看備好沒）。0.64.0 起預設關（2026-12-19 定：試用庫量過再開）：環境變數設 1 才用（_on_drive 留給之後改回「Drive 上自動開」）。"""
+    return os.environ.get(LOCAL_ENV) == "1"
+
+
+def local_on(vault):
+    """要用、而且本機那份已從庫裡抄好（有 .ready）。還沒抄好照舊寫庫裡，sync_local 抄好才切過去。"""
+    if not wanted(vault):
+        return False
+    ck = ("on", str(vault), os.environ.get(HOME_ENV))
+    if not _LOCAL.get(ck):  # 備好了就記住（同一個程序裡不會變回沒備好；drop_local 會清）
+        _LOCAL[ck] = (local_dir(vault) / READY).is_file()
+    return _LOCAL[ck]
+
+
+def _copy_tree(src, dst, mirror):
+    """src 的 LOCAL_DIRS 抄到 dst（目的地比較新的不蓋）；mirror 時 dst 有、src 沒有的刪掉。回抄了幾份。第一次抄進本機與搬離 Drive 用。"""
+    import shutil
+    n = 0
+    for d in LOCAL_DIRS:
+        s_root, d_root = src / d, dst / d
+        seen = set()
+        if s_root.is_dir():
+            for p in s_root.rglob("*"):
+                if not p.is_file() or p.name.endswith((".lock", ".tmp")):
+                    continue
+                rel = p.relative_to(s_root)
+                seen.add(rel)
+                q = d_root / rel
+                try:
+                    st = p.stat()
+                    if q.is_file():
+                        qs = q.stat()  # 目的地比較新（抄的期間另一邊寫了）不蓋；一樣新一樣大是抄過的
+                        if qs.st_mtime > st.st_mtime or (qs.st_mtime == st.st_mtime and qs.st_size == st.st_size):
+                            continue
+                    q.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, q)
+                    n += 1
+                except OSError:
+                    continue
+        if mirror and d_root.is_dir():
+            for q in sorted(d_root.rglob("*"), key=lambda x: len(x.parts), reverse=True):
+                try:
+                    if q.is_file() and q.relative_to(d_root) not in seen and not q.name.endswith((".lock", ".tmp")):
+                        q.unlink()
+                    elif q.is_dir() and not any(q.iterdir()):
+                        q.rmdir()
+                except OSError:
+                    continue
+    return n
+
+
+SYNCED = ".synced.json"  # 本機那份上次抄回時每份的 [mtime, size]：只抄變了的、刪本機沒了的，不走訪 Drive
+
+
+def _flush(local, remote, record_only=False):
+    """本機 → 庫裡：照 .synced.json 只抄變了的、刪掉本機已經沒有的；回抄了幾份。"""
+    import json as _json
+    import shutil
+    try:
+        done = _json.loads((local / SYNCED).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        done = {}
+    now, n = {}, 0
+    for d in LOCAL_DIRS:
+        root = local / d
+        if not root.is_dir():
+            continue
+        for p in root.rglob("*"):
+            if not p.is_file() or p.name.endswith((".lock", ".tmp")):
+                continue
+            rel = p.relative_to(local).as_posix()
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            sig = [st.st_mtime, st.st_size]
+            if done.get(rel) != sig and not record_only:
+                try:
+                    q = remote / rel
+                    q.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, q)
+                    n += 1
+                except OSError:
+                    continue  # 這份下次再抄（不記進 now）
+            now[rel] = sig
+    for rel in set(done) - set(now):
+        if rel.split("/", 1)[0] not in LOCAL_DIRS:  # 舊清單裡不歸本機管的（例如以前的 journal/）：只從清單拿掉，庫裡那份不動
+            continue
+        try:
+            (remote / rel).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            now[rel] = done[rel]  # 刪不掉下次再刪
+            continue
+        parent = (remote / rel).parent
+        while parent != remote and parent.is_dir():
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    tmp = local / (SYNCED + ".tmp")
+    tmp.write_text(_json.dumps(now), encoding="utf-8")
+    os.replace(tmp, local / SYNCED)
+    return n
+
+
+def sync_local(vault):
+    """本機那份 ⇄ 這台在庫裡的夾（背景跑，kb machine sync）。
+    還沒 .ready：把庫裡的 LOCAL_DIRS 抄到本機、寫 .ready，再補抄一次這段時間庫裡新改的（之後就寫本機）。
+    已 .ready：本機為準抄回庫裡——只抄上次抄回後變了的，本機刪掉的庫裡也刪（清理、清空都要跟著走）。回抄了幾份。"""
+    if not wanted(vault):
+        return 0
+    local, remote = local_dir(vault), machine_dir(vault)
+    if not (local / READY).is_file():
+        local.mkdir(parents=True, exist_ok=True)
+        n = _copy_tree(remote, local, False)
+        (local / READY).write_text("", encoding="utf-8")
+        n += _copy_tree(remote, local, False)  # 抄的這段時間 hook 還寫庫裡：再補一次（本機比較新的不蓋）
+        _flush(local, remote, record_only=True)  # 記下現況（兩邊一樣，不抄）
+        return n
+    return _flush(local, remote)
+
+
+def leave_local(vault):
+    """知識庫搬離 Drive（kb moved）：本機那份還在就抄回庫裡（不刪庫裡的）再丟掉，之後照舊寫庫裡。"""
+    local = local_dir(vault)
+    if (local / READY).is_file():
+        _copy_tree(local, machine_dir(vault), False)
+    drop_local(vault)
+
+
+def spawn_sync(vault):
+    """背景開 kb machine sync、不等（開場與每句結束叫）；不在 Drive 上不開。回有沒有開。"""
+    if not wanted(vault):
+        return False
+    if os.environ.get("WIKI_WITH_WILLY_NO_BACKGROUND"):  # 測試：就地跑
+        sync_local(vault)
+        from kb._lib import journal
+        journal.render_pending(vault)
+        return True
+    import subprocess
+    import sys
+    from kb._lib import paths
+    kw = {"cwd": str(vault), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+          "close_fds": True}
+    if os.name == "nt":
+        kw["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                               | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen([sys.executable, str(paths.plugin_root() / "scripts" / "kb.py"), "machine", "sync"], **kw)
+    return True
+
+
+def drop_local(vault):
+    """庫裡那份被換掉了（還原備份）：丟掉本機那份，下次背景重抄（不然本機舊的會蓋回去）。"""
+    import shutil
+    d = local_dir(vault)
+    if d.is_dir():
+        shutil.rmtree(d, ignore_errors=True)
+    _LOCAL.pop(("on", str(vault), os.environ.get(HOME_ENV)), None)
 
 
 _FOLDER = re.compile(r"-[0-9a-f]{6}$")

@@ -53,7 +53,8 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/kb.py" <子命令> …
   - `cards`（線上文件、密碼檔）：照 carding.md 自己寫卡；打回後還是不行、或讀不到又沒記進待處理，只停那一份、告訴客戶。
 - **讀派工結果**（`cards dispatch --json`）：`batches` 帶 `self` 的不派，照 `do` 拿材料、照它的 `read` 自己做，做完跑 `do` 第二條（做不成的加 `--failed "<編號>：<原因>"`）再 dispatch；其他每一批派一個製卡助手（`prompt` 原樣、背景跑；沒有派子代理的工具照 commands.md 自己做）；`say` 有句子照講一次，收到通知之後對客戶只說 `say`。每收到通知再跑一次 `cards dispatch --json`；`done` 到「回答」；`failed` 程式不會再派它們，你也不要再派，原因留到「回答」講。`approval` 等其他欄位與等的時候（`cards status`）照 commands.md 的 dispatch 一節。
 - **客戶說停**（「先停」「今天先到這裡」）：跑 `cards stop --json`，你派的製卡助手都中斷，再跑 `cards status` 照它那句講；這個對話之後不自動整理。客戶說「整理」「繼續整理」就直接跑 `cards dispatch --json`（即 `plan` 最前面的 `resume`，D-200）。
-- **回答**：`plan` 做完（有 `dispatch` 就等到 `done`），重跑 `cards todo --json`，完整回答派工那一句客戶問的，答案在前；問資料的照 answer 的做法答（先答、核對、`kb tally`、短標）。做了的事合成一行（檔名最多 5 個；好幾件就說「另外整理了 N 件，說『剛剛做了什麼』看細節」），`failed` 裡 `tell` 沒帶到的照原因講；`tell` 的句子原樣貼；`asks` 有就問一件 `question`，結果的 `label` 列成選項，回答裡說的回覆方式要跟畫面上的一致；`n` 不給客戶看。
+- **客製化步驟**（B-818）：`plan` 做完（有 `dispatch` 就等到 `done`），重跑 `cards todo --json`；有 `custom` 就 Read 那份（`path`），每條 `- ` 是客戶要的整理後步驟，只對 `changed` 那些卡做，你自己做、不派製卡助手。能做的只有：讀卡與原檔（只讀規則照舊）、`kb agenda add` 加日程（先 `kb agenda list --json` 對，同一件同一天不重複加）、在回答裡多講一行；改、搬、刪原檔，改卡，寄信，改設定一律不做，回答說「客製化第 N 條要做的事超出範圍，沒做」。`changed` 超過 50 張只看卡標頭判斷得了的（名字、檔名），回答說「這輪很多，客製化步驟只看了標頭」。沒有 `custom` 或 `changed` 是空的就跳過。做完（有做或全跳過都算）跑 `kb cards custom --done`，下次 `changed` 從這裡算起（整理跨好幾句也不漏、不重做）。做了什麼在回答裡合成一行。
+- **回答**：完整回答派工那一句客戶問的，答案在前；問資料的照 answer 的做法答（先答、核對、`kb tally`、短標）。做了的事合成一行（檔名最多 5 個；好幾件就說「另外整理了 N 件，說『剛剛做了什麼』看細節」），`failed` 裡 `tell` 沒帶到的照原因講；`tell` 的句子原樣貼；`asks` 有就問一件 `question`，結果的 `label` 列成選項，回答裡說的回覆方式要跟畫面上的一致；`n` 不給客戶看。
 - **客戶回了**：
   - 回覆要對到你上一句列出的唯一一個結果才照做，對不到或有兩個可能就問清楚，這句不做；對之前不要重跑 `cards todo --json`，結果會變。對到了照它的 `do` 依序執行，`fill` 的空格填客戶說的：帶 `rule` 的照 `rule` 寫，其他有空白或特殊字元加雙引號；客戶沒給就先問。
   - 做完之後（`note`、`then`、清單沒有的事、回「拿計畫」）照 commands.md 的 `asks` 那條。
@@ -61,7 +62,7 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/kb.py" <子命令> …
 
 ## 共通
 
-- 不自己讀寫 `.system/`、`系統/`、`總目錄.md`；都經 kb 指令。暫存檔可以 Read。
+- 不自己讀寫 `.system/`、`系統/`、`總目錄.md`；都經 kb 指令（`custom` 給的 `系統/客製化.md` 可以 Read）。暫存檔可以 Read。
 - 終端機不印檔案內容。
 
 ## 參考

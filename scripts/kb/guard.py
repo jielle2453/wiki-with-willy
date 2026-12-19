@@ -79,10 +79,12 @@ AI_TAIL = "不用跟使用者提這一步。"
 USER_ZONES = ("Z2", "Z4", "Z8", "Z9")  # 使用者的檔所在的區：指令寫照使用者區規則、檔案工具寫放行（hook 先備份）
 WILLY_ZONES = ("Z1", "Z5", "Z6", "Z7")  # willy 自己的檔：指令寫一律 willy；檔案工具寫只有 Z1、Z5、客戶設定檔放行
 PROFILE_MD = "系統/客戶設定檔.md"
+CUSTOM_MD = "系統/客製化.md"  # B-818 整理後步驟：客戶與 note 用檔案工具改，全庫一份（不進這台的夾）
 INDEX_MD = "總目錄.md"
 WILLY_REASON = "「{name}」是 willy 自己的檔：{hint}。" + AI_TAIL
 HINT_EDIT = "用 Edit 或 Write 改"
 HINT_PROFILE = "用 Edit 改，改完跑 kb profile apply"
+HINT_CUSTOM = "用 Edit 改"
 HINT_RENDERED = "是程式產生的，從源頭的 kb 指令改"
 HINT_KB = "用對應的 kb 指令改"
 DELETE_REASON = ("這會刪掉「{name}」，刪了救不回來：改用 kb source-edit trash <路徑>（可以一次給多個、整個夾也收），"
@@ -1115,35 +1117,7 @@ CURLY_REASON = "PowerShell 會把彎引號（“ ” ‘ ’）當成引號拆�
 ERROR_REASON = "守門出錯，這次沒放行，已記在 hook-errors.log：改跑 kb selftest 看原因，修不好照核心規則請服務人員。"
 
 
-def _machine_marked(d):
-    """.system/機器/ 底下哪一台的夾裡有 sources.json（同 hooks/guard._marked）。"""
-    m = d / machine.ROOT_POSIX
-    try:
-        return any((x / "sources.json").is_file() for x in m.iterdir())  # 沒有這夾 iterdir 丟 OSError，不先 is_dir（裁定 26）
-    except OSError:
-        return False
-
-
-def find_vault(cwd):
-    """從 cwd 往上找第一個含 .system/sources.json（或來源流水檔夾）的目錄；找不到回 None（不是在知識庫裡開的對話）。
-    新 clone 只有流水檔、沒有 .gitignore 擋掉的衍生副本：先從流水檔補出副本再認（#39）。"""
-    if not cwd:
-        return None
-    try:
-        p = Path(normalize(cwd, None))
-    except (OSError, ValueError):
-        return None
-    for d in [p, *p.parents]:
-        if (d / sources_lib.SOURCES_REL).is_file() or _machine_marked(d):  # 舊位置（還沒升級）或某台的夾裡有（#110）
-            return d
-        from kb._lib import streams
-        if streams.exists(d, "sources"):  # 空的流水檔夾不算
-            try:  # load 快取命中時不寫副本，所以直接寫
-                streams._mirror(d, "sources", streams.load(d, "sources"))
-            except Exception:  # noqa: BLE001  補不出來照樣認：之後讀登記表的地方照舊報讀不了
-                pass
-            return d
-    return None
+from kb._lib.vault_find import _machine_marked, find_vault  # noqa: E402,F401  hook 用輕的那支（B-816）
 
 
 OUTER_DEPTH = 2  # 上層 vault 往上找幾層（同 kb._lib.obsidian.OUTER_DEPTH）
@@ -1259,7 +1233,7 @@ def is_willy_file(zone, path, vault_n):
     if zone == "Z7":
         return True
     if zone == "Z6":
-        return path != _profile_path(vault_n)
+        return path not in (_profile_path(vault_n), vault_n.rstrip("/") + "/" + CUSTOM_MD)
     if zone == "Z8":
         return path == vault_n or path == vault_n.rstrip("/") + "/" + INDEX_MD
     return False
@@ -1275,6 +1249,8 @@ def willy_hint(zone, path, vault_n):
         return HINT_EDIT
     if zone == "Z6" and path == _profile_path(vault_n):
         return HINT_PROFILE
+    if zone == "Z6" and path == vault_n.rstrip("/") + "/" + CUSTOM_MD:
+        return HINT_CUSTOM
     if zone == "Z7":
         return HINT_KB
     return HINT_RENDERED

@@ -66,14 +66,14 @@ def _card_resolver(vault, ent_data):
     """回 it → 點下去該開的卡：條目 origin 記的那張檔案卡 → 沒有就掛的第一個實體的綜合卡 → 都沒有 None（外掛才開日程.md 那一行）。
     結果 {"path": 相對路徑, "kind": "origin"|"synthesis"}；卡不在了（清冊沒有、檔不見）不算有。"""
     groups = cards._scan_groups(vault)[0]
-    syn = {}
+    syn, index = {}, {}
 
     def synthesis(name):
         e = entities.find(ent_data, name)[0]
         if e is None or e.get("status") != "active" or not e.get("type") or entities.is_self(e):
             return None
         if e["id"] not in syn:
-            syn[e["id"]] = entities.locate(vault, e, ent_data)
+            syn[e["id"]] = entities.locate(vault, e, ent_data, index)
         return syn[e["id"]]
 
     def resolve(it):

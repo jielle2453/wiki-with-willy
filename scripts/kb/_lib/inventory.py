@@ -542,6 +542,22 @@ def set_agenda_fp(vault, fid, fp, turn_id):
     return True
 
 
+def clear_agenda_fp(vault, pick, turn_id):
+    """kb agenda rescan（B-820）：pick(entry) 為真、記過 agenda_fp 的條目拿掉這欄，下一次日程批次重抽這幾張卡
+    （同卡同種類同日期同文字 agenda add 不重複加）。鎖裡備份再寫；回拿掉的編號。"""
+    p = _path(vault)
+    with FileLock(p):
+        data = load(vault)
+        hit = [e for e in data["entries"] if e.get("agenda_fp") and pick(e)]
+        if hit:
+            from kb._lib import turn
+            turn.backup(vault, INVENTORY_POSIX, turn_id)
+            for e in hit:
+                del e["agenda_fp"]
+            _write(vault, data["entries"])
+    return [e["id"] for e in hit]
+
+
 def set_credential_declined(vault, fid, day, turn_id):
     """選填欄 credential_declined（密碼與守門 D-181 第 1 點）：檔名像密碼、客戶說不要讀（或 AI 判斷不是同一種）的日期，
     之後 asks 不再問。鎖裡備份再寫，已經記過就不改；回有沒有寫。清冊沒有這個編號丟 KeyError。"""

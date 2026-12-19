@@ -39,9 +39,9 @@ def main():
             raise ValueError(f"payload 不是物件：{type(payload).__name__}")
         global CODEX
         CODEX = "turn_id" in payload  # Codex 的 Stop 要 exit 0 時有 JSON
-        from kb import guard
+        from kb._lib.vault_find import find_vault
 
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
         if vault is None:
             return
         _clean_secrets(vault)
@@ -61,6 +61,11 @@ def main():
                 journal.refresh_changed(vault, data["turn"])
         finally:
             _jobs(vault, sid, message, payload, data)
+            try:  # B-816：這句寫在本機那份的，背景抄回庫裡
+                from kb._lib import machine
+                machine.spawn_sync(vault)
+            except BaseException as e:  # noqa: BLE001
+                _log(e, payload)
     except BaseException as e:  # noqa: BLE001  任何例外都要吞掉
         _log(e, payload)
 
@@ -135,6 +140,10 @@ def _has_saved_value(vault, message, payload):
 def _clean_secrets(vault):
     """收尾一律刪 .system/temp/*.secret*（「可以讀」的密碼檔的暫存，密碼與守門）；刪不掉的寫 hook-errors.log，不擋。"""
     try:
+        from kb._lib import machine
+        d = machine.at(vault, ".system/temp")  # 同 convert.TEMP_POSIX；沒有暫存就不載入 convert（B-816）
+        if not d.is_dir() or not any(d.glob("*.secret*")):
+            return
         from kb import convert
         from kb._lib import ledger
 
@@ -147,11 +156,11 @@ def _clean_secrets(vault):
 
 def _log(e, payload):
     try:
-        from kb import guard
+        from kb._lib.vault_find import find_vault
         from kb._lib import ledger
 
         payload = payload if isinstance(payload, dict) else {}
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
         ledger.log_error(vault, f"{type(e).__name__}: {str(e)[:200]}", source="stop")
     except BaseException:  # noqa: BLE001
         pass

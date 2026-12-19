@@ -409,6 +409,46 @@ def jobs_of(data):
     return got
 
 
+CUSTOM_POSIX = "系統/客製化.md"  # 客戶自訂的整理後步驟（B-818）：有這份，主對話整理完照它做
+
+
+CUSTOM_LAST_POSIX = ".system/custom-last.json"
+
+
+def custom(vault):
+    """B-818：有 系統/客製化.md 回 {"path", "changed"}，沒有這份回 None。changed＝上次客製化步驟跑過（cards custom --done 記的時間）
+    之後開始或收掉的整理做好的卡（照派的順序），不綁同一句、同一個對話（整理常跨好幾句、用 claude -p 跑）；
+    沒跑過＝最後一次整理的卡。只看 job，不全庫掃（spec 第 2、8 點）。"""
+    from kb._lib import cards  # 晚載入：cards 那邊也用 batches
+    if not (Path(vault) / CUSTOM_POSIX).is_file():
+        return None
+    try:
+        data = load(vault)
+    except ValueError:
+        data = empty()
+    last = (read_json(machine.at(vault, CUSTOM_LAST_POSIX)) or {}).get("time") if machine.at(vault, CUSTOM_LAST_POSIX).is_file() else None
+    jobs = jobs_of(data)
+    if last:
+        jobs = [j for j in jobs if str(j.get("closed") or "") > last or str(j.get("created") or "") > last]
+    else:
+        jobs = jobs[-1:]
+    ids = []
+    for j in jobs:
+        ids += [k for k in j.get("items") or [] if k not in ids]
+    groups, _broken = cards._scan_groups(vault) if ids else ({}, [])
+    return {"path": CUSTOM_POSIX, "changed": [c["path"] for k in ids for c in groups.get(k) or []]}
+
+
+def custom_done(vault):
+    """cards custom --done：客製化步驟跑完了，記下現在；之後的 changed 從這裡算起。"""
+    write_json_atomic(machine.at(vault, CUSTOM_LAST_POSIX), {"time": _now().strftime(_TIME)})
+
+
+def _failed_lines(failed):
+    """--failed 收的每份可以是「編號：原因」，也可以原樣貼製卡助手回報的「- 編號：原因」（一份或好幾行）。"""
+    return "\n".join("- " + ln.strip().lstrip("-*•").strip() for x in failed or () for ln in str(x).splitlines() if ln.strip())
+
+
 def job_cards(vault, job_ids):
     """cards redo --job：這幾次整理做卡批次的項目裡，現在清冊 active、卡寫好了的（照派的順序）。回 (編號, 找不到的 job)。"""
     data = load(vault)
@@ -1419,7 +1459,7 @@ def batch_done(vault, batch_id, failed=()):
     （「<編號>：<原因>」）只收這批的編號、做完的卡收認領標籤，回那批（多 `ignored`：不是這批的編號，不存；`turn`：job 的回合，
     給工作日誌補「改了」）；self 的批次丟 Refused（照 #48）；不在、停了、做完了、放掉了、過期了回 None、不改（過期的照舊放回去重派；
     review：記成 done 會把沒做的當沒做成、不再派）。不驗產物：這批還在待做清單的，下次 dispatch 記成沒做成（預設原因）。"""
-    reasons = report_failures("\n".join(f"- {x}" for x in failed or ()))
+    reasons = report_failures(_failed_lines(failed))
     minutes = _settings(vault)["card_batch_expire_minutes"]
     with lock(vault):
         data = load(vault)
@@ -1445,7 +1485,7 @@ def batch_done(vault, batch_id, failed=()):
 def self_done(vault, session_id, batch_id, failed=()):
     """主對話自己做的批次（job 記 self，#48）做完：跟 agent_stop 同一段，open 改 done、`failed`（「<編號>：<原因>」）只收
     這批的編號（#85 實作疑義 2）、做完的卡收認領標籤。只收這個對話、self 的 job、還開著的批次，其他丟 Refused。回 job 的回合。"""
-    reasons = report_failures("\n".join(f"- {x}" for x in failed or ()))
+    reasons = report_failures(_failed_lines(failed))
     with lock(vault):
         data = load(vault)
         b = next((x for x in data["batches"] if x.get("batch") == batch_id), None)

@@ -15,6 +15,7 @@ import contextlib
 import json
 import re
 import time
+import os
 import unicodedata
 from datetime import date, datetime
 from pathlib import Path
@@ -165,12 +166,51 @@ def _locked_edit(vault, month, edit):
         changed = edit(items)
         if changed:
             _save(vault, month, items)
+    if changed and _defer_render(vault, month):
+        return changed
     if changed:
         try:
             render(vault, month)
         except Exception as e:  # noqa: BLE001  md 寫不了不能讓 Stop 跳過 set_done；下一次寫入整月重畫
             ledger.log_error(vault, f"工作日誌渲染失敗 {month}: {type(e).__name__}: {e}", source="journal")
     return changed
+
+
+RENDER_PENDING = "render-pending"  # 本機那份（B-816）：還沒畫的月份，一行一個；背景 kb machine sync 畫
+
+
+def _defer_render(vault, month):
+    """知識庫在 Drive、用本機那份（B-816）：月檔頁不在 hook 裡畫（寫 Drive 慢），記下月份給背景畫；回有沒有延後。"""
+    from kb._lib import machine
+    if not machine.local_on(vault):
+        return False
+    try:
+        with open(machine.local_dir(vault) / RENDER_PENDING, "a", encoding="utf-8") as f:
+            f.write(month + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def render_pending(vault):
+    """背景（kb machine sync）：畫記下的月份；回畫了幾個月。先拿掉清單再畫，畫的期間新記的留給下一次。"""
+    from kb._lib import machine
+    p = machine.local_dir(vault) / RENDER_PENDING
+    try:
+        work = p.with_name(RENDER_PENDING + ".work")
+        os.replace(p, work)
+        months = sorted({m.strip() for m in work.read_text(encoding="utf-8").splitlines() if m.strip()})
+        work.unlink()
+    except OSError:
+        return 0
+    n = 0
+    for month in months:
+        try:
+            render(vault, month)
+            n += 1
+        except Exception as e:  # noqa: BLE001
+            ledger.log_error(vault, f"工作日誌渲染失敗 {month}: {type(e).__name__}: {e}", source="journal")
+    return n
 
 
 def _find_turn(items, turn_id):

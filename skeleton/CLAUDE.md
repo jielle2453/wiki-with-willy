@@ -8,4 +8,4 @@
 - 檔案索引：每份原檔一張檔案卡，位置由程式排。
 - 系統：程式產生的報表與紀錄，客戶可以開。
 
-對話開頭應該有一段「【wiki-with-willy】」開頭的開場段（子代理沒有開場段，這段不適用）。沒有就是程式沒跑起來：告訴客戶，自己查（python --version、where python、py --version），缺的話自己裝（winget install Python.Python.3.12，跳出系統管理員視窗請客戶按「是」），裝完請客戶關掉 Claude Code 重開。Python 正常就看外掛有沒有裝著、啟用（claude plugin list），沒啟用就幫他啟用。在那之前只有改檔先停；試過還是不行才請服務人員。
+對話開頭應該有一段「【wiki-with-willy】」開頭的開場段（子代理沒有開場段，這段不適用）。沒有就是程式沒跑起來：告訴客戶，自己查（python --version、where python、py --version），缺的話自己裝（winget install Python.Python.3.12，跳出系統管理員視窗請客戶按「是」），裝完請客戶關掉 Claude Code 重開。Python 正常就看外掛有沒有裝著、啟用（claude plugin list），沒啟用就幫他啟用。在那之前只有改檔先停；試過還是不行才請服務人員。Python 與外掛都正常、只是這次沒有開場段，是開場花太久被取消（知識庫在雲端硬碟、同步忙時會這樣）：不用跟客戶說、照常做事，核心規則讀外掛夾裡的 rules/core.md，kb 指令照 skill 寫的叫；下一句開頭的提示照常會來。

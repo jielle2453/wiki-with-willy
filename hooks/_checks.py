@@ -540,6 +540,59 @@ def line_schedule(vault):
     return SCHEDULE_LINE.format(n=config.get(vault, "background_scan_minutes"))
 
 
+
+
+def slow_daily_lines(vault):
+    """每天第一句比較慢的兩行（版本查上次結果、背景比對排程對不對；Drive 上合計約 0.45 秒），kb machine daily 在背景跑。"""
+    out = []
+    for fn in (line_version, line_schedule):
+        try:
+            line = fn(vault)
+        except Exception as e:  # noqa: BLE001
+            log_vault(vault, e)
+            line = None
+        if line is not None:
+            out.append(line)
+    return out
+
+
+def _slow_daily(vault):
+    """每天第一句：版本、排程兩行背景算（B-816 第 2 點）。從來沒算過（env.json 沒有 daily_bg）就照舊同步算；
+    有就開背景重算，算好的那幾行下一句開頭給（take_daily_bg）。回要印的那一行合起來（或 None）。"""
+    from kb._lib import env
+    if os.environ.get("WIKI_WITH_WILLY_NO_BACKGROUND") or env.daily_bg(vault) is None:
+        lines = slow_daily_lines(vault)
+        if not os.environ.get("WIKI_WITH_WILLY_NO_BACKGROUND"):
+            _save_daily_bg(vault, [])
+        return "\n".join(lines) or None
+    import subprocess
+    kw = {"cwd": str(vault), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+          "close_fds": True}
+    if os.name == "nt":
+        kw["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                               | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        kw["start_new_session"] = True
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_daily_bg.py")
+    subprocess.Popen([sys.executable, "-E", "-s", script, str(vault)], **kw)
+    return None
+
+
+def _save_daily_bg(vault, lines):
+    """存在 env.json 這台那一筆的 daily_bg（開場只寫 env.json）。"""
+    from kb._lib import env
+    env.set_daily_bg(vault, lines)
+
+
+def take_daily_bg(vault):
+    """背景算好的版本、排程行：有就拿走（只給一次），沒有回 []。平常只讀一個小檔。"""
+    from kb._lib import env
+    lines = env.daily_bg(vault) or []
+    if lines:
+        _save_daily_bg(vault, [])
+    return lines
+
+
 def daily_lines(vault):
     """這台每天第一句（開場或第一句，先到先做）：版本、搬家、日程、製作中、背景比對的排程，順便背景開健檢；做完記今天。
     每行各自 try，出錯那行不印、其他照做。"""
@@ -550,7 +603,7 @@ def daily_lines(vault):
         env.set_daily_done(vault, _today())  # 先記：中途出錯也不重做一整天
     except Exception as e:  # noqa: BLE001
         log_vault(vault, e)
-    for fn in (line_version, line_moved, line_agenda, line_wip, line_schedule):
+    for fn in (line_moved, line_agenda, line_wip, _slow_daily):
         try:
             line = fn(vault)
         except Exception as e:  # noqa: BLE001
@@ -707,6 +760,8 @@ def turn_lines(vault, session_id):
     if daily_pending(vault):
         for line in guarded(daily_lines, vault) or []:
             tell(line)
+    for line in guarded(take_daily_bg, vault) or []:  # 背景算好的版本、排程行（B-816）
+        tell(line)
     tell(guarded(line_who, vault), once=True)  # 多人而這台沒記是誰：同一個對話只講一次（D-286）
     # 0. git 對帳（多人共用 3，D-293）：HEAD 變了才叫，排在檔案比對之前；跑完才給比對（對帳不能停一半）
     for line, once in guarded(refresh_lines, vault) or []:

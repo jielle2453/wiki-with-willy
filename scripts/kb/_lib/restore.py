@@ -626,6 +626,9 @@ def apply(cwd, source, conversation=False):
     temp = machine.at(target, ".system/temp") if vault is not None else target / SYSTEM / "temp"
     extracted, old_dir = temp / f"restore-{stamp}", temp / f"restore-old-{stamp}"
     source_is_snapshot = vault is not None and zip_path.parent.resolve() == (machine.at(vault, backup.SNAPSHOT_REL)).resolve()
+    if vault is not None and machine.local_on(vault):  # B-816：本機那份先抄回庫裡（快照才拍得到），還原後整份換掉、下次重抄
+        machine.sync_local(vault)
+        machine.drop_local(vault)
     with backup.acquire(target):
         snapshot = None
         hidden_now = _hidden_rows(target) if vault is not None else []

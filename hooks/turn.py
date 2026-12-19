@@ -51,10 +51,10 @@ def main():
         payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError(f"payload 不是物件：{type(payload).__name__}")
-        from kb import guard
+        from kb._lib.vault_find import find_vault
         from kb._lib import turn
 
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
         if vault is None:
             return
         _clean_secrets(vault, payload)  # 上一句的 Stop 沒跑到（中斷）時留下的密碼檔暫存，先刪（密碼與守門）
@@ -161,6 +161,10 @@ def _secret_carried(vault, previous):
 def _clean_secrets(vault, payload):
     """刪 .system/temp/*.secret*；刪不掉的寫 hook-errors.log，不擋這一句。"""
     try:
+        from kb._lib import machine
+        d = machine.at(vault, ".system/temp")  # 同 convert.TEMP_POSIX；沒有暫存就不載入 convert（B-816：連帶整支守門）
+        if not d.is_dir() or not any(d.glob("*.secret*")):
+            return
         from kb import convert
         from kb._lib import ledger
 
@@ -173,11 +177,11 @@ def _clean_secrets(vault, payload):
 
 def _log(e, payload):
     try:
-        from kb import guard
+        from kb._lib.vault_find import find_vault
         from kb._lib import ledger
 
         payload = payload if isinstance(payload, dict) else {}
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
         ledger.log_error(vault, f"{type(e).__name__}: {str(e)[:200]}", source="turn")
     except BaseException:  # noqa: BLE001
         pass

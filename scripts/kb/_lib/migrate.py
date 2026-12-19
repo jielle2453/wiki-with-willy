@@ -534,6 +534,8 @@ def _old_items(vault):
         for p in sorted(pages.iterdir()):
             if p.is_dir() and (machine.is_folder_name(vault, p.name) or machine._FOLDER.search(p.name)):
                 continue  # 名稱像 <電腦名稱>-<短碼> 的一律當別台的（裁定 18 #5）
+            if p.name == "客製化.md":
+                continue  # B-818：全庫一份（guard.CUSTOM_MD），不進這台的夾
             out.append((p, machine.pages_dir(vault, p.name)))
     if (v / "總目錄.md").is_file():
         out.append((v / "總目錄.md", machine.pages_dir(vault, "總目錄.md")))

@@ -299,6 +299,22 @@ def set_daily_done(vault, day):
     _set_text(vault, "daily_done", day)
 
 
+def daily_bg(vault):
+    """每天第一句背景算的「版本、排程」行（B-816）：算好還沒給的那幾行（list）；算過、沒有要給回 []；從來沒算過回 None。只讀。"""
+    machine = _machine(_load(vault))
+    value = machine.get("daily_bg") if machine else None
+    return [str(x) for x in value] if isinstance(value, list) else None
+
+
+def set_daily_bg(vault, lines):
+    p = _path(vault)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(p):
+        data = _load(vault)
+        _machine(data, create=True)["daily_bg"] = [str(x) for x in lines]
+        _save(vault, p, data)
+
+
 def machine_id(vault):
     """這台的流水檔代號（m- 加 8 碼 hex）：env.json 這台那一筆的 machine_id，沒有就產生寫回（多人共用 1）。"""
     got = _text_of(vault, "machine_id")

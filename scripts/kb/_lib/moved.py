@@ -172,6 +172,8 @@ def apply(vault, turn_id):
     if st["state"] in ("same", "first"):
         env.set_vault_path(vault, st["to"])
         return dict(out, changed=[])
+    if not machine.wanted(vault):  # B-816：搬離 Drive，本機那份抄回庫裡再丟（搬回 Drive 時才不會拿舊的蓋新的）
+        machine.leave_local(vault)
     changed = []
     sources_path = machine.at(vault, sources_lib.SOURCES_REL)
     with kio.FileLock(sources_path):

@@ -876,13 +876,21 @@ def drift(vault, data=None):
     return out
 
 
-def locate(vault, entry, data=None):
-    """這個實體的綜合卡現在在哪（相對路徑）：card_rel 在就是它，否則 drift 找到的；都沒有回 None。"""
+def locate(vault, entry, data=None, index=None):
+    """這個實體的綜合卡現在在哪（相對路徑）：card_rel 在就是它，否則 drift 找到的；都沒有回 None。
+    index：迴圈裡連查好幾個實體的呼叫端給一個 dict，綜合卡夾只掃第一次（B-816 第 8 點：映彤庫日程一條 render 掃 28 次、20 秒）；
+    呼叫端在迴圈中間寫了綜合卡就自己換一個新的。"""
     if (Path(vault) / card_rel(entry, vault)).is_file():
         return card_rel(entry, vault)
     if not entry.get("type"):
         return None
-    return (synthesis_files(vault).get(entry.get("id")) or [None])[0]
+    if index is None:
+        files = synthesis_files(vault)
+    else:
+        if "files" not in index:
+            index["files"] = synthesis_files(vault)
+        files = index["files"]
+    return (files.get(entry.get("id")) or [None])[0]
 
 
 def _files_under(folder, skip=None):

@@ -25,8 +25,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -97,8 +95,9 @@ def _get(url, timeout):
     """抓一個 https 網址回文字（UTF-8）；連不上、逾時、不是 https 都丟 OSError／ValueError。"""
     if not str(url).startswith("https://"):
         raise ValueError("只收 https 網址")
+    urllib = _urllib()
     req = urllib.request.Request(url, headers={"User-Agent": "wiki-with-willy"})
-    opener = urllib.request.build_opener(_HttpsOnlyRedirect())
+    opener = urllib.request.build_opener(_redirect_handler()())
     with opener.open(req, timeout=timeout) as r:
         return r.read(FETCH_MAX_BYTES).decode("utf-8")
 
@@ -109,8 +108,9 @@ def _download(url, dest, timeout):
     if not str(url).startswith("https://"):
         raise ValueError("只收 https 網址")
     deadline = time.monotonic() + timeout
+    urllib = _urllib()
     req = urllib.request.Request(url, headers={"User-Agent": "wiki-with-willy"})
-    opener = urllib.request.build_opener(_HttpsOnlyRedirect())
+    opener = urllib.request.build_opener(_redirect_handler()())
     got = 0
     with opener.open(req, timeout=timeout) as r, open(dest, "wb") as f:
         while True:
@@ -125,13 +125,36 @@ def _download(url, dest, timeout):
             f.write(chunk)
 
 
-class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
-    """轉址也只跟著 https（清單被轉到 http 的地方就當連不上）。"""
+def _urllib():
+    """urllib 用到才載入（B-816：開場與每句都 import 這支，連帶 http、ssl 約 0.03 秒）；測試照舊 patch upgrade.urllib.request。"""
+    import urllib.error
+    import urllib.request
+    return urllib
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not str(newurl).startswith("https://"):
-            raise urllib.error.URLError("只跟著 https 的轉址")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+_HANDLER = []
+
+
+def _redirect_handler():
+    """轉址也只跟著 https（清單被轉到 http 的地方就當連不上）；類別用到才建。"""
+    if not _HANDLER:
+        urllib = _urllib()
+
+        class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                if not str(newurl).startswith("https://"):
+                    raise urllib.error.URLError("只跟著 https 的轉址")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+        _HANDLER.append(_HttpsOnlyRedirect)
+    return _HANDLER[0]
+
+
+def __getattr__(name):  # PEP 562：upgrade.urllib、upgrade._HttpsOnlyRedirect 照舊拿得到
+    if name == "urllib":
+        return _urllib()
+    if name == "_HttpsOnlyRedirect":
+        return _redirect_handler()
+    raise AttributeError(name)
 
 
 def _call(argv, timeout, env=None, cwd=None):

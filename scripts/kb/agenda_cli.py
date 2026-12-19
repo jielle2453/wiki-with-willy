@@ -126,6 +126,12 @@ def add_arguments(sub):
     sc = subs.add_parser("scanned", help="這張卡的日期抽過了",
                          description="製卡者對這張卡抽完日期（沒抽到任何日期也要跑）：清冊記這張卡現在的指紋，卡重做前不再列待抽。")
     sc.add_argument("id", help="檔案卡編號（f-…）")
+    rs = subs.add_parser("rescan", help="這些卡的日期重抽一次",
+                         description="B-820：抽日期的規則加了（例如有效期限），已抽過的卡要補：拿掉這些卡「抽過了」的記號，"
+                                     "下一次日程批次（從現有的卡抽）重抽；已經在日程的同一條不會重複加。")
+    rs.add_argument("id", nargs="*", help="檔案卡編號（f-…）")
+    rs.add_argument("--name", action="append", default=[], help="原檔路徑含這個詞的都算，可以重複（例如 證書、執照、合約、保固）")
+    rs.add_argument("--all", action="store_true", help="全部的卡")
     ls = subs.add_parser("list", help="列出日程", description="預設列 open 的，照日期排；--all 含過去、完成、取消。")
     ls.add_argument("--all", action="store_true", help="全部列出（含過去、完成、取消，多人時也含別人的）")
     ls.add_argument("--from", dest="date_from", help="只列這天（YYYY-MM-DD）以後的")
@@ -445,6 +451,20 @@ def _scanned(vault, args, as_json, conversation, turn_id):
     journal_cli.record_program_or_warn(vault, f"日程抽過：{out['title']}", [{"path": inventory.INVENTORY_POSIX, "action": "modify"}],
                                        "agenda scanned", conversation)
     _out(as_json, [f"已記下：「{out['title']}」的日期抽過了"], out)
+    return 0
+
+
+def _rescan(vault, args, as_json, conversation, turn_id):
+    ids, words = set(args.id), [w for w in args.name if w]
+    if not (ids or words or args.all):
+        print("要給卡編號、--name <詞> 或 --all")
+        return 3
+    got = inventory.clear_agenda_fp(vault, lambda e: args.all or e.get("id") in ids
+                                    or any(w.casefold() in str(loc.get("uri") or "").casefold() for w in words for loc in e.get("locations") or []), turn_id)
+    if got:
+        journal_cli.record_program_or_warn(vault, f"日程重抽：{len(got)} 張卡", [{"path": inventory.INVENTORY_POSIX, "action": "modify"}],
+                                           "agenda rescan", conversation)
+    _out(as_json, [f"{len(got)} 張卡的日期會在下一次整理重抽" if got else "沒有要重抽的卡（沒抽過的本來就會抽）"], {"ids": got})
     return 0
 
 
@@ -841,7 +861,7 @@ def _export(vault, args, as_json):
 
 
 WRITERS = {"add": _add, "edit": _edit, "done": _status, "cancel": _status, "reopen": _status, "recheck": _recheck,
-           "scanned": _scanned, "check": _check, "comment": _comment, "uncomment": _uncomment, "ref": _ref,
+           "scanned": _scanned, "rescan": _rescan, "check": _check, "comment": _comment, "uncomment": _uncomment, "ref": _ref,
            "unref": _unref, "merge": _merge}
 
 

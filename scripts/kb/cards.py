@@ -89,7 +89,9 @@ def add_arguments(sub):
     bt = subs.add_parser("batch", help="拿一批的材料（只讀）", description="列這一批要做的項目與要讀的規則。")
     bt.add_argument("batch", help="批次編號（b-…）")
     bt.add_argument("--done", action="store_true", help="這批做完了：主對話自己做的（dispatch 回 self）；Codex：製卡者自己收尾")
-    bt.add_argument("--failed", action="append", default=[], help="跟 --done 一起：沒做成的一份「<編號>：<原因>」，可重複")
+    bt.add_argument("--failed", action="append", default=[], help="跟 --done 一起：沒做成的一份「<編號>：<原因>」，可重複；製卡助手回報的「- 編號：原因」幾行原樣貼也收")
+    cu = subs.add_parser("custom", help="客製化步驟跑完了", description="B-818：照 系統/客製化.md 做完整理後步驟，記下現在；下次 todo --json 的 custom.changed 從這裡算起。")
+    cu.add_argument("--done", action="store_true", required=True, help="跑完了")
     st = subs.add_parser("status", help="整理到哪了（只讀）", description="還在跑幾批、這次做好幾份、還剩幾份。")
     sp = subs.add_parser("stop", help="停整理", description="放掉這個對話的批次；有派製卡助手的回要停的助手。")
     wp = subs.add_parser("wip", help="製作中的檔（只讀）", description="新放、改過、她還沒說整理的檔與算在哪個實體下（D-525）。")
@@ -202,7 +204,11 @@ def _todo(vault, args, as_json):
     except OSError:
         pass
     if as_json:
-        print(json.dumps(data if args.full else _brief(data), ensure_ascii=False))
+        out = data if args.full else _brief(data)
+        extra = batches.custom(vault)
+        if extra is not None:
+            out = dict(out, custom=extra)  # B-818：整理後步驟，主對話自己做
+        print(json.dumps(out, ensure_ascii=False))
         return 0
     limit = args.limit if args.limit is not None else config.get(vault, "ingest_auto_max")
     print("\n".join(_todo_lines(vault, data, limit)))
@@ -797,6 +803,10 @@ def run(args):
     try:
         if command == "todo":
             return _todo(vault, args, as_json)
+        if command == "custom":
+            batches.custom_done(vault)
+            print("記下了：客製化步驟跑過")
+            return 0
         if command == "list":
             with card_index.once(vault):  # 只讀：卡只走一遍（#57）
                 return _list(vault, args, as_json)

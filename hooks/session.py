@@ -208,6 +208,15 @@ def _spawn_kb(vault, *argv):
     subprocess.Popen([sys.executable, str(paths.plugin_root() / "scripts" / "kb.py"), *argv], **kw)
 
 
+def _sync_local(vault):
+    """B-816：知識庫在 Drive 上，背景把本機那份跟庫裡對齊（第一次是抄進本機）。"""
+    try:
+        from kb._lib import machine
+        machine.spawn_sync(vault)
+    except BaseException as e:  # noqa: BLE001  沒開成下次再開
+        _log_vault(vault, e)
+
+
 def _finish_index(vault):
     """總目錄待重產（寫卡後沒重產成、這台第一次跑這版）：背景 kb cards index（#110 裁定 28、29）；平常只多一次 stat。
     這台的網頁還是別版：背景 kb web restart（裁定 29；沒開網頁只讀一個小檔）。"""
@@ -231,15 +240,16 @@ def main():
         payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         if not isinstance(payload, dict):
             payload = {}
-        from kb import guard
+        from kb._lib.vault_find import find_vault
 
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
     except BaseException as e:  # noqa: BLE001  stdin 壞掉、找知識庫出錯：只記 log，不輸出
         _log(e, payload)
         return
     if vault is None:
         return
     _finish_index(vault)
+    _sync_local(vault)
     try:  # 致命：kb 前綴行、讀 core.md 失敗才印「不改任何檔」那句（D-322 第 7 件）
         kb_line = line_kb(vault)
         core = read_core()
@@ -272,11 +282,11 @@ def _log_vault(vault, e):
 
 def _log(e, payload):
     try:
-        from kb import guard
+        from kb._lib.vault_find import find_vault
         from kb._lib import ledger
 
         payload = payload if isinstance(payload, dict) else {}
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
         ledger.log_error(vault, f"{type(e).__name__}: {str(e)[:200]}", source="session")
     except BaseException:  # noqa: BLE001
         pass

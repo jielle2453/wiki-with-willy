@@ -140,7 +140,7 @@ def linker(vault, ents=None, page=MD_POSIX):
         data = entities.load(vault) if ents is None else ents
     except ValueError:
         data = {"entities": []}
-    memo = {}
+    memo, index = {}, {}
 
     def link(name):
         if name in memo:
@@ -149,7 +149,7 @@ def linker(vault, ents=None, page=MD_POSIX):
         try:
             e = entities.find(data, name)[0]
             if e is not None and e.get("status") == "active" and e.get("type") and not entities.is_self(e):
-                where = entities.locate(vault, e, data)
+                where = entities.locate(vault, e, data, index)
                 if where:
                     to = paths.rel_link(page, where)
                     out = f"[[{to[:-3] if to.endswith('.md') else to}|{name}]]"

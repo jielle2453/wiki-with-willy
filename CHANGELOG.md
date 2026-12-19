@@ -4,6 +4,17 @@
 bump `plugin.json` 版號的那個 commit 要同時寫這裡，不事後補；事後補就會變成第二份會漂的清單。
 為什麼只寫 spec 或決策裡有的，查不到寫「待補」，不推測。
 
+## 0.64.0 — 2026-12-19
+- **給客戶的一句話**：知識庫在 Google 雲端硬碟上改日程快很多；整理完可以照你寫的「客製化」多做幾步；證書、執照、合約的到期日會自動進日程，到期前 60 天提醒。
+- 改了什麼：
+  - B-818 客戶自訂整理後步驟：`系統/客製化.md`（全庫一份，檔案工具可改、搬家不搬）；`cards todo --json` 多 `custom`（`changed`＝上次 `kb cards custom --done` 之後整理的卡）；`cards batch --done --failed` 收製卡助手回報原樣（B-819）。
+  - B-816 Drive 加速：日程 render、首頁的綜合卡位置一次只掃一遍（`entities.locate` 的 `index`）；每句的版本、排程檢查改背景算；hook 逾時放寬；`find_vault` 拆到 `_lib/vault_find.py`；鎖檔刪除重試。本機那份（`kb machine sync`）程式在，預設關（`WIKI_WITH_WILLY_LOCAL=1` 才開）。
+  - B-820 有效期限：agenda-scan 規則加「到期 --lead-days 60」；新指令 `kb agenda rescan <編號>…｜--name <詞>｜--all` 讓舊卡重抽日期。
+- 為什麼：試用庫（G 槽）日程加一條 22 秒；2026-12-19 實測 agenda add 15.3 → 2.45 秒、done 17.1 → 2.41 秒（中位，10 次）。客戶要整理完自動對照、到期提醒。本機那份曾在試用庫掉過工作日誌，量過再開。
+- commit：合併 d3a2f5e2（spec/客製整理規則、spec/Drive加速、spec/有效期限）＋本發行 commit。
+- spec：design/specs/2026-12-18-客製整理規則.md、design/specs/2026-12-18-Drive加速.md；B-820 見 design/backlog.md。
+- 關掉的 issue：無。
+
 ## 0.63.2 — 2026-12-18
 - **給客戶的一句話**：知識庫放在 Google 雲端硬碟、來源有設不讀的檔時，每句話不會再卡一兩秒。
 - 改了什麼：來源、來源裡的排除、知識庫裡的不讀夾，一律從有大小寫的路徑展開再轉小寫給比對（`sources._fold`）；0.63.1 的 `path` 也改從有大小寫的知識庫路徑展開。

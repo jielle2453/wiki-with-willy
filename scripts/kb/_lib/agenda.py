@@ -25,6 +25,7 @@ import copy
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import secrets
 import unicodedata
@@ -2589,8 +2590,32 @@ def _export_locked(vault, folder):
 
 
 def safe_export(vault):
-    """寫日程或實體的路徑放開鎖之後叫（T-1）：export 已吞錯，這層再保證呼叫端的行為與回傳不變。"""
+    """寫日程或實體的路徑放開鎖之後叫（T-1）：export 已吞錯，這層再保證呼叫端的行為與回傳不變。
+    0.64.1（B-816 續）：設了匯出夾就背景開 kb agenda export、不等（G 槽一次約 1～3 秒；匯出在自己的鎖裡讀最新內容，T-3 照舊）；
+    測試（WIKI_WITH_WILLY_NO_BACKGROUND）與開不了背景時就地跑。"""
     try:
+        if not config.get(vault, "agenda_export_dir").strip():
+            return
+        if not os.environ.get("WIKI_WITH_WILLY_NO_BACKGROUND") and _spawn_export(vault):
+            return
         export(vault)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _spawn_export(vault):
+    import subprocess
+    import sys
+    from kb._lib import paths
+    kw = {"cwd": str(vault), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+          "close_fds": True}
+    if os.name == "nt":
+        kw["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                               | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        kw["start_new_session"] = True
+    try:
+        subprocess.Popen([sys.executable, "-E", "-s", str(paths.plugin_root() / "scripts" / "kb.py"), "agenda", "export"], **kw)
+    except OSError:
+        return False
+    return True

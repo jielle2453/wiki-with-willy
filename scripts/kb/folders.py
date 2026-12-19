@@ -134,7 +134,7 @@ def _realcase(p):
 
 def _display(spec, base):
     """spec 展開（paths.resolve_spec，N8）後給人看：回 (路徑字串或 None, 存不存在)。"""
-    root = resolve_spec(spec, base) if spec else None
+    root = resolve_spec(spec, normalize(base, None, keep_case=True), True) if spec else None  # 磁碟大小寫：Drive 捷徑夾分大小寫（0.64.1）
     if root is None:
         return None, False
     return _realcase(root), os.path.exists(root)

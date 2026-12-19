@@ -61,6 +61,7 @@ WITHDRAWN_LINE = "這一版 {plugin} 撤回了，清單指回 {latest}；要退�
 WITHDRAWN_NO_SNAPSHOT = "這一版 {plugin} 撤回了，清單指回 {latest}；但升級前的快照已經不在，不能退回，請服務人員幫忙。"
 
 FINISH_LINE = "已換到 {version}：先跑 kb upgrade --finish 再做別的。"
+STALE_SESSION_LINE = "這個對話還在用舊版 {version}（新版已經裝好）：請客戶關掉這個對話、重開一個，才會用新版；先不要跑 --finish。"
 NEW_VERSION_LINE = "有新版 {version}：{note}；客戶說「升級」再帶他做，這行只講一次。"
 NEW_VERSION_LINE_NO_NOTE = "有新版 {version}；客戶說「升級」再帶他做，這行只講一次。"
 WITHDRAWN_OPENING = "這一版 {version} 撤回了；用起來有問題的話說「退回舊版」。"
@@ -571,6 +572,17 @@ def _same_path(a, b):
     def norm(p):
         return os.path.normcase(os.path.realpath(str(p)))
     return norm(a) == norm(b)
+
+
+def stale_session():
+    """這個對話跑的外掛夾已經不是安裝紀錄裡的那份（對話開著時升級了，hook 還綁在舊版夾，CLAUDE_PLUGIN_ROOT 開對話時定）。
+    不是從市集裝的、讀不到紀錄、紀錄裡沒有這個市集都回 False（不確定就照舊）。"""
+    root = Path(_plugin_root())
+    if root.parent.name != PLUGIN_NAME or root.parent.parent.parent.name != "cache":
+        return False
+    recs = (_read_installed() or {}).get(f"{PLUGIN_NAME}@{root.parent.parent.name}") or []
+    paths_ = [r["installPath"] for r in recs if isinstance(r, dict) and r.get("installPath")]
+    return bool(paths_) and not any(_same_path(p, root) for p in paths_)
 
 
 def plugin_identity(vault=None):
@@ -1301,6 +1313,8 @@ def opening(vault):
     pending_to = pending.get("to") if isinstance(pending.get("to"), str) and parse_version(pending.get("to")) else None
     if pending_to and kind(plugin, pending_to) not in ("minor", "major"):
         pending_to = None  # 只有比現在新的大升級才講「還沒換好」（本機檔被改過也不印怪字）
+    if finish_needed and stale_session():
+        return {"finish": False, "line": STALE_SESSION_LINE.format(version=plugin)}  # 0.64.0 映彤庫：舊對話說「已換到 0.63.1」
     if finish_needed:
         line = FINISH_LINE.format(version=plugin)
     elif pending_to and pending_to != plugin:

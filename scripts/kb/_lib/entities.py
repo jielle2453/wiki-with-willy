@@ -887,10 +887,50 @@ def locate(vault, entry, data=None, index=None):
     if index is None:
         files = synthesis_files(vault)
     else:
+        hit = _where_cached(vault, index, entry.get("id"))
+        if hit is not False:
+            return hit
         if "files" not in index:
             index["files"] = synthesis_files(vault)
+            _save_where(vault, index["files"])
         files = index["files"]
     return (files.get(entry.get("id")) or [None])[0]
+
+
+WHERE_POSIX = ".system/synthesis-where.json"  # 0.64.1：上次全掃找到的 {實體編號: 卡的相對路徑}，這台的夾；只當提示，用前 is_file
+
+
+def _where_cached(vault, index, eid):
+    """index 第一次用時讀上次全掃存的位置（G 槽省掉全掃：約 100 次開檔）。回卡的路徑；上次全掃沒找到回 None；
+    沒存過、記的檔不在了回 False（要全掃，掃完重存）。"""
+    if "where" not in index:
+        try:
+            got = read_json(machine.at(vault, WHERE_POSIX))
+        except (OSError, ValueError):
+            got = None
+        index["where"] = got if isinstance(got, dict) else None
+    if index["where"] is None or "files" in index:
+        return False
+    rel = index["where"].get(eid)
+    if rel is None:
+        return None
+    return rel if isinstance(rel, str) and (Path(vault) / rel).is_file() else False
+
+
+def _save_where(vault, files):
+    """locate 全掃完存；內容沒變不寫。"""
+    data = {k: v[0] for k, v in files.items() if v}
+    p = machine.at(vault, WHERE_POSIX)
+    try:
+        if read_json(p) == data:
+            return
+    except (OSError, ValueError):
+        pass
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(p, data)
+    except OSError:
+        pass
 
 
 def _files_under(folder, skip=None):

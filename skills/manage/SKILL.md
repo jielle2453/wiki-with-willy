@@ -47,6 +47,7 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/kb.py" <子命令> …
 - **搬、改名、刪、放哪**：`source-edit move|rename|trash|where`（`--to` 收 `where` 印的「別名/相對路徑」）；整個夾與刪先 `--check`。
 - **整個知識庫**：指令與說法照 `references/ops.md`；備份、清空間先 `--check`，還原先 `restore check`，升級先 `upgrade --check --json`；開場出現「已換到」先 `upgrade --finish`，出現「換了位置」跑 `moved`；換帳號 `output links`。
 - **讓 Duet（手機、網頁版 Claude）也能用這個庫**：`web mcp on`；不要了 `web mcp off`（立即不能讀寫）；看開了哪些 `web mcp status`。開放跟網頁的勾選無關；連接器第一次怎麼接照建置步驟「Duet 連接器」。
+- **自動整理**（「自動整理打開／關掉」「有沒有在自動整理」）：`auto-ingest on`／`off`／`status`，照它那句講；打開後電腦開著時每 30 分鐘（可說「改成每 1 小時」，10 分鐘～24 小時，跑 `auto-ingest on --minutes N`）有新檔就自己整理，要問她的留到下次對話（B-821）。
 - **被擋或拒絕**：照訊息裡的指令或做法接著做完，不跟客戶提；訊息說做不到的，照核心規則 R-12。
 
 ## 共通

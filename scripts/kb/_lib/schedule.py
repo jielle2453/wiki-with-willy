@@ -25,6 +25,9 @@ FOLDER = "wiki-with-willy"
 TASK_PREFIX = FOLDER + "\\變動比對-"
 WEB_PREFIX = FOLDER + "\\網頁-"  # 0.57 以前一個庫一個
 WEB_TASK = FOLDER + "\\網頁"  # 整台一個（#100 題一）
+AUTO_PREFIX = FOLDER + "\\自動整理-"  # 定時自動整理（B-821），一個庫一個
+AUTO_LIMIT = "PT3H"
+AUTO_DESCRIPTION = "wiki-with-willy 自動整理：每 {minutes} 分鐘看一次，有新檔或改過的檔就在背景整理"
 PENDING_KEY = "schedule_failed"
 PENDING_TEXT = "背景比對的排程設不起來（{reason}）；新放的檔要等 AI 當場比才看得到，請服務人員看一下"
 WEB_PENDING_KEY = "web_schedule_failed"
@@ -215,7 +218,7 @@ def _delete(name, timeout=None):
 
 def forget(name):
     """背景比對或網頁找不到庫（裁定 12、12a）：照排程帶來的 --task 刪掉自己。不是本 plugin 的名稱不刪；回 True 是刪了。"""
-    if not WINDOWS or not name or not (name.startswith((TASK_PREFIX, WEB_PREFIX)) or name == WEB_TASK):
+    if not WINDOWS or not name or not (name.startswith((TASK_PREFIX, WEB_PREFIX, AUTO_PREFIX)) or name == WEB_TASK):
         return False
     try:
         _delete(name)
@@ -294,6 +297,37 @@ def ensure(vault, root=None):
         from kb._lib import ledger
         ledger.log_error(vault, f"關「排程設不起來」出錯：{type(e).__name__}: {e}", source="schedule")
     return got
+
+
+def auto_task_name(vault):
+    return AUTO_PREFIX + task_name(vault).removeprefix(TASK_PREFIX)
+
+
+def ensure_auto(vault):
+    """定時自動整理的排程（B-821 第 5 點）：auto_ingest_minutes 大於 0 建或對齊，0 有就刪。回 created｜updated｜ok｜off｜
+    unsupported｜failed；failed 只記 hook-errors（開關的人當場看得到那句）。"""
+    if not WINDOWS:
+        return "unsupported"
+    try:
+        from kb._lib import config
+        minutes = config.get(vault, "auto_ingest_minutes")
+        name = auto_task_name(vault)
+        current = _query(name)
+        if minutes <= 0:
+            if current is not None:
+                _delete(name)
+            return "off"
+        exp = _exp(vault, minutes, name, ["auto-ingest", "run"], AUTO_LIMIT, AUTO_DESCRIPTION)
+        if current is not None and _same(current, exp):
+            return "ok"
+        _create(name, exp)
+        return "updated" if current is not None else "created"
+    except Skipped:
+        return "unsupported"
+    except Exception as e:  # noqa: BLE001
+        from kb._lib import ledger
+        ledger.log_error(vault, f"自動整理排程設不起來：{type(e).__name__}: {str(e)[:120]}", source="schedule")
+        return "failed"
 
 
 def _web_on():

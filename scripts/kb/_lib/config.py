@@ -17,7 +17,7 @@ USER_KEYS = (
     "versions_keep_turns", "backup_keep", "snapshots_keep", "home_timeline_days", "home_recent_max", "find_recent_days",
     "find_results_max", "card_parallel", "preference_max", "preference_max_chars", "ask_expire_days",
     "card_section_map_min_chars", "card_section_map_min_pages", "index_icons", "index_order", "background_scan_minutes",
-    "web_chat_keep_days", "card_helper",
+    "web_chat_keep_days", "card_helper", "auto_ingest_minutes",
 )
 # 只收幾個值的鍵：值 → 給客戶看的白話（kb config set 擋其他值；get 讀到別的值照型別不對記 log、用預設）
 CHOICES = {"card_helper": {"ask": "份數多時問", "always": "派製卡助手", "never": "我自己做"}}

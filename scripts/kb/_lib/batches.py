@@ -37,6 +37,7 @@ card_self_max 內 self，其他派製卡助手）。job 有沒有 self 一律看
 開場的份數（opening_counts）改用 waiting：跟 plan 的門檻與 announce、cards status 同一支（new、stale、unlinked、日程待抽，
 扣掉同一套排除），不再自己數 new＋stale。合成卡項目的目標檔已經在（被別的批次寫過）時，batch 給 existing_card（先 Read、紀事只增）。
 """
+import os
 import re
 import secrets
 from datetime import datetime, timedelta
@@ -706,9 +707,28 @@ def _settings(vault):
                                                "card_batch_expire_minutes", "card_batch_idle_minutes", "card_self_max")}
 
 
+UNATTENDED_ENV = "WILLY_UNATTENDED"  # 定時自動整理（B-821）跑 claude -p 時設 1：不問人、主對話自己做到收尾
+
+
+def unattended():
+    return os.environ.get(UNATTENDED_ENV) == "1"
+
+
+def busy_any(vault):
+    """任何對話有認領中的批次（定時自動整理這輪跳過，B-821 第 1 點第 2 步）；batches.json 讀不懂也當忙（不冒險）。"""
+    st = _settings(vault)
+    try:
+        data = load(vault)
+    except Unreadable:
+        return True
+    return bool(_claimed(data, _now(), st["card_batch_expire_minutes"], st["card_batch_idle_minutes"]))
+
+
 def helper_mode(vault):
     """誰做卡（#85，D-561），全程式只在這裡判斷：回 always｜never｜ask。建置還沒做完：build.json 的 helper on → always、
     off 或還沒答 → never，不看 card_helper；其他照 card_helper（讀不懂的 config.get 已記 log 回預設 always，D-563）。"""
+    if unattended():  # -p 結束就沒人收背景子代理的尾：一律主對話自己做（B-821 第 2 點）
+        return "never"
     from kb._lib import build
     try:
         b = build.load(vault)
@@ -784,12 +804,14 @@ def _record_failures(vault, data, job, parts_all, now):
         if b.get("job") != job["job"] or b.get("status") != "done":
             continue
         for key in b.get("items") or []:
-            if key in failed or (b["kind"], key) not in pending_now:
+            told = (b.get("failed") or {}).get(key)
+            waiting_still = (b["kind"], key) in pending_now
+            if key in failed or not (waiting_still or told):  # 回報沒做成、又已不在待做（記成有密碼等）也算沒做成（B-821）
                 continue
-            reason = (b.get("failed") or {}).get(key) or FAIL_TEXT[_is_self(job)]
+            reason = told or FAIL_TEXT[_is_self(job)]
             failed[key] = {"kind": b["kind"], "reason": reason}
             changed = True
-            if b["kind"] == "cards":
+            if b["kind"] == "cards" and waiting_still:
                 by_id = by_id if by_id is not None else _by_id(vault)
                 _cross_job(vault, data, job, key, reason, by_id.get(key))
     return changed
@@ -1223,8 +1245,10 @@ def _done_count(data, job, out):
     if job is None:
         return 0
     pending_keys = {key_of(b, i) for b in CARD_BUCKETS for i in out.get(b) or []}
-    items = {k for b in data["batches"] if b.get("job") == job["job"] and b.get("kind") == "cards" for k in b["items"]}
-    return len(items - pending_keys)
+    mine = [b for b in data["batches"] if b.get("job") == job["job"] and b.get("kind") == "cards"]
+    items = {k for b in mine for k in b["items"]}
+    told = {k for b in mine for k in b.get("failed") or {}} | set(job.get("failed") or {})  # 回報沒做成的不算做好（B-821）
+    return len(items - pending_keys - told)
 
 
 def status(vault, session_id):

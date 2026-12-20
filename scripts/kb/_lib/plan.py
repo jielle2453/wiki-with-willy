@@ -142,6 +142,8 @@ def build(out, vault, config, tell_all=True):
     也不帶 announce。"""
     state = _session_state(vault)
     full = _plan(out, vault, state)
+    if batches.unattended() and tell_all:
+        return _unattended(full)
     asks = _asks(out, vault, config, full, state)
     batch = bool(asks) and asks[0]["id"] == "batch"
     steps = [s for s in full if s["step"] in ("sync",) + PURGE_STEPS] if batch else full  # 清殘留批次時也留（疑義第 8 條）
@@ -152,6 +154,21 @@ def build(out, vault, config, tell_all=True):
     waiting = _waiting(out, vault)
     announce = _announce(waiting, vault, config, out) if waiting and not batch and state != "paused" else None
     return {"plan": steps, "asks": _number(asks), "tell": _tell(out, vault), "announce": announce, "set_aside": hidden}
+
+
+UNATTENDED_STEPS = ("sync", "dispatch")
+UNATTENDED_SKIP = {NAMES: "新名字要人判斷", UNLOCK_STEP: "有密碼", "cards": "線上文件或密碼檔要人在", "resume": "對話裡說過停",
+                   "purge": "清排除夾等有人在", "purge_synthesis": "清排除夾等有人在"}
+
+
+def _unattended(full):
+    """定時自動整理（B-821 第 2 點）：只做 sync、dispatch；要問人的留給下次有人的對話（那時 cards todo 會再算出來），
+    不問、不 announce；skipped 給 log：[{"step","n","why"}]。"""
+    keep = [s for s in full if s["step"] in UNATTENDED_STEPS]
+    skipped = [{"step": s["step"], "n": s["n"], "why": UNATTENDED_SKIP.get(s["step"], "要人在")}
+               for s in full if s["step"] not in UNATTENDED_STEPS]
+    return {"plan": keep, "asks": [], "tell": [], "announce": None, "set_aside": [], "unattended": True,
+            "skipped": skipped}
 
 
 def _waiting(out, vault):

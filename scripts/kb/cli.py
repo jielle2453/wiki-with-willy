@@ -8,6 +8,7 @@
 網頁小伺服器替她按的動作帶，比照 obsidian；值只收 turn.VIA_SOURCES 的（obsidian、web），其他 exit 3。
 """
 import argparse
+import contextlib
 import importlib
 import os
 import sys
@@ -196,8 +197,11 @@ def main(argv=None):
             _touch(vault, args.agent)
     module_name, _doc = COMMANDS[args.command]
     module = importlib.import_module(module_name)
+    from kb._lib import profile, web_read
+    scope = profile.call_scope() if web_read.in_process(raw) else contextlib.nullcontext()  # #112 第 2 點：只讀才記 stat
     try:
-        return module.run(args)
+        with scope:
+            return module.run(args)
     except Exception as e:  # noqa: BLE001
         line = newer_format_line(e)
         if line is None:

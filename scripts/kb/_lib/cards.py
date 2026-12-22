@@ -158,6 +158,17 @@ def card_dir(entry):
 
 
 def open_link(path):
+    from kb._lib import memo
+    m = memo.table("link")  # home._one_read 裡：這條執行緒同一份只算一次（#112 裁定 5 (b)）
+    if m is None:
+        return _open_link(path)
+    k = str(path)
+    if k not in m:
+        m[k] = _open_link(path)
+    return m[k]
+
+
+def _open_link(path):
     """主位置絕對路徑 → file: 加 pathname2url。存在的先 realpath 取磁碟大小寫（實作疑義裁定 5），不存在照原樣。"""
     p = str(path)
     if os.path.exists(p):
@@ -322,8 +333,17 @@ def _read(vault, rel):
 def _scan_groups(vault, deadline=None):
     """回 (groups, broken)，格式見 _scan_groups_files。先走卡片索引（#57，D-345：只重讀變了的卡）；索引這次不能用就逐卡讀。"""
     from kb._lib import card_index
+    memo = card_index.once_memo()  # 在 card_index.once 裡：這條執行緒同一份只算一次（#112 G1）
+    if memo is not None and str(vault) in memo:
+        found, broken = memo[str(vault)]
+        return {c: list(rows) for c, rows in found.items()}, list(broken)
     got = card_index.groups(vault, deadline)
-    return got if got is not None else _scan_groups_files(vault, deadline)
+    got = got if got is not None else _scan_groups_files(vault, deadline)
+    if memo is not None:
+        memo[str(vault)] = got
+        found, broken = got
+        return {c: list(rows) for c, rows in found.items()}, list(broken)
+    return got
 
 
 def _scan_groups_files(vault, deadline=None):

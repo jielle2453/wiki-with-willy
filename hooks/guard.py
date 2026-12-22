@@ -242,6 +242,7 @@ def kb_args(command, tool):
     pre = cmdparse.cd_prefix(command, tool)
     if pre is not None:
         command = command[pre[0]:]  # #83：cd <夾> && kb 呼叫，看 kb 那段
+    command = command[cmdparse.env_prefix(command, tool):]  # #113 裁定 8：編碼前綴
     m = cmdparse._PYTHON.match(command)
     if m is None:
         return None
@@ -471,11 +472,14 @@ def with_flags(tool_input, *pairs, tool=None):
         return None
     pre = cmdparse.cd_prefix(command, tool)
     head = command[:pre[0]] if pre is not None else ""
+    head += command[len(head):][:cmdparse.env_prefix(command[len(head):], tool)]  # #113 裁定 8：編碼前綴逐字不動
     command = command[len(head):]
     m = cmdparse._PYTHON.match(command)
     values = [shellarg.shell_arg(v) for _f, v in pairs]
     if m is None or any(v is None for v in values):
         return None
+    if not cmdparse._interpreter_ok(m.group(1).strip("\"'")):
+        return None  # 第一個字不是直譯器（認不出的前綴）：不插，免得插到 python 後面（裁定 8；跟放行判斷同一套）
     at = m.end(2)
     extra = "".join(f" {f} {v}" for (f, _v), v in zip(pairs, values))
     return dict(tool_input, command=f"{head}{command[:at]}{extra}{command[at:]}")

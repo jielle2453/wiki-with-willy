@@ -20,11 +20,13 @@ md 不顯示 dir，型別表的列序就是編號順序。
 #65 拿掉記帳：不再有第九節數字欄、第十節記帳、第五節的平常在哪。讀舊檔照略過（舊 JSON 的 fields、money、about 的 place 讀進來丟掉；
 舊 md 的九、十節與平常在哪欄讀回來不報錯、不套用），寫回時不寫；從磁碟上拿掉走 _lib/migrate 那列。節的編號不重排（九、十是最後兩節，沒有後面的）。
 """
+import contextlib
 import copy
 import hashlib
 import os
 import re
 import stat as stat_lib
+import threading
 import unicodedata
 from datetime import date, datetime
 from pathlib import Path
@@ -201,7 +203,78 @@ def stored_schema(vault):
     return version if isinstance(version, int) else None
 
 
+_LOADED = {}  # {profile.json 路徑: (檔的樣子, 讀好的內容)}：同一行程內檔沒變就不重讀（#112 D-598）；load 回複本
+_scope = threading.local()  # call_scope 裡這條執行緒 stat 過的 {路徑: 檔的樣子}
+
+
+@contextlib.contextmanager
+def call_scope():
+    """同一次 kb 呼叫內 profile.json 只 stat 一次（#112 第 2 點，cli.main 對只讀子命令開）。巢狀沿用外層的。"""
+    prev = getattr(_scope, "stats", None)
+    _scope.stats = {} if prev is None else prev
+    try:
+        yield
+    finally:
+        _scope.stats = prev
+
+
+def _stream_sig(vault, kind):
+    """多人庫：流水檔的樣子，去掉鏡像與記號兩項（讀的時候會重寫它們；跟 streams.read_doc 判斷內容變了沒同一依據，裁定 4）。"""
+    from kb._lib import streams
+    return streams.memo_sig(vault, kind)[:-2]
+
+
+def _file_stamp(p):
+    """快取鍵（裁定 4）：profile.json 搬去流水檔（多人庫）就用流水檔的樣子，不然用它自己的 (mtime_ns, size, ino)；
+    沒檔回 None（不快取）。call_scope 裡同一條執行緒只算一次。"""
+    from kb._lib import streams
+    memo = getattr(_scope, "stats", None)
+    k = str(p)
+    if memo is not None and k in memo:
+        return memo[k]
+    v = streams.virtual_kind(p)
+    if v is not None and streams.exists(*v):
+        got = ("streams",) + _stream_sig(*v)
+    else:
+        try:
+            st = os.stat(p)
+            got = (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+        except OSError:
+            got = None
+    if memo is not None:
+        memo[k] = got
+    return got
+
+
+def _forget(vault):
+    """這個行程自己寫了 profile.json：快取與這次呼叫記的 stat 都丟掉。"""
+    k = str(_path(vault))
+    _LOADED.pop(k, None)
+    memo = getattr(_scope, "stats", None)
+    if memo is not None:
+        memo.pop(k, None)
+
+
+def _shared(vault):
+    """快取裡的那份（不複製，呼叫的人只讀）；沒檔回 None；壞檔丟 ValueError（不快取錯誤）。"""
+    p = _path(vault)
+    stamp = _file_stamp(p)
+    if stamp is None:
+        return _load_file(vault)
+    hit = _LOADED.get(str(p))
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    data = _load_file(vault)
+    _LOADED[str(p)] = (stamp, data)
+    return data
+
+
 def load(vault):
+    """回 profile.json 讀好的內容（複本，改了不影響下次）；照檔的 (mtime_ns, size) 快取（D-598）。格式與例外見 _load_file。"""
+    return copy.deepcopy(_shared(vault))
+
+
+def _load_file(vault):
     """沒檔回 None；壞 JSON、不是物件、清單缺一、清單裡有非物件、版本比這版新丟 ValueError。
     schema 1 在記憶體遷移（不寫檔）：第四節照每個型別的大類補預設（來源推測、日期今天），第五節空；
     schema 1、2 都補第六節空的偏好，schema 1～3 補第七節空的範本，schema 1～4 補第八節空的標籤，寫的時候寫現在的版本；
@@ -1016,26 +1089,12 @@ def dir_type(data, folder):
     return next((t["name"] for t in (data or {}).get("types") or [] if _key(_dir_of(t)) == k), None)
 
 
-_TYPES_CACHE = {}
-
-
 def _types_cached(vault):
-    """card_rel 這類一次叫很多遍的：profile.json 的型別表，照檔的 stat 快取（檔換了就重讀）；沒檔、壞檔回 []。"""
-    p = _path(vault)
+    """card_rel 這類一次叫很多遍的：profile.json 的型別表，跟 load 同一份快取（#112，不複製，呼叫的人只讀）；沒檔、壞檔回 []。"""
     try:
-        st = os.stat(p)
-    except OSError:
-        return []
-    stamp = (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
-    hit = _TYPES_CACHE.get(str(p))
-    if hit is not None and hit[0] == stamp:
-        return hit[1]
-    try:
-        types = (load(vault) or {}).get("types") or []
+        return (_shared(vault) or {}).get("types") or []
     except (ValueError, OSError):
-        types = []
-    _TYPES_CACHE[str(p)] = (stamp, types)
-    return types
+        return []
 
 
 def folder_of(vault, type_name):
@@ -1414,6 +1473,7 @@ def write_locked(vault, data, turn_id):
     data = copy.deepcopy(data)
     data["md_sha256"] = sha256_text(render(vault, data))
     write_json_atomic(_path(vault), data)
+    _forget(vault)
     return data
 
 

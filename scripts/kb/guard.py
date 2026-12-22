@@ -3705,15 +3705,19 @@ def secret_action(command, tool, vault, cwd=None):
     #50：後面接 # 註解時殼不會把註解傳給 kb：每個可能的註解開頭都截掉再認一次，任何一種是密碼動作就問。
     PowerShell 下整句拆不過（_PARSE_FAIL）先不下結論：截掉註解後有一種是密碼動作就用那句理由；有一種拆得過又不是，放行
     （拆不過是因為帶了註解）；全都拆不過才照 ASK_UNKNOWN 問。"""
-    parse_fail = clean = False
+    parse_fail = clean = unknown = False
     for cut in [None] + cmdparse.comment_cuts(command, tool):
         ask = _secret_action_one(command if cut is None else command[:cut].rstrip(), tool, vault, cwd)
         if ask is _PARSE_FAIL:
             parse_fail = True
+        elif ask == ASK_UNKNOWN:
+            unknown = True  # 先看別的截法有沒有具體的密碼動作好講理由（註解裡的引號整句拆不過，#113 裁定 6）；最後照樣問
         elif ask is not None:
             return ask
         else:
             clean = True
+    if unknown:
+        return ASK_UNKNOWN
     return ASK_UNKNOWN if parse_fail and not clean else None
 
 
@@ -3857,6 +3861,32 @@ def secret_in(command, tool, vault, cwd, root):
     return ASK_UNKNOWN if unknown else None
 
 
+# D-601（#113）：kb 呼叫後面只接這些「只讀前一段輸出」的過濾，照單獨的 kb 呼叫判斷。只認 ASCII 空白與半形數字；
+# head／tail 只在 Bash、Select-Object（select）只在 PowerShell；不知道是哪個殼不認。sort、wc、grep 類不收（D-601 放棄）
+_N = r"[0-9]+"
+KB_FILTERS = {
+    "Bash": rf"(?:head|tail)(?:[ \t]+(?:-n[ \t]*{_N}|-c[ \t]*{_N}|-{_N}))?",
+    "PowerShell": rf"(?i:(?:select-object|select)[ \t]+-(?:first|last)[ \t]+{_N})",
+}
+_KB_FILTER_TAIL = {tool: re.compile(rf"(?:[ \t]+2>&1)?((?:[ \t]*\|[ \t]*{f})+)[ \t]*\Z") for tool, f in KB_FILTERS.items()}
+
+
+def kb_filter_call(command, tool):
+    """D-601：整句是「kb 段（可接一個 2>&1）＋一或多段白名單過濾」時回 kb 段，否則 None。kb 段是不是本外掛的單一呼叫由呼叫端判。"""
+    pat = _KB_FILTER_TAIL.get(tool)
+    if pat is None or "|" not in command or cmdparse.KB_SCRIPT.rsplit("/", 1)[-1] not in command.casefold():
+        return None  # 先便宜地篩掉，不對每句指令跑正規式（長空白會回溯）
+    if tool == "PowerShell" and "--%" in command:
+        return None  # --% 之後 PowerShell 不解析，2>&1 會變成傳給 kb 的字
+    m = pat.search(command)
+    if m is None:
+        return None
+    head = command[:m.start()].rstrip(" \t")
+    if "\n" in head or "\r" in head:
+        return None  # kb 段有換行不認（裁定 6：註解能藏換行）
+    return head or None
+
+
 def _vault_key(vault):
     return None if vault is None else normalize(str(vault), None)
 
@@ -3910,8 +3940,15 @@ def _decide(payload):
                 and cmdparse.KB_SCRIPT.rsplit("/", 1)[-1] in command.casefold()):
             # PowerShell 把彎引號當引號：任何子命令的文字參數都拆得開、能夾帶別的陳述式，直接擋；Bash 裡是普通字，照常認（第四輪）
             return Decision("deny", "", "curly_quote", CURLY_REASON, [_row(tool, "deny", "", "curly_quote", command)], vault)
-        single = cmdparse.is_single_plugin_call(command, root, cwd, tool)
-        call, call_cwd, call_vault = command, cwd, vault
+        body = command[cmdparse.env_prefix(command, tool):]  # 裁定 8：認得的編碼前綴拿掉，照單獨的 kb 呼叫判
+        single = cmdparse.is_single_plugin_call(body, root, cwd, tool)
+        call, call_cwd, call_vault = body, cwd, vault
+        if not single and not payload.get("agent_id"):
+            # D-601：kb 接白名單過濾，照那段 kb 呼叫判（密碼動作照 secret_action 問）。子代理照舊：hook 的 AGENT_ALLOW
+            # 檢查拿整句拆參數，| head 會被當成名稱（entity render 不帶名稱的擋就失效）
+            kb_part = kb_filter_call(body, tool)
+            if kb_part is not None and cmdparse.is_single_plugin_call(kb_part, root, cwd, tool):
+                single, call = True, kb_part
         if not single:
             pre = cd_kb_call(command, tool, cwd, root, vault, sources)
             other = pre is not None and _vault_key(find_vault(pre[1])) != _vault_key(vault)

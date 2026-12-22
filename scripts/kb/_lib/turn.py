@@ -199,7 +199,11 @@ def current(vault, session_id=None):
     """有 --turn（OVERRIDE）回那個回合；有 sid（沒給取 --session 的 SESSION）讀 turns/<sid>.json，檔不在就開這個 session 的
     新回合，不讀 current.json（別的對話可能剛開口，D-506）；沒有 sid 讀 current.json，都沒有就開一個（hook 沒跑到也要有回合）。
     current.json 是對話回合、但已不在對話裡（in_conversation 為假：答完了、也沒有背景整理）→ 對話外跑的，開終端機回合
-    （尾 0000）不掛回那句（D-502）；還在回答中照舊沿用（D-085）。"""
+    （尾 0000）不掛回那句（D-502）；還在回答中照舊沿用（D-085）。
+    home._one_read 裡（只讀、不用 tell）不開回合，回現況或空的（#112 裁定 5 (b)）。"""
+    from kb._lib import memo
+    if memo.table("no_new_turn") is not None:
+        return now(vault) or {"turn": "", "session_id": "", "started": ""}
     if OVERRIDE:
         data = turn_data(vault, OVERRIDE)
         if data is None:

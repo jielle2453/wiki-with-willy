@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -20,7 +21,32 @@ BOM = chr(0xFEFF)
 LOCK_TIMEOUT = 3  # 另一個程式在寫時最多等幾秒，等不到這次逐卡讀、不寫索引
 RECENT_NS = 2 * 10 ** 9  # 剛改不到 2 秒就被記進索引的，下次一定重讀（NTFS 計時器粒度、FAT/exFAT 2 秒精度）
 _logged = False  # 同一個指令（行程）只記一行 hook-errors.log
-_fresh = {}  # {知識庫: True}：這個行程裡 groups 剛用索引算過（body_hits 只在這之後用）
+_local = threading.local()  # 每條執行緒各自一份（網頁只讀同時跑，#112 G1、G2）：fresh、once 的 memo
+
+
+class _PerThread:
+    """用起來像 dict（get、[]=、clear），內容每條執行緒各自一份。"""
+    def _d(self):
+        if getattr(_local, "fresh", None) is None:
+            _local.fresh = {}
+        return _local.fresh
+
+    def get(self, key, default=None):
+        return self._d().get(key, default)
+
+    def __setitem__(self, key, value):
+        self._d()[key] = value
+
+    def clear(self):
+        self._d().clear()
+
+
+_fresh = _PerThread()  # {知識庫: True}：這條執行緒裡 groups 剛用索引算過（body_hits 只在這之後用）
+
+
+def once_memo():
+    """在 once 裡回這條執行緒的 memo（cards._scan_groups 用）；不在裡面回 None。"""
+    return getattr(_local, "memo", None)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
@@ -337,20 +363,11 @@ def body_hits(vault, keys):
 
 @contextlib.contextmanager
 def once(vault):
-    """在裡面，cards._scan_groups 第一次照常算、之後回同一份結果，不再走目錄。只給只讀的指令用（中間什麼都不會變）；離開時還原。"""
-    from kb._lib import cards
-    real = cards._scan_groups
-    memo = {}
-
-    def cached(v, deadline=None):
-        k = str(v)
-        if k not in memo:
-            memo[k] = real(v, deadline)
-        found, broken = memo[k]
-        return {c: list(rows) for c, rows in found.items()}, list(broken)
-
-    cards._scan_groups = cached
+    """在裡面，這條執行緒的 cards._scan_groups 第一次照常算、之後回同一份結果，不再走目錄。只給只讀的指令用（中間什麼都不會變）。
+    memo 放這條執行緒自己的（#112 G1：原本換掉模組的函式，網頁兩條交錯會把快取版永久裝回去）；離開時還原。"""
+    prev = getattr(_local, "memo", None)
+    _local.memo = {} if prev is None else prev
     try:
         yield
     finally:
-        cards._scan_groups = real
+        _local.memo = prev

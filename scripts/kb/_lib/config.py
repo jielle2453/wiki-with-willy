@@ -37,13 +37,26 @@ def defaults():
         key = (str(path), st.st_mtime_ns, st.st_size)
     except OSError:
         return read_json(path, default={}) or {}
-    if key not in _DEFAULTS:
+    got = _DEFAULTS.get(key)
+    if got is None:  # 先放區域變數再回：網頁同時跑時別條可能在中間清掉（#112 G3）
+        got = read_json(path, default={}) or {}
         _DEFAULTS.clear()
-        _DEFAULTS[key] = read_json(path, default={}) or {}
-    return _DEFAULTS[key]
+        _DEFAULTS[key] = got
+    return got
 
 
 def get(vault, key):
+    from kb._lib import memo
+    m = memo.table("get")  # home._one_read 裡：這條執行緒同一份只算一次（#112 裁定 5 (b)）
+    if m is None:
+        return _get(vault, key)
+    k = (str(vault), key)
+    if k not in m:
+        m[k] = _get(vault, key)
+    return m[k]
+
+
+def _get(vault, key):
     base = defaults()
     if key not in base or key.startswith("_why_"):
         raise KeyError(key)

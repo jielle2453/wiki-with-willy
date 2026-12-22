@@ -1149,12 +1149,17 @@ _BARE_INTERP = {"python", "python3", "py", "python.exe", "python3.exe", "py.exe"
 _ESCAPE = re.compile(r"\\(?=[^\x00-\x7f]| )")
 
 
+_BASH_WORD_START = set(" \t\n;&|()<>")  # 這些之後是新的字，字首的 # 是註解
+
+
 def outside_quotes(cmd, powershell=False):
     """去掉引號裡的內容（引號裡的 > ; | 都只是文字）。引號沒有成對時回 None。
     Bash：引號外與雙引號裡 \\ 跳脫下一個字（\\" 與 \\' 不是引號邊界，N-a）；單引號裡沒有跳脫，\\ 是普通字（測試 28 F2-1）；$'…' 裡 \\ 跳脫。
+    Bash：引號外、${…} 外字首的 # 到行尾是註解，拿掉（換行留著），註解裡的引號不算（#113 裁定 6）。
     PowerShell：\\ 一律是普通字，跳脫是反引號（引號外與雙引號裡）；單引號裡的 '' 照關了再開算。"""
     esc = "`" if powershell else "\\"
     out, quote, i, n = [], None, 0, len(cmd)
+    brace = 0  # Bash ${…} 的深度：裡面沒有註解（review 2 高 1）
     while i < n:
         ch = cmd[i]
         if quote:
@@ -1166,6 +1171,18 @@ def outside_quotes(cmd, powershell=False):
         elif ch == esc and i + 1 < n:
             out.append(cmd[i:i + 2])
             i += 2
+            continue
+        elif not powershell and cmd.startswith("${", i):
+            brace += 1
+            out.append("${")
+            i += 2
+            continue
+        elif not powershell and ch == "}" and brace:
+            brace -= 1
+            out.append(ch)
+        elif not powershell and ch == "#" and not brace and (i == 0 or cmd[i - 1] in _BASH_WORD_START):
+            j = cmd.find("\n", i)  # Bash 註解（字首的 #）到行尾，裡面的引號不算；換行留著（#113 裁定 6）
+            i = n if j < 0 else j
             continue
         elif not powershell and cmd.startswith("$'", i):
             quote = "$'"
@@ -1835,6 +1852,8 @@ def is_single_plugin_call(command, plugin_root, cwd=None, tool=None):
             return False
         if not powershell and "$'" in command:
             return False  # $'…' 的跳脫規則不同，kb 呼叫用不到
+        if powershell and ("--%" in command or ("#" in bare and ("\n" in command or "\r" in command))):
+            return False  # PowerShell 註解裡的引號能藏換行（#113 裁定 7，保守：不寫註解解析）；--% 之後不解析
     m = _PYTHON.match(command)
     if not m:
         return False
@@ -1875,3 +1894,15 @@ def cd_prefix(command, tool=None):
     if quoted and raw[0] == '"' and tool != "PowerShell" and "\\" in target and re.search(r'\\[\\"$`]', target):
         return None
     return m.end(), target
+
+
+_ENV_PREFIX = re.compile(r"[ \t]*(?:(?:PYTHONIOENCODING|PYTHONUTF8)=[A-Za-z0-9_-]+[ \t]+){1,2}(?=\S)")
+
+
+def env_prefix(command, tool=None):
+    """#113 裁定 8：Bash 的「PYTHONIOENCODING=值／PYTHONUTF8=值 」前綴（一或兩個，值只有英數字 - _）的長度，其餘回 0。
+    其餘那段是不是單一 kb 呼叫由呼叫端判；PowerShell、不知道哪個殼不認。"""
+    if tool != "Bash":
+        return 0
+    m = _ENV_PREFIX.match(command or "")
+    return m.end() if m else 0

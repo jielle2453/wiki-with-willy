@@ -663,6 +663,12 @@ def _kill(pid):
     os.kill(pid, signal.SIGTERM)
 
 
+def _no_schedule():
+    """這台不准動排程（測試環境）：停了網頁沒人重開；測試換掉它。"""
+    from kb._lib import schedule
+    return bool(os.environ.get(schedule.NO_SCHEDULE_ENV))
+
+
 def restart_old(vault, wait=RESTART_WAIT):
     """kb upgrade --finish 收尾（#110 裁定 25）：網頁開著、這台在回的是別版的 willy 伺服器 → 停掉，排程改指新版並立刻跑；
     回 True＝重開了，沒在跑、已是這版、關著回 False。舊版自己交棒要等空閒，等不到時會照舊位置寫檔，所以這裡直接換。"""
@@ -674,6 +680,9 @@ def restart_old(vault, wait=RESTART_WAIT):
     got = probe(sw["port"])
     if not (got and got.get("app") == APP and got.get("machine") is True and isinstance(got.get("pid"), int)) \
             or got.get("version") == _version():
+        return False
+    if _no_schedule():  # 排程建不起來，停了就沒人重開（#112 裁定 5 (d)）
+        _log(vault, f"升級後看到別版網頁（{got.get('version')}）在跑；設了 {schedule.NO_SCHEDULE_ENV}、沒排程能重開，沒停它")
         return False
     try:
         _kill(got["pid"])

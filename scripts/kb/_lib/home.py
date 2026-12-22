@@ -440,44 +440,12 @@ def _build(vault, opened, today, hour, lo=None, hi=None):
 def _one_read():
     """這次呼叫的讀取只做一遍：cards.todo 一路下去把同樣的東西讀了又讀（卡 _scan_groups 十幾次、config.get 上千次各讀一次檔、
     entities.mounts 七次、cards.open_link 每份原檔一次 realpath），1000 張卡的庫要好幾秒。kb home 是只讀的一次呼叫，
-    中間什麼都不會變，所以第一次的結果直接重用（turn.current 換成不開新回合的）；離開時一律還原，不影響同一個行程裡別的呼叫（測試會連著跑很多次）。"""
-    saved = (cards._scan_groups, cards.open_link, config.get, entities.mounts, turn.current)
-    scan, link, get, mounts, _current = saved
-    memo = {"scan": {}, "link": {}, "get": {}, "mounts": {}}
-
-    def cached_scan(vault, deadline=None):
-        key = str(vault)
-        if key not in memo["scan"]:
-            memo["scan"][key] = scan(vault, deadline)
-        groups, broken = memo["scan"][key]
-        return {k: list(v) for k, v in groups.items()}, list(broken)
-
-    def cached_link(path):
-        key = str(path)
-        if key not in memo["link"]:
-            memo["link"][key] = link(path)
-        return memo["link"][key]
-
-    def cached_get(vault, key):
-        k = (str(vault), key)
-        if k not in memo["get"]:
-            memo["get"][k] = get(vault, key)
-        return memo["get"][k]
-
-    def cached_mounts(vault, data=None, mentions=False):
-        key = (str(vault), bool(mentions))
-        if key not in memo["mounts"]:
-            memo["mounts"][key] = mounts(vault, data, mentions)
-        return copy.deepcopy(memo["mounts"][key])
-    def no_new_turn(vault, session_id=None):
-        """plan 算 tell（這一回合做了什麼）時叫 turn.current，那會開回合；kb home 只讀、不用 tell，給一個空的現況。"""
-        return turn.now(vault) or {"turn": "", "session_id": "", "started": ""}
-    cards._scan_groups, cards.open_link, config.get, entities.mounts, turn.current = (
-        cached_scan, cached_link, cached_get, cached_mounts, no_new_turn)
-    try:
+    中間什麼都不會變，所以第一次的結果直接重用（turn.current 不開新回合）。快取放這條執行緒自己的（memo.scope、card_index.once），
+    不換模組的函式（#112 裁定 5 (b)：網頁純讀同時跑，別條不會用到這裡的快照）。"""
+    from kb._lib import card_index, memo
+    with memo.scope(), card_index.once(None):
+        memo.table("no_new_turn")
         yield
-    finally:
-        cards._scan_groups, cards.open_link, config.get, entities.mounts, turn.current = saved
 
 
 def _asks(vault):

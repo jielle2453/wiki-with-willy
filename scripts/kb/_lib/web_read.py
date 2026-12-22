@@ -12,10 +12,16 @@ from pathlib import Path
 CACHE_MAX = 64  # 每次超過就整個清掉（換檢視、多庫各幾份，夠用）
 CACHE_SECONDS = 30  # 庫外的東西（原檔在不在、這台的設定）指紋看不到：放多久就重跑
 WAIT = 30  # 排在別的只讀後面最多等幾秒，等不到丟 web_pages.Busy（503）
+READ_MAX = 4  # 同時最多跑幾個只讀（#112 D-599）
+# 純讀（不寫任何檔，可以跟別的同時跑）：照 #112 盤點表；沒列的一律當「會寫檔的只讀」，互相排隊（裁定 2）。
+# home 會經 asks_cli._collect → cards.todo → turn.current 開回合寫 current.json（盤點表 W1），所以不在這裡。
+PURE = (("pending", "list"), ("agenda", "list"), ("cards", "list"), ("entity", "list"), ("entity", "panel"))  # lookup 只有 --id 算（is_pure；裁定 5 (c)）
+IN_PROCESS = PURE + (("home",), ("lookup",))  # 網頁在伺服器裡跑的只讀；cli.main 對這些開 profile.call_scope
 SKIP_REL = {".git", ".obsidian", ".trash", ".system/journal", ".system/versions", ".system/turns", ".system/guard-status"}
 SKIP_FILES = {".system/ledger.tsv", ".system/hook-errors.log"}  # kb 自己每次都寫的紀錄：不算知識庫變了
 
-_run_lock = threading.Lock()  # kb 的模組有全域狀態（turn.VIA 之類）：同一時間只跑一個
+_slots = threading.BoundedSemaphore(READ_MAX)
+_write_lock = threading.Lock()  # 會寫檔的只讀（不在 PURE 的）同一時間只跑一個
 _cache_lock = threading.Lock()
 _cache = {}  # (知識庫, args) → (指紋, (結束碼, stdout, stderr))
 _local = threading.local()
@@ -57,31 +63,63 @@ def _with_vault(vault, args):
     return args[:i] + ["--vault", str(vault)] + args[i:]
 
 
+def _words(args):
+    return tuple(a for a in args if not str(a).startswith("-"))
+
+
+def _match(args, table):
+    w = _words(args)
+    return any(w[:len(t)] == t for t in table)
+
+
+def is_pure(args):
+    """這個子命令是純讀（可以跟別的只讀同時跑）嗎；沒列的回 False（排隊）。"""
+    return _match(args, PURE) or (_words(args)[:1] == ("lookup",) and "--id" in args)  # lookup <名稱> 會寫，排隊
+
+
+def in_process(args):
+    """網頁在伺服器裡跑的只讀子命令嗎（cli.main 用來開 profile.call_scope）。"""
+    return _match(args, IN_PROCESS)
+
+
 def _inproc(vault, args):
-    """跑一次 kb.cli.main，回 (結束碼, stdout, stderr)。測試換掉它。"""
-    from kb import cli
+    """跑一次 kb.cli.main，回 (結束碼, stdout, stderr)。測試換掉它。
+    會寫檔的先排 _write_lock 再拿位子（排隊的不佔位子，純讀照樣進得來）；等超過 WAIT 丟 Busy。"""
     from kb._lib import web_pages
-    out, err = io.StringIO(), io.StringIO()
-    if not _run_lock.acquire(timeout=WAIT):
+    deadline = time.monotonic() + WAIT
+    pure = is_pure(args)
+    if not pure and not _write_lock.acquire(timeout=WAIT):
         raise web_pages.Busy()
     try:
-        _install()  # 每次看：別人換掉 sys.stdout 也再裝回來
-        _local.out, _local.err = out, err
+        if not _slots.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise web_pages.Busy()
         try:
-            code = cli.main(_with_vault(vault, args))
-        except SystemExit as e:  # argparse 看不懂、sys.exit("一句")
-            if isinstance(e.code, int) or e.code is None:
-                code = e.code or 0
-            else:
-                err.write(f"{e.code}\n")
-                code = 1
-        except Exception as e:  # noqa: BLE001
-            err.write(f"{type(e).__name__}: {e}\n")
-            code = 1
+            return _call(vault, args)
         finally:
-            _local.out = _local.err = None
+            _slots.release()
     finally:
-        _run_lock.release()
+        if not pure:
+            _write_lock.release()
+
+
+def _call(vault, args):
+    from kb import cli
+    out, err = io.StringIO(), io.StringIO()
+    _install()  # 每次看：別人換掉 sys.stdout 也再裝回來
+    _local.out, _local.err = out, err
+    try:
+        code = cli.main(_with_vault(vault, args))
+    except SystemExit as e:  # argparse 看不懂、sys.exit("一句")
+        if isinstance(e.code, int) or e.code is None:
+            code = e.code or 0
+        else:
+            err.write(f"{e.code}\n")
+            code = 1
+    except Exception as e:  # noqa: BLE001
+        err.write(f"{type(e).__name__}: {e}\n")
+        code = 1
+    finally:
+        _local.out = _local.err = None
     return (code or 0), out.getvalue(), err.getvalue()
 
 

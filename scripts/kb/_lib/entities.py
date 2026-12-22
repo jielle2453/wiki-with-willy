@@ -613,8 +613,12 @@ def _profile(vault):
 
 
 def type_of(vault, type_, prof=None):
-    """型別表裡的那一列（不分全半形大小寫）；沒有回 None。"""
-    prof = prof or _profile(vault)
+    """型別表裡的那一列（不分全半形大小寫）；沒有回 None。沒給 prof 讀快取的那份、不複製（#112 D-598，這裡只讀）。"""
+    if not prof:
+        try:
+            prof = profile._shared(vault) or profile.defaults()
+        except ValueError:
+            prof = profile.defaults()
     return next((t for t in prof.get("types") or [] if key(t["name"]) == key(type_)), None)
 
 
@@ -731,6 +735,18 @@ def set_card(vault, entity_id, value, turn_id):
 # ---------- 掛載 ----------
 
 def mounts(vault, data=None, mentions=False):
+    import copy
+    from kb._lib import memo
+    m = memo.table("mounts")  # home._one_read 裡：這條執行緒同一份只算一次（#112 裁定 5 (b)）
+    if m is None:
+        return _mounts(vault, data, mentions)
+    k = (str(vault), bool(mentions))
+    if k not in m:
+        m[k] = _mounts(vault, data, mentions)
+    return copy.deepcopy(m[k])
+
+
+def _mounts(vault, data=None, mentions=False):
     """檔案索引/ 全部卡的檔頭 實體 → {實體名稱: [{"id","path","title","fp","date","card_type","relation"}]}；relation 是 main；清冊封存的檔多 "archived": True。
     mentions=True 再把檔頭 提到 欄的也放進去（relation 是 mention，放寬丙 7，同一張卡同一實體主要優先）；預設只算主要的。只算清冊條目 active 的檔案卡
     （同編號多張取第一張）與 active 的實體；名稱照登記的（別名、合併過的轉到目標）；fp 是內容指紋（沒有取指紋）前 12 碼。

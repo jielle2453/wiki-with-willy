@@ -3058,6 +3058,8 @@
 
   // ----- 待處理：跟首頁「要你確認的」同一種卡 -----
 
+  var pendingSeq = 0, pendingHomes = null;  // 待處理頁這一輪的序號、上一份 home（#112 裁定 5 (a)）
+
   function renderPending(quiet) {
     var body = h("div", { cls: "view-body" }, [skeleton(["block", "block", "block"])]);
     if (!quiet || !$("main").querySelector(".pending-view")) main([h("div", { cls: "pending-view" }, [viewHead("inbox", "待處理", "amber"), body])]);
@@ -3068,12 +3070,33 @@
       body.appendChild(emptyState("square", "沒勾任何知識庫：在左邊勾要看的"));
       return Promise.resolve();
     }
-    // 勾著的庫各抓待處理與首頁（要問你的、能按知道了的在首頁那份），合在一起；每件帶 v（題二）
-    return Promise.all([fetchEach("/api/pending"), fetchEach("/api/home")]).then(function (rs) {
-      if (state.view !== "page" || state.page !== PENDING_PAGE || rs[0].key !== mergeKey()) return;
-      var p = rs[0];
-      var homes = rs[1];
+    // 勾著的庫各抓待處理與首頁（要問你的、能按知道了的在首頁那份），合在一起；每件帶 v（題二）。
+    // 待處理先回先畫，首頁那份（會排在別的首頁後面）回來再補畫要問你的與「知道了」（#112 裁定 5 (a)）
+    // 每一輪一個序號：舊一輪的 home 晚回不能蓋掉新一輪；quiet 重畫第一段沿用上一份 home，不讓要問你的、知道了閃掉
+    var seq = pendingSeq = pendingSeq + 1;
+    var lastHomes = quiet ? pendingHomes : null;
+    var homeP = fetchEach("/api/home");
+    var here = function (p) { return seq === pendingSeq && state.view === "page" && state.page === PENDING_PAGE && p.key === mergeKey(); };
+    return fetchEach("/api/pending").then(function (p) {
+      if (!here(p)) return;
       if (!p.ok.length) throw new Error(p.busy.length ? "主機正忙，稍後重新整理" : p.bad.length ? p.bad.join("、") + " 讀不到" : "待處理讀不到");
+      if (!lastHomes) drawPending(body, p, null);
+      return homeP.then(function (homes) {
+        if (!here(p) || !body.isConnected) return;
+        pendingHomes = homes;
+        drawPending(body, p, homes);
+      });
+    }).catch(function (e) {
+      if (seq !== pendingSeq) return;
+      body.textContent = "";
+      body.appendChild(emptyState("cloud-off", e && e.message ? e.message : "連不上主機"));
+    });
+  }
+
+  /** 畫待處理頁；homes 是 null＝首頁那份還沒回（要問你的先顯示載入中、還不能按知道了）。 */
+  function drawPending(body, p, homes) {
+      var loading = !homes;
+      homes = homes || { ok: [], bad: [], busy: [] };
       var items = [];
       p.ok.forEach(function (r) {
         arr(r.data.items).forEach(function (it) { items.push(Object.assign({}, it, { v: r.x.v })); });
@@ -3096,9 +3119,10 @@
       var front = items.filter(function (it) { return !it.set_aside; });
       var aside = items.filter(function (it) { return it.set_aside; });
       body.appendChild(h("div", { cls: "stats three" }, [
-        miniStat("s-ask", "circle-help", asks.length, "要問你的"), miniStat("s-late", "inbox", front.length, "要處理的"),
+        miniStat("s-ask", "circle-help", loading ? "…" : asks.length, "要問你的"), miniStat("s-late", "inbox", front.length, "要處理的"),
         miniStat("s-zero", "clock", aside.length, "先放著的")]));
-      if (asks.length) body.appendChild(h("section", { cls: "section" }, [sectionHead("sparkles", "整理時要問你的", asks.length)].concat(asks.map(askCard))));
+      if (loading) body.appendChild(h("section", { cls: "section" }, [sectionHead("sparkles", "整理時要問你的", "…"), skeleton(["block"])]));
+      else if (asks.length) body.appendChild(h("section", { cls: "section" }, [sectionHead("sparkles", "整理時要問你的", asks.length)].concat(asks.map(askCard))));
       PENDING_ORDER.forEach(function (kind) {
         var list = front.filter(function (it) { return it.kind === kind; });
         if (!list.length) return;
@@ -3111,15 +3135,11 @@
       if (rest.length) body.appendChild(h("section", { cls: "section" }, [sectionHead("info", "其他", rest.length)].concat(rest.map(function (it) {
         return pendingCard(it, canDismiss[it.v + "\n" + it.id]);
       }))));
-      if (!asks.length && !front.length) body.appendChild(emptyState("circle-check", "沒有要你決定的事", true));
+      if (!loading && !asks.length && !front.length) body.appendChild(emptyState("circle-check", "沒有要你決定的事", true));
       if (aside.length) {
         body.appendChild(h("details", { cls: "section fold" }, [h("summary", {}, [icon("clock"), h("span", { text: "先放著的" }),
           h("span", { cls: "count", text: String(aside.length) }), icon("chevron-down")])].concat(aside.map(function (it) { return pendingCard(it, false); }))));
       }
-    }).catch(function (e) {
-      body.textContent = "";
-      body.appendChild(emptyState("cloud-off", e && e.message ? e.message : "連不上主機"));
-    });
   }
 
   /** 不能點的數字小卡（待處理頁頂端）。 */

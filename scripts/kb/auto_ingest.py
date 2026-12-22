@@ -27,8 +27,10 @@ MAX_MINUTES = 24 * 60
 BAD_MINUTES = "間隔要在 10 分鐘到 24 小時之間"
 RUN_LIMIT = 2 * 3600  # 秒；一輪 claude -p 最多跑這麼久
 PROMPT = "整理一下"
-SYSTEM = ("這是電腦排程的定時自動整理，沒有人在看、也不會有人回：照 ingest 做，cards todo 給的 plan 已經只留不用問人的步驟；"
-          "不問問題、不收件、不做文件、不改設定；整理完最後一則只寫一行：整理了幾份、跳過幾份與原因（照 cards todo 的 skipped）。")
+SYSTEM = ("這是電腦排程的定時自動整理，沒有人在看、也不會有人回。先用 Skill 工具載入 wiki-with-willy:ingest，照它的步驟："
+          "kb changes → kb inventory scan → kb cards todo --json，照 plan 做到完（plan 已經只留不用問人的步驟）；"
+          "不問問題、不收件、不做文件、不改設定；整理完最後一則只寫一行：整理了幾份、跳過幾份與原因（照 cards todo 的 skipped_steps）。")
+MODEL_KEY = "auto_ingest_model"  # D-594：default 不帶 --model
 CHANGED = ("added", "modified", "moved", "missing")
 ON_TEXT = "自動整理打開了：電腦開著時每 {m}看一次，有新檔或改過的檔就自己整理（要問你的留到下次對話）"
 OFF_TEXT = "自動整理關掉了"
@@ -75,6 +77,11 @@ def _extra():
 
 
 def _claude(vault):
+    model = config.get(vault, MODEL_KEY)
+    return dict(_call(vault, [] if model == "default" else ["--model", model]), model=model)
+
+
+def _call(vault, model_args):
     from kb._lib import web_chat
     exe = web_chat.find_claude()
     if not exe:
@@ -83,7 +90,7 @@ def _claude(vault):
     start = time.monotonic()
     try:
         r = subprocess.run([exe, "-p", PROMPT, "--append-system-prompt", SYSTEM, "--permission-mode", "auto",
-                            "--output-format", "json"] + _extra(), cwd=str(vault), env=env, capture_output=True,
+                            "--output-format", "json"] + model_args + _extra(), cwd=str(vault), env=env, capture_output=True,
                            timeout=RUN_LIMIT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
         return {"result": "timeout", "seconds": RUN_LIMIT}
@@ -94,6 +101,50 @@ def _claude(vault):
     except ValueError:
         row["said"] = (r.stdout or r.stderr or b"").decode("utf-8", "replace")[-300:]
     return row
+
+
+NO_PROGRESS = "上一輪沒進展"
+
+
+def _pending(vault):
+    """無人模式 plan 各步 items 加總（裁定 3：collect＋plan.build，不叫 cards.todo，它的 _restore_pdf 會開回合寫待處理）。"""
+    from kb._lib import cards, plan
+    old = os.environ.get(batches.UNATTENDED_ENV)
+    os.environ[batches.UNATTENDED_ENV] = "1"
+    try:
+        got = plan.build(cards.collect(vault, sources_lib.load(vault)), vault, config)
+    finally:
+        if old is None:
+            os.environ.pop(batches.UNATTENDED_ENV, None)
+        else:
+            os.environ[batches.UNATTENDED_ENV] = old
+    return sum(s["items"] for s in got["plan"])
+
+
+def _rows(vault):
+    """log 讀成清單；讀不到或某行壞了，從壞的那行之後算。"""
+    try:
+        lines = machine.at(vault, LOG_POSIX).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            rows = []
+    return rows
+
+
+def _stuck(vault, n):
+    """防白燒錢：最近一筆有叫 claude 的 log 是 pending 觸發、ran 且 exit 0（裁定 6，失敗那輪不當基準），這輪 pending 沒比它少。
+    skip 的筆（沒進展、有對話在整理、上一輪還在跑）跳過，不然跳一輪、叫一輪，隔輪白燒一次。"""
+    for row in reversed(_rows(vault)):
+        if row.get("result") == "skip":
+            continue
+        return (row.get("result") == "ran" and row.get("exit") == 0 and "changes" not in row and isinstance(row.get("pending"), int)
+                and n >= row["pending"])
+    return False
 
 
 def run_once(vault):
@@ -109,11 +160,21 @@ def run_once(vault):
         return {"result": "skip", "why": "上一輪還在跑"}
     try:
         changed = changes_count(vault)
-        if not changed:
-            return None
+        if changed:
+            got = {"changes": changed}
+        else:  # 裁定 1（D-597）：沒新變動也接著做清冊裡還沒做成卡的
+            n = _pending(vault)
+            if not n:
+                return None
+            if _stuck(vault, n):  # 同樣的沒進展已經記過就不再記（裁定 5，免得 LOG_KEEP 擠掉基準那筆 ran）
+                last = _rows(vault)[-1:]
+                if last and last[0].get("why") == NO_PROGRESS and last[0].get("pending") == n:
+                    return None
+                return {"result": "skip", "why": NO_PROGRESS, "pending": n}
+            got = {"pending": n}
         if batches.busy_any(vault):
-            return {"result": "skip", "why": "有對話正在整理", "changes": changed}
-        return dict(_claude(vault), changes=changed)
+            return dict({"result": "skip", "why": "有對話正在整理"}, **got)
+        return dict(_claude(vault), **got)
     finally:
         lock.__exit__(None, None, None)
 
@@ -151,7 +212,7 @@ def _every(minutes):
 
 def _status(vault):
     m = config.get(vault, KEY)
-    print(f"自動整理：{'每 ' + _every(m) if m > 0 else '關'}")
+    print(f"自動整理：{'每 ' + _every(m) if m > 0 else '關'}；模型：{config.CHOICES[MODEL_KEY][config.get(vault, MODEL_KEY)]}")
     try:
         rows = machine.at(vault, LOG_POSIX).read_text(encoding="utf-8").splitlines()[-5:]
     except OSError:

@@ -163,12 +163,12 @@ UNATTENDED_SKIP = {NAMES: "新名字要人判斷", UNLOCK_STEP: "有密碼", "ca
 
 def _unattended(full):
     """定時自動整理（B-821 第 2 點）：只做 sync、dispatch；要問人的留給下次有人的對話（那時 cards todo 會再算出來），
-    不問、不 announce；skipped 給 log：[{"step","n","why"}]。"""
+    不問、不 announce；跳過的步驟放 skipped_steps：[{"step","n"（那步的 items，_plan 給的都是份數）,"why"}]（不放 skipped，那是 todo 的檔案分桶，#114、D-596）。"""
     keep = [s for s in full if s["step"] in UNATTENDED_STEPS]
-    skipped = [{"step": s["step"], "n": s["n"], "why": UNATTENDED_SKIP.get(s["step"], "要人在")}
+    skipped = [{"step": s["step"], "n": s["items"], "why": UNATTENDED_SKIP.get(s["step"], "要人在")}
                for s in full if s["step"] not in UNATTENDED_STEPS]
     return {"plan": keep, "asks": [], "tell": [], "announce": None, "set_aside": [], "unattended": True,
-            "skipped": skipped}
+            "skipped_steps": skipped}
 
 
 def _waiting(out, vault):

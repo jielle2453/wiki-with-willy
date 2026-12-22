@@ -27,6 +27,8 @@
   "_why_turn_scan_seconds": "每句話開頭所有檢查（讀背景比對的清單、卡與設定檔手改…）共用的時間上限，時間到就停、下一句接著做；UserPromptSubmit 不能讓客戶等（放寬丙 問 1）",
   "background_scan_minutes": 10,
   "auto_ingest_minutes": 0,
+  "auto_ingest_model": "default",
+  "_why_auto_ingest_model": "定時自動整理用的模型（#114、D-594）：default 不帶 --model（跟這台 claude 預設一樣）、sonnet（較省）、opus；kb config set auto_ingest_model 改",
   "_why_auto_ingest_minutes": "定時自動整理（B-821）：電腦排程每幾分鐘看一次，有新檔或改過的檔就在背景跑 claude -p 整理，要問人的留到下次對話；0 是關（預設），kb auto-ingest on [--minutes 10～1440，預設 30]／off 改它並建或刪排程",
   "_why_background_scan_minutes": "電腦排程每幾分鐘在背景比一次資料夾（kb changes --background），每句開頭只讀它的結果、不自己比（D-536）；0 是關，每天第一句會把排程刪掉",
   "journal_detail_max": 10,

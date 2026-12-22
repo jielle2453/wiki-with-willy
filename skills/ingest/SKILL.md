@@ -62,7 +62,7 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/kb.py" <子命令> …
 
 ## 共通
 
-- **定時自動整理**（電腦排程跑的，沒人在看，B-821）：`cards todo` 帶 `unattended` 時 plan 只有不用問人的步驟，照做到 `dispatch` 的 `done`；不問、不收件，最後一行照 `skipped` 寫整理了幾份、跳過幾份與原因。
+- **定時自動整理**（電腦排程跑的，沒人在看，B-821）：`cards todo` 帶 `unattended` 時 plan 只有不用問人的步驟，照做到 `dispatch` 的 `done`；不問、不收件，最後一行照 `skipped_steps` 寫整理了幾份、跳過幾份與原因。
 
 - 不自己讀寫 `.system/`、`系統/`、`總目錄.md`；都經 kb 指令（`custom` 給的 `系統/客製化.md` 可以 Read）。暫存檔可以 Read。
 - 終端機不印檔案內容。

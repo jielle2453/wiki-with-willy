@@ -134,6 +134,8 @@ def _todo_lines(vault, data, limit):
     skipped = [f"{text} {data['skipped'][k]}" for k, text in SKIPPED_TEXT if data["skipped"][k]]
     if skipped:
         lines.append("不製卡：" + "、".join(skipped))
+    if data.get("skipped_steps"):  # 無人模式（D-596）
+        lines.append("無人模式先跳過：" + "、".join(f"{s['why']} {s['n']}" for s in data["skipped_steps"]))
     work = [("新", i) for i in data["new"]] + [("重做", i) for i in data["stale"]]
     for label, item in work[:limit]:
         target = item["existing_card"] or f"{item['dir']}/{item['filename_pattern']}"

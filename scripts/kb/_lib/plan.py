@@ -140,6 +140,19 @@ def build(out, vault, config, tell_all=True):
     """回 {"plan","asks","tell","announce"}；config 是 kb._lib.config（取 ingest_auto_max）。
     tell_all 是 False 時 tell 只帶這一回合做了什麼（加進日程、照新版改了），整理狀態那些句子不帶（D-141，kb asks 用），
     也不帶 announce。"""
+    got = _build(out, vault, config, tell_all)
+    ni = config.not_ingest_machine(vault)
+    if ni:  # 不是整理台（D-603、D-605）：不給做卡、綜合卡、搬卡、清卡的步驟（裁定 4：purge 也不留），不催整理；口述、問答照舊
+        # #116 裁定 7 甲補：names 照留（只寫實體串流）；原檔不見的題拿掉（答了要 cards drop，這台會拒）
+        asks = [a for a in got["asks"] if a.get("id") != "batch" and a.get("kind") != "missing"]
+        got = dict(got, plan=[s for s in got["plan"] if s.get("step") == NAMES],
+                   asks=_number(asks) if len(asks) != len(got["asks"]) else asks)
+        if tell_all:
+            got.update(announce=None, not_ingest_machine=ni)
+    return got
+
+
+def _build(out, vault, config, tell_all):
     state = _session_state(vault)
     full = _plan(out, vault, state)
     if batches.unattended() and tell_all:
@@ -165,10 +178,27 @@ def _unattended(full):
     """定時自動整理（B-821 第 2 點）：只做 sync、dispatch；要問人的留給下次有人的對話（那時 cards todo 會再算出來），
     不問、不 announce；跳過的步驟放 skipped_steps：[{"step","n"（那步的 items，_plan 給的都是份數）,"why"}]（不放 skipped，那是 todo 的檔案分桶，#114、D-596）。"""
     keep = [s for s in full if s["step"] in UNATTENDED_STEPS]
-    skipped = [{"step": s["step"], "n": s["items"], "why": UNATTENDED_SKIP.get(s["step"], "要人在")}
+    skipped = [{"step": s["step"], "n": s["items"], "why": UNATTENDED_SKIP.get(s["step"], "要人在"), "examples": _examples(s)}
                for s in full if s["step"] not in UNATTENDED_STEPS]
     return {"plan": keep, "asks": [], "tell": [], "announce": None, "set_aside": [], "unattended": True,
             "skipped_steps": skipped}
+
+
+EXAMPLES = 3  # 裁定 10（D-606）：日程舉幾個檔名
+
+
+def _examples(step):
+    """跳過的那步舉最多 EXAMPLES 個名字或檔名（新名字、密碼檔、主對話做的卡；沒有的回空清單）。"""
+    got = [n.get("name") for n in step.get("names") or []]
+    got += [f.get("name") if isinstance(f, dict) else None for f in step.get("files") or []] if not step.get("labels") else []
+    got += step.get("labels") or []
+    return [str(x) for x in got if x][:EXAMPLES]
+
+
+def _label(item):
+    """主對話做的卡舉例用的檔名：uri 或 path 的最後一段，都沒有用 id。"""
+    where = str(item.get("uri") or item.get("path") or item.get("id") or "") if isinstance(item, dict) else str(item)
+    return where.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
 
 
 def _waiting(out, vault):
@@ -259,6 +289,7 @@ def _plan(out, vault, state=None):
     if parts["main"]:  # 線上文件、密碼檔不進 dispatch：留給主對話照這步做（B-415、card-maker 交界第 1 點）
         step = _step("cards", len(parts["main"]), MAIN_CARDS, f"{CARDING} 一～六節")
         step["files"] = [key for _b, key, _i in parts["main"]]
+        step["labels"] = [_label(i) for _b, _k, i in parts["main"][:EXAMPLES]]
         steps.append(step)
     return steps
 

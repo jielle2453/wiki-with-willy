@@ -48,7 +48,7 @@ from pathlib import Path
 
 from kb._lib import cmdparse, config, credentials, sources as sources_lib
 from kb._lib.areas import HOLD_DIR
-from kb._lib.paths import inside, normalize, plugin_root
+from kb._lib.paths import disk_case, inside, normalize, plugin_root
 from kb._lib import machine
 
 Decision = namedtuple("Decision", "decision zone reason_code reason ledger_rows vault")
@@ -115,6 +115,28 @@ WORKSPACE_POSIX = ".system/temp/office"  # kb office 的工作區：檔案工具
 WORKSPACE_TOOLS = ("Write", "Edit", "MultiEdit")
 SKILLS_POSIX = ".claude/skills"  # 客戶的 skill（D-533、D-538）：底下是 Z13，willy 不管，讀寫都 pass（照 Z11）
 LO_PROFILE_DIR = "_lo_profile"  # kb office 固定的 LibreOffice 設定夾（office.LO_PROFILE），不算工作區
+
+
+
+# D-604：比對用小寫，碰磁碟換回原大小寫（Drive 捷徑夾分大小寫；登記過的根才換，一般的庫原樣）
+def _isdir(p):
+    return os.path.isdir(disk_case(p))
+
+
+def _isfile(p):
+    return os.path.isfile(disk_case(p))
+
+
+def _exists(p):
+    return os.path.exists(disk_case(p))
+
+
+def _lexists(p):
+    return os.path.lexists(disk_case(p))
+
+
+def _realpath(p):
+    return os.path.realpath(disk_case(p))
 
 
 def _odd_segments(target):
@@ -280,7 +302,7 @@ def folder_scan(vault, path, sources):
     總資料夾整棵、工具夾與 plugin 夾（B-088）也跳過。範圍裡的密碼檔全部都有「可以讀」裁示才放行（D-183）。
     回 (reason_code, reason) 或 (None, None)。"""
     skip = _excluded_roots(sources) + [normalize(str(vault), None)] + credentials.exempt_roots()
-    hits, _files, truncated, _m = credentials._scan(path, config.get(vault, "credential_scan_max_entries"), False, None, skip)
+    hits, _files, truncated, _m = credentials._scan(disk_case(path), config.get(vault, "credential_scan_max_entries"), False, None, skip)
     if hits:
         ids = readable_ids(vault)
         left = [h for h in hits if not ruled_readable(vault, sources, normalize(os.path.join(str(path), h), None), ids)]
@@ -877,7 +899,7 @@ def _analyze(command, cwd, vault_n, tool="Bash", bodies=()):
                 elif glob_out:
                     p = _norm(tok, base)
                     hits = [h for h in _expand_glob(p, hidden=True)] if p is not None else []
-                    dirs = [h for h in hits if os.path.isdir(h)]
+                    dirs = [h for h in hits if _isdir(h)]
                     exact = len(dirs) == 1
                     if not dirs and p is not None and _pattern_head(p):
                         dirs = [_pattern_head(p)]  # 第十輪 A2：[…] 字元類展不開（薪[^x]）就退回前綴夾做區判斷與走訪
@@ -890,7 +912,7 @@ def _analyze(command, cwd, vault_n, tool="Bash", bodies=()):
                     base = dirs[0] if dirs else None
                 else:
                     base = _norm(tok, base)
-                    if base is not None and not os.path.isdir(base):
+                    if base is not None and not _isdir(base):
                         base = None  # 裁定 13-2：條件、子 shell、管線裡的 cd，或目標夾不存在（cd 失敗）
                     uncertain = []
                     if base is not None:
@@ -938,12 +960,12 @@ def _analyze(command, cwd, vault_n, tool="Bash", bodies=()):
                 # git -C 的值：照前一個 -C（第一個照原 cwd）抽、照讀判斷，不算隱含範圍（D-558 裁定）；之後的 pathspec 接 -C 解析。
                 # 值看不出換到哪（git_dir 是 None）的照原本的路判（萬用字元走 glob 那條）
                 p = c_base = _norm(tok, c_base)
-                if p is not None and os.path.exists(p):
+                if p is not None and _exists(p):
                     has_read_path = True
                     out["read_paths"].add(p)
                     stage_reads.append(p)
                     c_reads.add(p)
-                    if os.path.isdir(p):
+                    if _isdir(p):
                         out["read_dirs"].append(p)
                 if k == max(c_idx) and git_dir is not None:
                     base = git_dir
@@ -983,28 +1005,28 @@ def _analyze(command, cwd, vault_n, tool="Bash", bodies=()):
                 continue
             if stage_write:
                 continue  # 寫入段的參數：目標由 cmdparse._walk 抽（新檔、裸檔名照它的規則），不在這裡當讀
-            if not os.path.exists(p):
+            if not _exists(p):
                 continue  # 樣式參數（"2026/10"、TODO/FIXME）不存在就不算路徑
             has_read_path = True
             out["read_paths"].add(p)
             stage_reads.append(p)
-            if os.path.isdir(p) and not open_kind:
+            if _isdir(p) and not open_kind:
                 out["read_dirs"].append(p)
         search = any(v in SEARCH_ALWAYS or any(_is_recursive_flag(v, f) for f in flags) for v in verbs)
         if search:  # 一層層往下走的起點（find、gci -Recurse、ls -R、tree）：知識庫根底下有不讀夾時要擋（資安二 B11）
-            out["walk_dirs"].extend(d for d in stage_reads + own if os.path.isdir(d))
+            out["walk_dirs"].extend(d for d in stage_reads + own if _isdir(d))
             if not has_read_path and base is not None:
                 out["walk_dirs"].append(base)
         finding = _content_search(verbs, flags, plan["words"], verb) if not write_verb else None
         if finding:  # D-550：找內容的範圍（點名的夾、萬用字元前綴夾；沒點名時效用 cwd 或管線前段的夾）
-            named = [d for d in stage_reads if os.path.isdir(d)] + [_pattern_head(g) for g in stage_globs]
+            named = [d for d in stage_reads if _isdir(d)] + [_pattern_head(g) for g in stage_globs]
             if not has_read_path and base is not None and (finding == "grep" or (finding == "rg" and plan["stage"] == 0)):
                 named.append(base)
             if finding == "xargs" or (not has_read_path and finding == "pipe"):
                 named += sub_scope.get(plan["sub"], [])  # xargs 帶了別的檔也照樣把前段給的檔接在後面（review 3）
             out["search_dirs"].extend(d for d in named if d)
         # 這一段給管線後面的範圍（Select-String 沒給 -Path 時找的是它）：點名的夾、萬用字元前綴夾，沒點名時列或找的效用 cwd（review P1）
-        scope = [d for d in stage_reads if os.path.isdir(d)] + [_pattern_head(g) for g in stage_globs]
+        scope = [d for d in stage_reads if _isdir(d)] + [_pattern_head(g) for g in stage_globs]
         if not has_read_path and base is not None and (search or verb in LIST_VERBS or verb == "tree"):
             scope.append(base)
         sub_scope.setdefault(plan["sub"], []).extend(d for d in scope if d)
@@ -1130,7 +1152,7 @@ def _outer_plugin_of(vault):
         if "/" not in cur:
             return None
         cur = cur.rsplit("/", 1)[0]
-        if os.path.isdir(cur + "/.obsidian"):
+        if _isdir(cur + "/.obsidian"):
             return normalize(cur + "/" + OUTER_PLUGIN_REL, None)
     return None
 
@@ -1147,7 +1169,7 @@ def outer_plugin_dirs(vault):
         return _OUTER_SEEN[vault]
     out = []
     try:
-        real = normalize(os.path.realpath(vault), None)
+        real = normalize(_realpath(vault), None)
     except (OSError, ValueError):
         real = vault
     for v in dict.fromkeys((vault, real)):
@@ -1191,7 +1213,7 @@ def classify(path, vault, sources):
             return ("Z7" if key in ROOT_WILLY_FILES else "Z8"), None
         if parts[-1].casefold() in NESTED_WILLY_FILES:
             return "Z7", None
-        if len(parts) == 2 and os.path.isfile(path):
+        if len(parts) == 2 and _isfile(path):
             return "Z8", None  # 型別夾根直接放的檔
         if len(parts) == 3 and parts[2] == parts[1] + ".md":
             return "Z1", None
@@ -1280,14 +1302,14 @@ def in_workspace(path, vault_n):
         return False
     if path[len(root) + 1:].split("/", 1)[0] == LO_PROFILE_DIR:
         return False  # LibreOffice 的設定（巨集、信任路徑）不給檔案工具改（收尾 security-review）
-    if not os.path.exists(root):
+    if not _exists(root):
         anc = _nearest_existing(root)
-        return anc is not None and normalize(os.path.realpath(anc), None) == anc
+        return anc is not None and normalize(_realpath(anc), None) == anc
     cur = _nearest_existing(path)
     if cur is None:
         return False
-    real = normalize(os.path.realpath(cur), None)
-    real_root = normalize(os.path.realpath(root), None)
+    real = normalize(_realpath(cur), None)
+    real_root = normalize(_realpath(root), None)
     return real == real_root or inside(real, real_root)
 
 
@@ -1297,21 +1319,21 @@ def in_skills(path, vault_n):
     root = vault_n.rstrip("/") + "/" + SKILLS_POSIX
     if path == root or not inside(path, root):
         return False
-    if not os.path.exists(root):
+    if not _exists(root):
         anc = _nearest_existing(root)
-        return anc is not None and normalize(os.path.realpath(anc), None) == anc
+        return anc is not None and normalize(_realpath(anc), None) == anc
     cur = _nearest_existing(path)
     if cur is None:
         return False
-    real = normalize(os.path.realpath(cur), None)
-    real_root = normalize(os.path.realpath(root), None)
+    real = normalize(_realpath(cur), None)
+    real_root = normalize(_realpath(root), None)
     return real == real_root or inside(real, real_root)
 
 
 def _nearest_existing(path):
     """normalize 過的 path 往上找第一個磁碟上存在的；找不到回 None。"""
     cur = path
-    while not os.path.exists(cur):
+    while not _exists(cur):
         head = cur.rsplit("/", 1)[0] if "/" in cur else ""
         if not head or head == cur:
             return None
@@ -1333,14 +1355,14 @@ def _file_tool(tool, target, cwd, vault, sources, search=True):
         # 憑證第一道先於區（D-079 補）；客戶說「這份可以讀」的那一份只放讀（D-183），排除的照擋（D-184 不讀最優先）
         reason = CREDENTIAL_REASON.format(seg=_original_segment(target, seg))
         return Decision("deny", zone, "credential", reason, [_row(tool, "deny", zone, "credential", target)], vault)
-    if tool == "Grep" and zone != "Z10" and os.path.isdir(path):  # 第三道：Grep 整夾會讀內容；Glob 只列檔名不走訪；起點是排除夾交 Z10（P3）；總資料夾內部不走訪（D-081）
+    if tool == "Grep" and zone != "Z10" and _isdir(path):  # 第三道：Grep 整夾會讀內容；Glob 只列檔名不走訪；起點是排除夾交 Z10（P3）；總資料夾內部不走訪（D-081）
         scan_zone = _scan_zone(path, zone, vault_n, sources)
         if scan_zone:
             code, reason = folder_scan(vault, path, sources)
             if code:
                 return Decision("deny", scan_zone, code, reason, [_row(tool, "deny", scan_zone, code, target)], vault)
     decision, code, reason = _verdict(zone, column, alias)
-    if search and tool == "Grep" and decision != "deny" and os.path.isdir(path) and search_scope(path, vault_n, sources, zone):
+    if search and tool == "Grep" and decision != "deny" and _isdir(path) and search_scope(path, vault_n, sources, zone):
         decision, code, reason = "deny", SEARCH_CODE, SEARCH_REASON  # D-550：整夾找字改走 kb find／kb lookup
     if column == "write" and is_willy_file(zone, path, vault_n):
         decision, code, reason = "deny", "willy", willy_reason(zone, path, vault_n, target)
@@ -1442,13 +1464,43 @@ def _ancestor_zone(path, vault_n, sources):
     return None, None
 
 
+def _ci_glob(token):
+    """第一個萬用字元那段起，字面的字母（有大小寫之分的，含非 ASCII）改成 [aA]（Drive 捷徑夾分大小寫，glob 照字面比；一般的 NTFS 本來就不分，結果一樣，D-604）。
+    原有的 [...] 不動。"""
+    segs = token.replace("\\", "/").split("/")
+    first = next((i for i, x in enumerate(segs) if any(c in x for c in "*?[")), None)
+    if first is None:
+        return token
+    out = []
+    for seg in segs[first:]:
+        buf, depth = [], 0
+        for c in seg:
+            if c == "[":
+                depth += 1
+            elif c == "]" and depth:
+                depth -= 1
+            buf.append(f"[{c.lower()}{c.upper()}]" if depth == 0 and c.lower() != c.upper() else c)
+        out.append("".join(buf))
+    return "/".join(segs[:first] + out)
+
+
+def _glob_union(glob, token, **kw):
+    """照原樣與 _ci_glob 各展一次取聯集（裁定 6：8.3 短名 PASSWO~1.TXT 括起來就展不出；照原樣那次接得到）。"""
+    hits = glob(token, **kw)
+    alt = _ci_glob(token)
+    if alt != token:
+        seen = set(hits)
+        hits = hits + [h for h in glob(alt, **kw) if h not in seen]
+    return hits
+
+
 def _expand_glob(token, hidden=False):
     """shell 會展開成哪些路徑。hidden：PowerShell 的 * 連 .env 這種點開頭的檔也算（bash 預設不算），Python 3.11 起才有 include_hidden。"""
     try:
         try:
-            hits = globlib.glob(token, recursive=True, include_hidden=hidden)
+            hits = _glob_union(globlib.glob, disk_case(token), recursive=True, include_hidden=hidden)
         except TypeError:
-            hits = globlib.glob(token, recursive=True)
+            hits = _glob_union(globlib.glob, disk_case(token), recursive=True)
     except (OSError, ValueError, re.error):
         return []
     return [normalize(h, None) for h in hits[:GLOB_HITS_MAX]]
@@ -1504,7 +1556,7 @@ def _program_file(raw, base):
     for ext in _RUN_EXT:
         try:
             p = normalize(raw + ext, base)
-            if os.path.isfile(p):
+            if _isfile(p):
                 return p
         except (OSError, ValueError):
             continue
@@ -1548,7 +1600,7 @@ def _eff_verb(plan):
 
 def _is_empty_dir(p):
     try:
-        with os.scandir(p) as it:
+        with os.scandir(disk_case(p)) as it:
             return next(it, None) is None
     except OSError:
         return False
@@ -1556,21 +1608,21 @@ def _is_empty_dir(p):
 
 def _exists_with_content(p):
     """刪了會丟東西：存在的檔、有東西的夾。空夾與不存在的不算。"""
-    if os.path.isdir(p):
+    if _isdir(p):
         return not _is_empty_dir(p)
-    return os.path.lexists(p)
+    return _lexists(p)
 
 
 def _collides(src, dst):
     """夾對夾複製會蓋到同名檔：src 底下有檔在 dst 對應位置已經有檔（最多看 _ENTRIES_MAX 項，超過當有）。"""
     n = 0
-    for root, _dirs, files in os.walk(src):
+    for root, _dirs, files in os.walk(disk_case(src)):
         rel = os.path.relpath(root, src)
         for name in files:
             n += 1
             if n > _ENTRIES_MAX:
                 return True
-            if os.path.isfile(os.path.join(dst, rel, name)):
+            if _isfile(os.path.join(dst, rel, name)):
                 return True
     return False
 
@@ -1672,7 +1724,7 @@ def _mv_parse(plan, ctx, idx):
                 k += 0 if eq else 1
             k += 1
             continue
-        if verb in ("robocopy", "xcopy") and w.startswith("/") and len(w) > 1 and "/" not in w[1:] and not os.path.exists(w):
+        if verb in ("robocopy", "xcopy") and w.startswith("/") and len(w) > 1 and "/" not in w[1:] and not _exists(w):
             flags.append(w.lower())
             k += 1
             continue
@@ -1736,25 +1788,25 @@ def _move_copy_check(plan, ctx, verb, idx):
     if dests is None or len(dests) != 1 or not sources:
         return "unknown"
     dest_p = dests[0]
-    dest_is_dir = os.path.isdir(dest_p)
+    dest_is_dir = _isdir(dest_p)
     for raw in sources:
         got = _resolved(raw, base)
         if got is None:
             return "unknown"
         contents_only = contents_only_all or (verb == "rsync" and raw.endswith(("/", "\\")))
         for src in got:
-            if os.path.isdir(src) and contents_only:  # rsync 來源/ 與 robocopy：複製的是裡面的東西
+            if _isdir(src) and contents_only:  # rsync 來源/ 與 robocopy：複製的是裡面的東西
                 z = _user_zone_of(dest_p, ctx.vault_n, ctx.sources)
                 if z and dest_is_dir and _collides(src, dest_p):
                     return ctx.overwrite(dest_p, os.path.basename(src.rstrip("/")), z)
                 continue
             target = normalize(os.path.join(dest_p, os.path.basename(src)), None) if dest_is_dir else dest_p
             z = _user_zone_of(target, ctx.vault_n, ctx.sources)
-            if z is None or not os.path.lexists(target):
+            if z is None or not _lexists(target):
                 continue
-            if os.path.isfile(target):
+            if _isfile(target):
                 return ctx.overwrite(os.path.dirname(target) if dest_is_dir else target, os.path.basename(target), z)
-            if os.path.isdir(target) and os.path.isdir(src) and verb in _COPY_VERBS and _collides(src, target):
+            if _isdir(target) and _isdir(src) and verb in _COPY_VERBS and _collides(src, target):
                 return ctx.overwrite(os.path.dirname(target), os.path.basename(target), z)
     return None
 
@@ -1828,7 +1880,7 @@ def _file_call_check(calls, saves, base, ctx):
                 return got
         elif len(args) >= 3 and args[2].strip().lower() in ("$true", "1") and len(lits) >= 2:
             for p, z in _user_files(lits[1], base, ctx):
-                if os.path.isfile(p):
+                if _isfile(p):
                     return ctx.overwrite(os.path.dirname(p), os.path.basename(p), z)
     return _existing_content(saves, base, ctx)
 
@@ -1881,7 +1933,7 @@ def _existing_content(raws, base, ctx):
     """這些字面路徑裡第一個是使用者區既有檔的回 content；都不是回 None（Office 另存、寫的方法：新檔放行）。"""
     for raw in raws:
         for p, z in _user_files(raw, base, ctx, anc=False):
-            if os.path.isfile(p):
+            if _isfile(p):
                 return ctx.content(p, z)
     return None
 
@@ -1893,7 +1945,7 @@ def _check_plan(plan, ctx):
     # 導向（>、>>）到既有檔 → content；到新檔 → 放行
     for p in plan.get("redirects") or []:
         z = _user_zone_of(p, ctx.vault_n, ctx.sources)
-        if z and os.path.isfile(p):
+        if z and _isfile(p):
             return ctx.content(p, z)
     # .NET 檔案呼叫與 Office 另存（守門補洞 #25）：點名的字面路徑先判，這段別處看不出目標（$x = …、.Open('a').SaveAs2('b')）也一樣；
     # 沒擋的看不出目標照 U5，看得出的不再走下面的「其餘的寫」（WriteAllText 的內容、Copy 沒覆蓋旗標的來源不是要改的檔）
@@ -1930,13 +1982,13 @@ def _check_plan(plan, ctx):
             if w.lower().startswith("of="):
                 for p in _resolved(w[3:], base) or []:
                     z = _user_zone_of(p, ctx.vault_n, ctx.sources)
-                    if z and os.path.isfile(p):
+                    if z and _isfile(p):
                         return ctx.content(p, z)
         return None
     # 其餘的寫（Set-Content、tee、sed -i、perl -i、truncate、curl -o、tar、unzip、git checkout…）：目標是既有的檔 → content
     for p in targets:
         z = _user_zone_of(p, ctx.vault_n, ctx.sources)
-        if z and z != "ANC" and os.path.isfile(p):
+        if z and z != "ANC" and _isfile(p):
             return ctx.content(p, z)
     return None
 
@@ -1988,7 +2040,7 @@ def _code_touches(code, base, ctx, args=None):
             return True
         for _q, lit in _STR_LIT.findall(code):
             if lit and len(lit) <= 255 and "\n" not in lit and not cmdparse._ABS_START.match(lit) \
-                    and not cmdparse._URL.match(lit) and os.path.lexists(os.path.join(base, lit)):
+                    and not cmdparse._URL.match(lit) and _lexists(os.path.join(base, lit)):
                 return True  # 字串常數剛好是 cwd 底下存在的名字（沒斜線沒副檔名的檔或夾）
         for w in args:
             if not cmdparse._ABS_START.match(w):
@@ -2225,7 +2277,7 @@ def _local_imports(code, script_file, base):
     names = set(re.findall(r"^\s*(?:from\s+([\w]+)[\w.]*\s+import|import\s+([\w]+))", code, re.M))
     mods = {a or b for a, b in names} - {""}
     dirs = [d for d in (os.path.dirname(script_file) if script_file else None, base) if d]
-    return any(os.path.exists(os.path.join(d, m + ".py")) or os.path.isdir(os.path.join(d, m)) for m in mods for d in dirs)
+    return any(_exists(os.path.join(d, m + ".py")) or _isdir(os.path.join(d, m)) for m in mods for d in dirs)
 
 
 def _env_literal_in(stmts, base, ctx):
@@ -3010,7 +3062,7 @@ def _plugins_dir():
     """Claude Code 裝外掛的夾（realpath、正斜線、原大小寫）：有 CLAUDE_CONFIG_DIR 用它底下的 plugins/，沒有用 ~/.claude/plugins/（D-564）。"""
     cfg = os.environ.get("CLAUDE_CONFIG_DIR")
     base = os.path.expanduser(cfg) if cfg else os.path.join(os.path.expanduser("~"), ".claude")
-    return os.path.realpath(os.path.join(base, "plugins")).replace("\\", "/")
+    return _realpath(os.path.join(base, "plugins")).replace("\\", "/")
 
 
 def _trusted_roots(ctx):
@@ -3040,7 +3092,7 @@ def _script_of(plan, base, ctx):
         if w.startswith("-") or not w.lower().endswith(cmdparse.SCRIPT_EXTS):
             continue
         p = _norm(w, base)
-        if p is None or not os.path.isfile(p) or inside(p, own):
+        if p is None or not _isfile(p) or inside(p, own):
             continue
         if classify(p, ctx.vault_n, ctx.sources)[0] == "Z11":
             roots = _trusted_roots(ctx) if roots is None else roots
@@ -3054,9 +3106,9 @@ def _script_of(plan, base, ctx):
 def _read_script(p, ctx):
     """回 (內容或 None, ok｜unread)。"""
     try:
-        if os.path.getsize(p) > config.get(ctx.vault, "guard_script_max_bytes"):
+        if os.path.getsize(disk_case(p)) > config.get(ctx.vault, "guard_script_max_bytes"):
             return None, "unread"
-        with open(p, encoding="utf-8", errors="replace") as f:
+        with open(disk_case(p), encoding="utf-8", errors="replace") as f:
             return f.read(), "ok"
     except OSError:
         return None, "unread"
@@ -3080,7 +3132,7 @@ def _word_touches(w, base, ctx):
     if any(c in w for c in "$%`*?[{~"):
         return True
     if not cmdparse._ABS_START.match(w) and not re.search(r"[/\\]|\.[A-Za-z0-9]{1,6}$", w) \
-            and (base is None or not os.path.lexists(os.path.join(base, w))):
+            and (base is None or not _lexists(os.path.join(base, w))):
         return False
     p = _norm(w, base)
     return p is None or classify(p, ctx.vault_n, ctx.sources)[0] != "Z11" or bool(_ancestor_zone(p, ctx.vault_n, ctx.sources)[0])
@@ -3122,7 +3174,7 @@ def _dir_args(plan, start, base, ctx):
             if any(ch in c for ch in "$%`*?[{~"):
                 continue
             p = _norm(c, base)
-            if p is not None and os.path.isdir(p) and classify(p, ctx.vault_n, ctx.sources)[0] != "Z10":
+            if p is not None and _isdir(p) and classify(p, ctx.vault_n, ctx.sources)[0] != "Z10":
                 out.add(p)
     return out
 
@@ -3308,7 +3360,7 @@ def _perl_inplace(plan, ctx):
             continue
         for p in _resolved(w, plan.get("base")) or []:
             z = _user_zone_of(p, ctx.vault_n, ctx.sources)
-            if z and z != "ANC" and os.path.isfile(p):
+            if z and z != "ANC" and _isfile(p):
                 return ctx.content(p, z)
     return None
 
@@ -3496,7 +3548,7 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
     # 信任程式的參數只免字面抽出的路徑；萬用字元展開命中的照判（別段 cat 密* 讀到同一份，review 4-2）
     for (p, zone, _alias), globbed in [(c, False) for c in classified] + [(c, True) for c in glob_classified]:
         if zone == "Z10" or (p in trusted_paths and not globbed) or (
-                not os.path.exists(p) and any(ch in _REGEX_ONLY_CHARS for ch in p)):
+                not _exists(p) and any(ch in _REGEX_ONLY_CHARS for ch in p)):
             continue  # N3／P2：引號裡帶副檔名的正規式（"密碼[0-9]+\.log"）會被抽成路徑；不存在又含正規式字元的不當檔名比
         seg = credential_hit(p, zone, vault_n, sources)
         if seg is not None and not readable(p):
@@ -3515,7 +3567,7 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
         extra = [(p, *classify(p, vault_n, sources)) for p in info["read_dirs"]]
         scanned = list(trusted_dirs)
         for p, zone, _alias in classified + head_classified + extra:
-            if p in scanned or p in writes or p in body_only or zone == "Z10" or not os.path.isdir(p) or (
+            if p in scanned or p in writes or p in body_only or zone == "Z10" or not _isdir(p) or (
                     p in info["open_exempt"] and p not in info["read_dirs"]) or p in info["git_exempt"] or (
                     p in info["cd_targets"] and _cd_then_run(info, vault_n, sources)):
                 # B-698 第 9 節第 4 點：cd 之後只跑程式的，cd 目標夾本身不走訪（交程式碼判斷）；接 git、grep -r 這類照走訪
@@ -3544,7 +3596,7 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
     def write_column(p, zone, alias):
         ws = p if p in ws_saves else p.rstrip(",") if p.rstrip(",") in ws_saves else None  # 'a.pdf', 17 的逗號會黏在路徑上（B-542）
         if ws is not None:
-            if os.path.lexists(ws):  # 既有的檔或夾：照蓋掉判
+            if _lexists(ws):  # 既有的檔或夾：照蓋掉判
                 return deny(zone, "content", CONTENT_REASON.format(name=_display_name(command, ws)))
             return None
         if zone == "Z8" and p == vault_n and moves_root:
@@ -3604,7 +3656,7 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
             return deny(zone, code, reason)
     # D-550：整夾找字（排除夾、憑證已在前面判過）
     for p in dict.fromkeys(info["search_dirs"]):
-        if os.path.isdir(p) and search_scope(p, vault_n, sources):
+        if _isdir(p) and search_scope(p, vault_n, sources):
             return deny(classify(p, vault_n, sources)[0], SEARCH_CODE, SEARCH_REASON)
     # 放寬甲：使用者區規則（U1～U6）；看不出目標的（原本的 unparsed）照 U5 看動詞
     got = _user_rules(info, ctx, normalize(cwd, None), [z for _p, z, _a in classified], recurse)
@@ -3904,7 +3956,7 @@ def cd_kb_call(command, tool, cwd, root, vault=None, sources=None):
     except (OSError, ValueError):
         return None
     rest = command[at:]
-    if not os.path.isdir(new_cwd) or not cmdparse.is_single_plugin_call(rest, root, new_cwd, tool) \
+    if not _isdir(new_cwd) or not cmdparse.is_single_plugin_call(rest, root, new_cwd, tool) \
             or not cmdparse.is_single_plugin_call(rest, root, cwd, tool):
         return None
     if vault is not None and sources is not None and classify(new_cwd, normalize(vault, None), sources)[0] in ("Z10", "Z10b"):

@@ -76,10 +76,48 @@ def _show(vault, as_json):
     for r in rows:
         mark = "" if r["value"] == r["default"] else "（改過）"
         print(f"{r['key']} = {r['value']}（預設 {r['default']}）{mark}：{r['why']}")
+    m = config.ingest_machine(vault)
+    if m:  # D-605：只在設了時多一行（沒設輸出照舊）
+        print(f"{config.INGEST_KEY} = 整理台是「{config.machine_label(m)}」{'（就是這台）' if config.ingest_here(vault) else ''}")
+    return 0
+
+
+INGEST_VALUES = ("here", "off")
+INGEST_BAD = "ingest_machine 只收 here（這台當整理台）或 off（不指定，每台都能整理）"
+
+
+def _set_ingest(vault, raw, as_json, conversation):
+    """整理台（D-605）：寫共用的設定檔（各台同步後都看得到），不寫這台的 config.json。"""
+    from kb._lib import profile
+    value = raw.strip().lower()
+    if value not in INGEST_VALUES:
+        print(INGEST_BAD)
+        return 3
+    turn_id = turn.current(vault)["turn"]
+    with profile.lock(vault):
+        data = profile.load(vault)
+        if data is None:
+            print("還沒有設定檔，先建置")
+            return 3
+        if profile.md_sha256(vault) not in (None, data.get("md_sha256")):  # md 有沒套用的手改：重渲染會蓋掉（同 migrate）
+            print("設定檔有沒套用的改動，先 kb profile apply 再設整理台")
+            return 3
+        data = {k: v for k, v in data.items() if k != config.INGEST_KEY}
+        if value == "here":
+            data[config.INGEST_KEY] = machine.folder(vault)
+        profile.write_locked(vault, data, turn_id)
+    line = (f"整理台設成這台（{config.machine_label(machine.folder(vault))}）；別台不做卡，交給這台" if value == "here"
+            else "整理台拿掉了，每台都能整理")
+    journal_cli.record_program_or_warn(vault, line, [{"path": profile.PROFILE_POSIX, "action": "modify"}], "config set",
+                                       conversation)
+    print(json.dumps({"key": config.INGEST_KEY, "value": data.get(config.INGEST_KEY), "message": line}, ensure_ascii=False)
+          if as_json else line)
     return 0
 
 
 def _set(vault, key, raw, as_json, conversation):
+    if key == config.INGEST_KEY:
+        return _set_ingest(vault, raw, as_json, conversation)
     base = config.defaults()
     if key not in config.USER_KEYS or key not in base:
         print(PROTECTED.format(key=key))

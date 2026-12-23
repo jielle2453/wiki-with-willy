@@ -524,6 +524,9 @@ def line_wip(vault):
     wip = (changes_list.read(vault) or {}).get("wip")
     if not isinstance(wip, dict) or not wip.get("n"):
         return None
+    from kb._lib import config
+    if not config.ingest_here(vault):  # 不是整理台不催整理（D-605，spec 第 8 點）
+        return None
     names = [str(x) for x in wip.get("names") or []]
     return WIP_DAILY.format(n=wip["n"], names="、".join(names[:NAMES_SHOWN]) + ("…" if wip["n"] > NAMES_SHOWN else ""))
 

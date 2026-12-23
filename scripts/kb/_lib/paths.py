@@ -131,7 +131,7 @@ def _canonical(p):
     """存在的部分走 realpath（展開 8.3 短名、junction、符號連結、大小寫），不存在的尾段原樣接回。"""
     try:
         cur, tail = p, []
-        while not os.path.exists(cur):
+        while not os.path.exists(disk_case(cur)):  # D-604：捷徑夾分大小寫，cd 之後的 base 是小寫
             head, _, name = cur.rpartition("/")
             if not head:
                 return p
@@ -141,7 +141,7 @@ def _canonical(p):
             if head == cur:
                 return p
             cur = head
-        real = os.path.realpath(cur).replace("\\", "/")
+        real = os.path.realpath(disk_case(cur)).replace("\\", "/")
         if real.startswith("//?/"):
             real = real[4:]
         parts = [real.rstrip("/") if len(real) > 3 else real.rstrip("/")] + tail
@@ -185,6 +185,67 @@ def normalize(p, cwd, keep_case=False):
     if os.name == "nt" and not keep_case:
         p = p.lower()
     return p
+
+
+_CASE = {}  # 小寫 → 原大小寫（知識庫根、來源根；Drive 捷徑夾分大小寫，D-604）
+
+
+def remember_case(path):
+    """登記一條 keep_case 的路徑（知識庫根、來源根）；之後 disk_case 把跟它共段的 normalize 過的小寫路徑換回磁碟上的大小寫。
+    根全小寫也記（根底下的夾、檔可能有大寫，security-review 第二輪）；這台不存在的不記。"""
+    if os.name != "nt" or not path:
+        return
+    path = str(path).replace("\\", "/").rstrip("/")
+    low = path.lower()
+    if low in _CASE or not os.path.exists(path):  # 這台不存在的（來源搬走了）不記
+        return
+    _CASE[low] = path
+
+
+def disk_case(p):
+    """normalize 過（小寫）的路徑 → 拿去碰磁碟用的那條：跟登記過的根共有的開頭幾段換回原大小寫（根底下、根的上層、
+    根旁邊的夾都算），後面的段在磁碟上找不到再照夾裡的名字對一次（一般的 NTFS 找得到，不多讀夾）；跟哪個根都不共段就原樣回。
+    比對照舊用小寫，只有 isdir／exists／realpath／glob 這類用這個。"""
+    if not _CASE or not p or not isinstance(p, str):
+        return p
+    try:
+        if os.path.lexists(p):  # 照原樣找得到（一般的 NTFS、已是原大小寫）就不換：字串不變、不多讀夾
+            return p
+    except (OSError, ValueError):
+        return p
+    given, p = p, os.path.normpath(p).replace("\\", "/")  # os.path.join 接的反斜線、. 段（review）
+    segs = p.split("/")
+    best, keep = None, 1  # 至少要共到磁碟代號以下一段
+    for low, orig in _CASE.items():
+        ls = low.split("/")
+        n = 0
+        while n < min(len(ls), len(segs)) and ls[n] == segs[n]:
+            n += 1
+        if n > keep:
+            best, keep = orig, n
+    if best is None:
+        return given
+    head = "/".join(best.split("/")[:keep])
+    tail = "/".join(segs[keep:])
+    out = head + ("/" + tail if tail else "")
+    return out if not tail or os.path.lexists(out) else _fix_tail(head, tail)
+
+
+def _fix_tail(base, tail):
+    """根以下的段逐段對磁碟上的名字（不分大小寫比）；對不到的那段起原樣接。"""
+    segs = [x for x in tail.split("/") if x]
+    for i, seg in enumerate(segs):
+        cand = base + "/" + seg
+        if not os.path.lexists(cand):
+            try:
+                hit = next((n for n in os.listdir(base) if n.lower() == seg.lower()), None)
+            except OSError:
+                hit = None
+            if hit is None:
+                return "/".join([base] + segs[i:])
+            cand = base + "/" + hit
+        base = cand
+    return base
 
 
 def inside(path, dir_):

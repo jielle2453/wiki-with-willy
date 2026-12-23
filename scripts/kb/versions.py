@@ -82,7 +82,8 @@ WEB_SAID = "你在網頁按的"
 # --via 的回合（Obsidian 外掛、網頁）各自一組：source → (說法, 退回撞到時接的那句, versions list 的標記)
 VIA_TEXT = {"obsidian": (OBSIDIAN_SAID, OVERLAP_TAIL_OBSIDIAN, "（Obsidian）"),
             "web": (WEB_SAID, OVERLAP_TAIL_WEB, "（網頁）"),
-            "duet": ("Duet 經 MCP 做的", "那份後來在 Duet 改過，退回會把那邊改的一起蓋掉，所以沒動；跟我說要改成什麼，我直接改。", "（Duet）")}
+            "duet": ("Duet 經 MCP 做的", "那份後來在 Duet 改過，退回會把那邊改的一起蓋掉，所以沒動；跟我說要改成什麼，我直接改。", "（Duet）"),
+            "auto": ("自動整理寫的", "那份後來自動整理改過，退回會把它改的一起蓋掉，所以沒動；跟我說要改成什麼，我直接改。", "（自動整理）")}  # D-606
 SIDE_WORDS = {"other": "另一個對話", "none": "對話外", "self": "這個對話"}
 OTHER_LINE = "另一個對話還有 {n} 次改動，不在這裡退"
 _DRIVE = re.compile(r"^[A-Za-z]:")

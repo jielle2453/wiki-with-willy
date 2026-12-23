@@ -13,7 +13,7 @@ import secrets
 from pathlib import Path
 
 from kb._lib.areas import HOLD_DIR, OLD_INBOX, OLD_OUTPUT
-from kb._lib.paths import inside, normalize, resolve_spec
+from kb._lib.paths import inside, normalize, remember_case, resolve_spec
 
 SOURCES_REL = ".system/sources.json"
 # 檔案索引/<來源別名>/ 保留給知識庫自身與暫存區（D-042、D-324）；
@@ -31,6 +31,7 @@ class Sources:
     def __init__(self, vault, data):
         self.vault = normalize(vault, None)
         self.vault_path = normalize(vault, None, keep_case=True)
+        remember_case(self.vault_path)  # D-604
         self.entries = []
         self.unresolved = []  # [{"alias", "spec", "id", "kind"}]，kind 是 source｜exclude（清冊審閱裁定 2）
         self.vault_excludes = []  # 知識庫裡使用者的夾設成不讀（放寬甲一.6）：sources.json 頂層 vault_excludes，spec 相對知識庫根
@@ -48,6 +49,7 @@ class Sources:
             # 一律從有大小寫的路徑展開：拿小寫的去問 Drive，每一層都查不到、一層要 0.4 秒（B-816 量到排除檔一份 1.9 秒）
             path = resolve_spec(where, self.vault_path, True) if where else None
             root = _fold(path)
+            remember_case(path)
             if root is None:
                 self.unresolved.append({"alias": alias, "spec": spec, "id": src_id, "kind": "source"})
                 continue

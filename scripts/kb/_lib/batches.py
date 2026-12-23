@@ -472,11 +472,28 @@ def session_state(vault, session_id, flags=None):
     if session_id and open_job(data, session_id) is not None:
         return "open"
     mine = [j for j in data["jobs"] if j.get("session_id") == session_id and j.get("kind") != ADOPT] if session_id else []
-    if mine and mine[-1].get("paused") and not (flags or {}).get("ingest_stopped"):
+    if mine and mine[-1].get("paused") and not (flags or {}).get("ingest_stopped") and not _resumable(mine[-1]):
         return "paused"
     if (flags or {}).get("ingest_stopped") or (mine and mine[-1].get("stopped_turn")):
         return "stopped"
     return None
+
+
+RESUME_AFTER = 24 * 3600  # 秒；沒標記的舊紀錄暫停超過這麼久，無人那輪當可以接著做（自動整理裁定 8）
+
+
+def _resumable(job):
+    """自動整理裁定 8：無人模式下，這份暫停的工作可以當 dispatch 接著做嗎。無人那輪開的（unattended 是 True）可以；
+    人開的（False）不行；沒這欄的舊紀錄暫停（closed）超過 RESUME_AFTER 才可以，時間讀不懂不行。"""
+    if not unattended():
+        return False
+    mark = job.get("unattended")
+    if mark is not None:
+        return mark is True
+    try:
+        return (_now() - datetime.strptime(str(job.get("closed")), _TIME)).total_seconds() > RESUME_AFTER
+    except ValueError:
+        return False
 
 
 # ---------- 項目 ----------
@@ -911,7 +928,8 @@ def dispatch(vault, session_id, turn_id, source=None, ids=None):
         fresh = job is None
         if fresh:
             job = {"job": _new_id("j", {j.get("job") for j in data["jobs"]}), "session_id": session_id, "turn": turn_id,
-                   "created": now.strftime(_TIME), "status": "open", "source": source}
+                   "created": now.strftime(_TIME), "status": "open", "source": source,
+                   "unattended": unattended()}  # 自動整理裁定 8：暫停時分得出是不是無人那輪留下的
             inherited = _same_turn_failed(data, session_id, turn_id)
             if inherited:
                 job["failed"] = inherited
@@ -1323,6 +1341,7 @@ def stop(vault, session_id, turn_id=None, paused=False):
         job["stopped_turn"] = turn_id
         if paused:
             job["paused"] = True
+            job["unattended"] = unattended()  # 自動整理裁定 8：記的是誰暫停的（人接著做無人開的再停，算人的）
         save(vault, data, job["turn"])
     parts = split(vault, out)
     return {"job": job["job"], "turn": job["turn"], "agents": list(dict.fromkeys(agents)),

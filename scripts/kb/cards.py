@@ -134,6 +134,8 @@ def _todo_lines(vault, data, limit):
     skipped = [f"{text} {data['skipped'][k]}" for k, text in SKIPPED_TEXT if data["skipped"][k]]
     if skipped:
         lines.append("不製卡：" + "、".join(skipped))
+    if data.get("not_ingest_machine"):  # 不是整理台（D-605）
+        lines.append(data["not_ingest_machine"]["say"])
     if data.get("skipped_steps"):  # 無人模式（D-596）
         lines.append("無人模式先跳過：" + "、".join(f"{s['why']} {s['n']}" for s in data["skipped_steps"]))
     work = [("新", i) for i in data["new"]] + [("重做", i) for i in data["stale"]]
@@ -278,6 +280,10 @@ def _sync(vault, as_json, conversation):
 # ---------- drop ----------
 
 def _drop(vault, fid, as_json, conversation):
+    ni = config.not_ingest_machine(vault)
+    if ni:  # 裁定 4：拿掉卡也是整理台的事（人在 manage 明說刪原檔那條不走這裡）
+        print(ni["say"])
+        return 3
     sources = sources_lib.load(vault)
     entry = next((e for e in inventory.load(vault)["entries"] if e.get("id") == fid), None)
     if entry is None:
@@ -640,6 +646,11 @@ def _dispatch(vault, args, as_json):
     if args.adopt and (source or ids):
         print(ADOPT_WITH)
         return 3
+    ni = config.not_ingest_machine(vault)
+    if ni:  # 不是整理台（D-603）：不派
+        print(json.dumps({"batches": [], "stopped": False, "not_ingest_machine": ni}, ensure_ascii=False)
+              if as_json else ni["say"])
+        return 0
     tid = turn.current(vault, sid)["turn"]
     try:
         got = (batches.dispatch_adopt(vault, sid, tid) if args.adopt

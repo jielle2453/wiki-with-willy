@@ -106,3 +106,44 @@ def move_export_dir_to_env(vault):
         env.set_agenda_export_dir(vault, value)
     write_json_atomic(p, cur)
     return True
+
+
+# ---------- 整理台（D-603、D-605）：記在共用的設定檔（profile 流水檔），值是那台的機器夾名；沒設＝每台都能整理 ----------
+
+INGEST_KEY = "ingest_machine"
+NOT_INGEST_SAY = "整理交給「{name}」那台，它開著時會做；我先照原檔回答"
+NOT_INGEST_DO = ("先照念 say，接著照 plan 的 names 一步做（跟整理台一樣），再照「回答」把 asks 一題一題問，不要念完 say 就停；"
+                 "不做卡、不派製卡助手、不跑 kb inventory scan（跑了也沒掃，清冊沒更新，不要說更新了清單）、"
+                 "不跑 kb cards drop（原檔不見的卡留給整理台），也不叫使用者去改設定；拖進來的檔照舊收進夾，口述、問答照舊")
+
+
+def ingest_machine(vault):
+    """設定檔記的整理台（機器夾名）；沒設、設定檔讀不到回 None。"""
+    from kb._lib import profile
+    try:
+        got = (profile.load(vault) or {}).get(INGEST_KEY)
+    except (ValueError, OSError):
+        return None
+    return got if isinstance(got, str) and got else None
+
+
+def machine_label(folder):
+    """機器夾名（<電腦名稱>-<短碼>）→ 給人看的電腦名稱。"""
+    import re
+    return re.sub(r"-[0-9a-f]{4,8}$", "", folder)
+
+
+def ingest_here(vault):
+    """這台能整理嗎：沒設、或設的就是這台。"""
+    from kb._lib import machine
+    m = ingest_machine(vault)
+    return m is None or m == machine.folder(vault)
+
+
+def not_ingest_machine(vault):
+    """不是整理台回 {"machine","folder","say","do"}（say 給 AI 照念，do 是 AI 該怎麼做）；是或沒設回 None。"""
+    if ingest_here(vault):
+        return None
+    m = ingest_machine(vault)
+    name = machine_label(m)
+    return {"machine": name, "folder": m, "say": NOT_INGEST_SAY.format(name=name), "do": NOT_INGEST_DO}

@@ -73,7 +73,7 @@ def _is_relative_spec(spec):
 def _plan_sources(vault, raw, bases):
     """相對位置的來源 spec：新位置找不到、照舊位置找得到的換成新 spec。回 [(來源列, 新 spec)]。不改 raw。"""
     max_up = config.get(vault, "source_spec_max_up")
-    vault_n = paths.normalize(str(vault), None)
+    vault_n = paths.normalize(str(vault), None, keep_case=True)  # 只拿去展開、碰磁碟（D-604）
     plan = []
     for s in raw["sources"]:
         spec = s.get("spec", "")
@@ -83,7 +83,7 @@ def _plan_sources(vault, raw, bases):
         if new_root and Path(new_root).exists():
             continue
         for base in bases:
-            old_root = paths.resolve_spec(spec, paths.normalize(str(base), None))
+            old_root = paths.resolve_spec(spec, paths.normalize(str(base), None, keep_case=True))
             if old_root and Path(old_root).is_dir():
                 plan.append((s, paths.compress_spec(old_root, vault, max_up)))
                 break

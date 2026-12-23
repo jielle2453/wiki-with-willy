@@ -962,7 +962,7 @@ def _locate_here(vault, entry, args, as_json):
         t = Path(args.path).expanduser()
         if not t.is_dir():
             return _reject(f"找不到資料夾 {t}")
-        path = normalize(str(t.resolve()), None)
+        path = normalize(str(t.resolve()), None, keep_case=True)  # 存起來之後拿去開夾（D-604）
         env.set_source_path(vault, src_id, path)
         line = LOCATE_SET.format(alias=alias, path=path)
         payload = {"alias": alias, "path": path, "message": line}

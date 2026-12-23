@@ -11,7 +11,7 @@ import base64
 import os
 import re
 
-from kb._lib.paths import normalize
+from kb._lib.paths import disk_case, normalize
 
 KB_SCRIPT = "scripts/kb.py"
 
@@ -981,7 +981,7 @@ def _openable(target, base):
     if OPEN_URL.match(target):
         return True
     try:
-        if os.path.isdir(normalize(target, base) if base else target):
+        if os.path.isdir(disk_case(normalize(target, base)) if base else target):  # D-604
             return True
     except (OSError, ValueError):
         pass
@@ -1321,7 +1321,7 @@ def _bare_under(text, base):
     """第九輪 Z2：裸 token（原樣或去跳脫）接效用 cwd 後存在就是路徑（rm -rf 案子、mv 收件匣 /tmp/）。"""
     for form in dict.fromkeys((text, _ESCAPE.sub("", text))):
         try:
-            if os.path.exists(normalize(form, base)):
+            if os.path.exists(disk_case(normalize(form, base))):
                 return True
         except (OSError, ValueError):
             continue
@@ -1362,12 +1362,12 @@ def _relative_resolves(cand, path):
     if m:
         head = path[:m.start()]
         head = head.rsplit("/", 1)[0] if "/" in head else head
-        return bool(head) and os.path.isdir(head)
+        return bool(head) and os.path.isdir(disk_case(head))
     try:
-        if os.path.exists(path):
+        if os.path.exists(disk_case(path)):
             return True
         parent, _, last = path.rpartition("/")
-        return bool(parent) and os.path.isdir(parent) and bool(_FILENAME.search(last) or " " not in last)
+        return bool(parent) and os.path.isdir(disk_case(parent)) and bool(_FILENAME.search(last) or " " not in last)
     except (OSError, ValueError):
         return False
 
@@ -1510,7 +1510,7 @@ def git_narrow(words, run_dir, text=None, powershell=False):
         elif w.startswith("-") and len(w) > 1:
             flags.append(w)
             skip = w in valued
-        elif run_dir is not None and os.path.exists(normalize(w, run_dir)):
+        elif run_dir is not None and os.path.exists(disk_case(normalize(w, run_dir))):
             specs.append(w)  # 沒有 -- 時 git 也只認存在的路徑；修訂名（HEAD）、旗標值（-n 5）不算 pathspec（review 2）
     letters = set()
     for f in flags:

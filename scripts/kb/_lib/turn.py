@@ -9,6 +9,7 @@ folders.jsonl（kb 程式改的資料夾，一行一個動作，D-142）。
 回答末尾的問法（lint 題，D-225）：asks_told 是這個 session 說過「還有 N 件要你決定的事」了，start 從同 session 的上一句帶下去；
 touched 是這一句查過、動過的實體與檔（kb lookup、convert、cards 在對話裡跑時記），kb asks 照它判斷哪些題跟這一句有關。
 """
+import contextlib
 import json
 import os
 import re
@@ -164,7 +165,7 @@ def _latest_turn_time(vault, session_id, now):
 OVERRIDE = None  # kb.py --turn 給的回合代號（cli 設，一次呼叫一個行程）
 SESSION = None  # kb.py --session 給的 session（守門替主對話的每個單一 kb 呼叫插的，D-506；兩個視窗不會串）
 VIA = None  # kb.py --via 給的來源（"obsidian"：Obsidian 外掛帶的，#22 D-255；"web"：網頁小伺服器帶的，#74）：這次呼叫自己開一個回合，不碰 current.json 與 turns/
-VIA_SOURCES = {"obsidian": "obsd", "web": "webp", "duet": "duet"}  # --via 收的值 → 回合代號的尾（各自一組，退回不互碰）
+VIA_SOURCES = {"obsidian": "obsd", "web": "webp", "duet": "duet", "auto": "auto"}  # auto：自動整理寫日程（D-606 裁定 10），只經 via()  # --via 收的值 → 回合代號的尾（各自一組，退回不互碰）
 _VIA_TURNS = {}  # 知識庫 → 這個行程裡 --via 的回合（同一次呼叫內沿用同一個）
 
 
@@ -220,6 +221,23 @@ def current(vault, session_id=None):
     if data:
         return data
     return start(vault, session_id, "")
+
+
+@contextlib.contextmanager
+def via(vault, source):
+    """這段程式碼當作 --via source 跑（自動整理寫日程，D-606 裁定 10 第 3 點）：自己開一個回合、不碰 current.json 與 turns/，
+    不掛進正在回答的那句；離開時 VIA 與這個知識庫的 --via 回合快取都還原（常駐行程不沿用到下一輪、不混進 --via web）。"""
+    global VIA
+    key = str(vault)
+    old, cached = VIA, _VIA_TURNS.pop(key, None)
+    VIA = source
+    try:
+        yield
+    finally:
+        VIA = old
+        _VIA_TURNS.pop(key, None)
+        if cached is not None:
+            _VIA_TURNS[key] = cached
 
 
 def _via_turn(vault):

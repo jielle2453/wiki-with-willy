@@ -86,6 +86,13 @@ def status_lines(vault, source, session_id=None):
         who = None
     if who:
         out.append(who)
+    try:
+        me = _checks.line_me(vault)
+    except Exception as e:  # noqa: BLE001
+        _log_vault(vault, e)
+        me = None
+    if me:
+        out.append(me)
     for fn in (_checks.line_untrack, line_hold_left, lambda v: line_compact(v, source)):
         try:
             line = fn(vault)

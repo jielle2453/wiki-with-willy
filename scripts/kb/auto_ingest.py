@@ -31,7 +31,8 @@ RUN_LIMIT = 2 * 3600  # 秒；一輪 claude -p 最多跑這麼久
 PROMPT = "整理一下"
 SYSTEM = ("這是電腦排程的定時自動整理，沒有人在看、也不會有人回。先用 Skill 工具載入 wiki-with-willy:ingest，照它的步驟："
           "kb changes → kb inventory scan → kb cards todo --json，照 plan 做到完（plan 已經只留不用問人的步驟）；"
-          "不問問題、不收件、不做文件、不改設定；整理完最後一則只寫一行：整理了幾份、跳過幾份與原因（照 cards todo 的 skipped_steps）。")
+          "做卡照 carding 第二節照常 kb entity add、把名字掛上卡（記成 AI 推測）；跳過的新名字只是不替人確認名字，不是不登記、不掛。"
+          "不問問題、不收件、不做文件、不改設定；整理完最後一則只寫一行：整理了幾份、跳過幾份與原因（照 cards todo 的 skipped_steps，不寫欄位名）。")
 MODEL_KEY = "auto_ingest_model"  # D-594：default 不帶 --model
 CHANGED = ("added", "modified", "moved", "missing")
 ON_TEXT = "自動整理打開了：電腦開著時每 {m}看一次，有新檔或改過的檔就自己整理（要問你的留到下次對話）"
@@ -209,10 +210,10 @@ def run_once(vault):
         row = _round(vault, seen)
         lines = _problems(vault, row, seen)
         if lines is not None:
-            done = _tell(vault, lines)
+            done = _tell(vault, lines, seen.get("keys"))
             if row is not None and done:
                 row["agenda"] = done  # 裁定 10：log 記這輪對日程做了什麼（added／updated／done／failed）
-        if not _page(vault, row, seen) and row is not None:
+        if not _page(vault, row, seen, lines) and row is not None:
             row["page"] = "failed"
         return row
     finally:
@@ -295,7 +296,7 @@ def _say(step, n, desk=None):
 
 
 ENCRYPTED = "有密碼"  # 同 convert.KIND_REASONS["encrypted"] 記的 reason
-_NAME = re.compile(r"^「(.*?)」(?:（.*）)?讀不到$", re.S)  # pending.file_label：「檔名」（資料夾）讀不到
+_NAME = re.compile(r"^「(.*?)」(?:（.*）)?(?:讀不到|不見了)$", re.S)  # pending.file_label：「檔名」（資料夾）讀不到／不見了
 
 
 def _file_name(text):
@@ -307,16 +308,23 @@ def _pdf(item):
     return str(_file_name(item.get("text")) or "").lower().endswith(".pdf")
 
 
-def _unreadable(vault, desk, unlock_listed=False):
-    """這台待處理沒結的讀不到，照原因各一行（#116 裁定 7 乙）；待處理讀不到就不列。
-    unlock 那步已列（授權過種類時就是待處理所有有密碼的 PDF，plan.locked_same_kind）就不再列那些 PDF（review）。"""
+def _unreadable(vault, desk, unlock_listed=False, keys=None):
+    """這台待處理沒結的讀不到，照原因各一行（#116 裁定 7 乙），再原檔不見一行（情境修整 丙）；待處理讀不到就不列。
+    unlock 那步已列（授權過種類時就是待處理所有有密碼的 PDF，plan.locked_same_kind）就不再列那些 PDF（review）。
+    keys：每行的種類與每份的待處理編號，給勾掉後比有沒有新的（丙補）。"""
     from kb._lib import pending
+    keys = set() if keys is None else keys
     try:
-        items = [i for i in pending.load(vault)["items"] if i.get("kind") == "unreadable" and i.get("status") == "open"
-                 and not (unlock_listed and str(i.get("reason") or "").startswith(ENCRYPTED) and _pdf(i))]
+        opened = [i for i in pending.load(vault)["items"] if i.get("status") == "open"]
     except Exception as e:  # noqa: BLE001
         ledger.log_error(vault, f"自動整理讀不到待處理：{type(e).__name__}: {e}", source="auto_ingest")
+        keys.add(PARTIAL)  # 這輪的 keys 不全：不存、不拿來重開（review）
         return []
+    hidden = [i for i in opened if i.get("kind") == "unreadable" and unlock_listed
+              and str(i.get("reason") or "").startswith(ENCRYPTED) and _pdf(i)]
+    keys.update(f"pending:{i.get('id')}" for i in hidden)  # unlock 那步列的 PDF 不重列，但新的一份照樣算新（review）
+    items = [i for i in opened if i.get("kind") == "unreadable" and i not in hidden]
+    gone = [i for i in opened if i.get("kind") == "missing_file"]
     groups = {}
     for i in items:
         reason = str(i.get("reason") or "原因不明")
@@ -333,6 +341,12 @@ def _unreadable(vault, desk, unlock_listed=False):
         else:
             how = _there(desk, f"{SAY}我在對話裡看怎麼處理")
         lines.append(f"- 讀不到（{_clean(vault, reason)}）：{len(got)} 份（例：{'、'.join(ex)}）。{how}")
+        keys.update([f"unreadable:{reason}"] + [f"pending:{i.get('id')}" for i in got])
+    if gone:
+        ex = [_clean(vault, _file_name(i.get("text"))) for i in gone[:3]]
+        how = (f"到整理台（{desk}）的對話說{SAY[3:]}確認要不要拿掉卡" if desk else f"{SAY}我會問你要不要拿掉卡")
+        lines.append(f"- 原檔不見：{len(gone)} 份（例：{'、'.join(ex)}），等人確認。{how}")
+        keys.update(["missing"] + [f"pending:{i.get('id')}" for i in gone])
     return lines
 
 
@@ -354,21 +368,28 @@ def _problems(vault, row, seen):
     """這輪要人處理的事，一項一行；這輪沒量過清冊也沒失敗（鎖住、有對話在整理、關著）回 None＝日程不動。"""
     if seen.get("busy"):
         return None
-    lines, desk = [], _desk(vault)
+    from kb._lib import plan
+    lines, desk, keys = [], _desk(vault), set()
+    seen["keys"] = keys
     for s in seen.get("skipped") or []:
         if s.get("n"):
             ex = [_clean(vault, x) for x in (s.get("examples") or [])[:3]]
-            lines.append(f"- {s.get('why')}：{s['n']} 份" + (f"（例：{'、'.join(ex[:3])}）" if ex else "") + f"。{_say(s.get('step'), s['n'], desk)}")
+            keys.update([f"step:{s.get('step')}"] + [f"step:{s.get('step')}:{x}" for x in (s.get("ids") or ex)])
+            why, unit = str(s.get("why") or ""), "份"
+            if s.get("step") == plan.NAMES:  # 日程與頁那行只要「新名字要你確認：N 個」，括號裡是給 AI 看的（丙補二）
+                why, unit = why.split("（")[0], "個"
+            lines.append(f"- {why}：{s['n']} {unit}" + (f"（例：{'、'.join(ex[:3])}）" if ex else "") + f"。{_say(s.get('step'), s['n'], desk)}")
     result = (row or {}).get("result")
     if result == "ran" and row.get("exit") != 0:
+        keys.add("exit")
         lines.append(f"- 這輪自動整理沒跑完（exit {row.get('exit')}）。{_there(desk, SAY)}我在對話裡重跑一次")
     elif result in FAILED:
+        keys.add(f"failed:{result}")
         lines.append(f"- 這輪自動整理沒跑完（{FAILED[result].format(h=RUN_LIMIT // 3600)}）。請服務人員看一下")
-    if "stuck" in seen:
+    if "stuck" in seen:  # 沒進展是同一批檔，不算勾掉後新的（review）
         lines.append(f"- {NO_PROGRESS}：還有 {seen['stuck']} 份沒動。{_there(desk, SAY)}我在對話裡看卡在哪")
     if "skipped" in seen:  # 量過清冊那輪才看待處理，沒量的輪照舊不動日程
-        from kb._lib import plan
-        lines += _unreadable(vault, desk, any(s.get("step") == plan.UNLOCK_STEP and s.get("n") for s in seen["skipped"] or []))
+        lines += _unreadable(vault, desk, any(s.get("step") == plan.UNLOCK_STEP and s.get("n") for s in seen["skipped"] or []), keys)
     if not lines and "skipped" not in seen:
         return None
     return lines
@@ -390,17 +411,24 @@ def _outcome(row, seen):
     return f"跳過：{row.get('why') or result}"
 
 
-def _page(vault, row, seen):
-    """每輪結束整份重寫：上一輪時間與結果、今天那條日程的內文（同一段字）或「目前沒有要處理的」。
+PAGE_SECTION = "## 今天要你處理的\n\n"
+
+
+def _page(vault, row, seen, lines):
+    """每輪結束整份重寫：上一輪時間與結果、這輪的問題（_problems 的行，跟日程那條勾了沒無關，#116 裁定 8）或「目前沒有要處理的」。
+    這輪沒量過（lines 是 None）：問題段留上一輪的。
     程式自己的頁：不經 renders（手改下一輪就蓋掉，不當她說的話）；寫不進去記 hook-errors、回 False，不讓整輪失敗。"""
     try:
-        from kb._lib import agenda
-        today = datetime.now().date().isoformat()
-        note = next((i.get("note") for i in agenda.load(vault)["items"] if i.get("text") == AGENDA_TITLE
-                     and i.get("date") == today and i.get("status") == "open" and i.get("note")), None)
-        text = (f"# 自動整理\n\n上一輪：{datetime.now():%Y-%m-%d %H:%M}，{_outcome(row, seen)}\n\n"
-                f"## 今天要你處理的\n\n{note or PAGE_NOTHING}\n")
         target = machine.at(vault, PAGE_POSIX)
+        if lines is None:
+            try:
+                old = target.read_text(encoding="utf-8")
+            except OSError:
+                old = ""
+            body = old.split(PAGE_SECTION, 1)[1] if PAGE_SECTION in old else f"{PAGE_NOTHING}\n"
+        else:
+            body = ("\n".join(lines) or PAGE_NOTHING) + "\n"
+        text = f"# 自動整理\n\n上一輪：{datetime.now():%Y-%m-%d %H:%M}，{_outcome(row, seen)}\n\n{PAGE_SECTION}{body}"
         target.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(target, text)
         return True
@@ -418,19 +446,39 @@ def _closed_by_program(it):
     return False
 
 
-def _tell(vault, lines):
+PARTIAL = "?"  # keys 裡有這個＝這輪讀不全
+TOLD_POSIX = ".system/local/auto-ingest-told.json"  # 丙補：今天那條最後一次寫進去的問題（keys），勾掉後比有沒有新的
+
+
+def _told(vault, today):
+    try:
+        got = json.loads(machine.at(vault, TOLD_POSIX).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return set(got.get("keys") or []) if isinstance(got, dict) and got.get("date") == today else None
+
+
+def _remember(vault, today, keys):
+    if keys is not None and PARTIAL in keys:
+        return
+    target = machine.at(vault, TOLD_POSIX)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(target, json.dumps({"date": today, "keys": sorted(keys or [])}, ensure_ascii=False))
+
+
+def _tell(vault, lines, keys=None):
     """裁定 10：當天那條日程（同標題、同日期）有問題就新增或更新內文，沒問題就標完成；走 kb agenda add 同一條路。
     寫不進去不讓整輪失敗：記 hook-errors，回 failed。回 added／updated／done，沒動回 None。"""
     from kb._lib import turn
     try:
         with turn.via(vault, "auto"):  # 自己的回合：不碰 current.json、不掛進正在回答的那句（裁定 10 第 3 點）
-            return _tell_in(vault, lines)
+            return _tell_in(vault, lines, keys)
     except Exception as e:  # noqa: BLE001
         ledger.log_error(vault, f"自動整理寫日程失敗：{type(e).__name__}: {str(e)[:200]}", source="auto-ingest")
         return "failed"
 
 
-def _tell_in(vault, lines):
+def _tell_in(vault, lines, keys=None):
     from kb._lib import agenda, turn
     today = datetime.now().date().isoformat()
     items = agenda.load(vault)["items"]
@@ -439,6 +487,8 @@ def _tell_in(vault, lines):
     for it in old:  # #116 裁定 7 測試後：前幾天還開著的內文過期，一併標完成（人勾掉的不是 open，不動）
         agenda.set_status(vault, it["id"], "done", turn.current(vault)["turn"], by="program")
     if not lines:
+        if keys is not None and PARTIAL in keys:
+            return "done" if old else None  # 待處理讀不到那輪不當作沒事（review）
         todo = [i for i in mine if i.get("status") == "open"]
         if not todo:
             return "done" if old else None
@@ -452,16 +502,21 @@ def _tell_in(vault, lines):
     tid = turn.current(vault)["turn"]
     if not mine:
         agenda.add(vault, "reminder", today, AGENDA_TITLE, [], tid, note=note)
+        _remember(vault, today, keys)
         return "added"
     it = mine[0]
     if it.get("status") != "open" and not _closed_by_program(it):
-        return None  # 人自己結掉的不重開、也不另加（review）
-    if it.get("status") == "open" and it.get("note") == note:
+        told = _told(vault, today)  # 人勾掉的：只有勾掉時沒有的問題才重開（丙補）；沒記錄的照舊不重開
+        if told is None or PARTIAL in (keys or ()) or not (set(keys or []) - told):
+            return None
+    elif it.get("status") == "open" and it.get("note") == note:
+        _remember(vault, today, keys)
         return None
     if it.get("status") != "open":
         agenda.set_status(vault, it["id"], "open", tid, by="program")
     if it.get("note") != note:
         agenda.edit(vault, it["id"], tid, by="program", note=note)
+    _remember(vault, today, keys)
     return "updated"
 
 

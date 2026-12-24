@@ -117,8 +117,9 @@ def _keep(vault, old):
     try:
         if meta.is_file():
             kept = read_json(meta, {}) or {}
-            kept.update(old)
-            write_json_atomic(meta, kept)
+            merged = dict(kept, **old)
+            if merged != kept:  # 已經併過就不重寫（丁）
+                write_json_atomic(meta, merged)
     except (OSError, ValueError) as e:
         ledger.log_error(vault, f"回合 {old['turn']} 的欄位沒留到 versions：{type(e).__name__}: {e}")
 
@@ -304,7 +305,7 @@ def _write_turn(vault, data):
     if sid:
         write_json_atomic(_session_file(vault, sid), data)
     cur = _read_turn(_current_file(vault))
-    if not sid or (cur and cur.get("turn") == data["turn"]):
+    if (not sid or (cur and cur.get("turn") == data["turn"])) and cur != data:  # 一樣就不重寫（丁：沒人看這檔的 mtime）
         write_json_atomic(_current_file(vault), data)
 
 
@@ -379,8 +380,9 @@ def _save_turn(vault, data):
     if live is None or meta.is_file():
         turn_dir(vault, data["turn"], data)
         old = read_json(meta, {}) or {}
-        old.update(data)
-        write_json_atomic(meta, old)
+        merged = dict(old, **data)
+        if merged != old:  # 一樣就不重寫（丁）
+            write_json_atomic(meta, merged)
 
 
 def owned(vault, turn_id, agent_id=None):

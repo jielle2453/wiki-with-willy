@@ -111,10 +111,12 @@ def move_export_dir_to_env(vault):
 # ---------- 整理台（D-603、D-605）：記在共用的設定檔（profile 流水檔），值是那台的機器夾名；沒設＝每台都能整理 ----------
 
 INGEST_KEY = "ingest_machine"
-NOT_INGEST_SAY = "整理交給「{name}」那台，它開著時會做；我先照原檔回答"
-NOT_INGEST_DO = ("先照念 say，接著照 plan 的 names 一步做（跟整理台一樣），再照「回答」把 asks 一題一題問，不要念完 say 就停；"
-                 "不做卡、不派製卡助手、不跑 kb inventory scan（跑了也沒掃，清冊沒更新，不要說更新了清單）、"
-                 "不跑 kb cards drop（原檔不見的卡留給整理台），也不叫使用者去改設定；拖進來的檔照舊收進夾，口述、問答照舊")
+NOT_INGEST_SAY = "整理由「{name}」那台負責"  # 情境測試第 25 項：不暗示還沒做
+LAST_RUN = "（上次整理 {m}/{d} {hm}）"
+NOT_SCANNED = "這台不是整理台：沒有掃、清冊沒更新"  # 第 26 項：被拒的字自己講清楚，不靠 do
+NOT_INGEST_DO = ("先照念 say；再照 plan 的 names 一步做；再照「回答」把 asks 一題一題問。"
+                 "不做卡、不派製卡助手、不跑 kb inventory scan、不跑 kb cards drop、不叫使用者改設定；"
+                 "拖進來的檔照舊收進夾，口述、問答照舊。這段的字不念給客戶聽")
 
 
 def ingest_machine(vault):
@@ -138,6 +140,28 @@ def ingest_here(vault):
     from kb._lib import machine
     m = ingest_machine(vault)
     return m is None or m == machine.folder(vault)
+
+
+def last_run(vault, folder):
+    """整理台上一輪自動整理（result ran）的時間句「（上次整理 M/D HH:MM）」；讀不到回空字串。只讀 log 尾端一小段。"""
+    import json as _json
+    p = Path(vault) / ".system" / "機器" / folder / "local" / "auto-ingest.log"
+    try:
+        with open(p, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(tail):
+        try:
+            row = _json.loads(line)
+        except ValueError:
+            continue
+        at = row.get("at") if isinstance(row, dict) and row.get("result") == "ran" else None
+        if isinstance(at, str) and len(at) >= 16:
+            return LAST_RUN.format(m=int(at[5:7]), d=int(at[8:10]), hm=at[11:16])
+    return ""
 
 
 def not_ingest_machine(vault):

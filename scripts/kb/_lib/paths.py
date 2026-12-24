@@ -5,6 +5,7 @@ normalize 把同一個檔的各種寫法壓成一個字串，守門比對一律�
 C:/、c:/、C:\\、/c/（Git Bash）、相對 cwd、\\\\?\\ 與 \\\\.\\ 前綴、\\\\localhost\\c$ 本機管理共享、C:x 磁碟相對、
 每段尾端的點與空白（Win32 會自己吃掉）、8.3 短名與 junction（存在的部分走 realpath）。不做 Unicode NFC。
 """
+import contextlib
 import os
 import re
 import urllib.parse
@@ -127,8 +128,42 @@ def _strip_segments(p):
     return "/".join(out)
 
 
+_REAL = None  # remembering() 範圍內：{("canonical"|"realpath", 路徑): 結果}；範圍外 None＝每次都問磁碟
+
+
+@contextlib.contextmanager
+def remembering():
+    """一次守門判斷裡同一條路徑只解析一次（丁：Drive 串流碟每次 lstat 5～70 ms）；連結在一次判斷內不會變，結束就丟。"""
+    global _REAL
+    outer = _REAL
+    _REAL = {} if outer is None else outer
+    try:
+        yield
+    finally:
+        _REAL = outer
+
+
+def realpath(p):
+    """os.path.realpath，remembering() 範圍內記住。"""
+    if _REAL is None:
+        return os.path.realpath(p)
+    key = ("realpath", p)
+    if key not in _REAL:
+        _REAL[key] = os.path.realpath(p)
+    return _REAL[key]
+
+
 def _canonical(p):
-    """存在的部分走 realpath（展開 8.3 短名、junction、符號連結、大小寫），不存在的尾段原樣接回。"""
+    """存在的部分走 realpath（展開 8.3 短名、junction、符號連結、大小寫），不存在的尾段原樣接回。remembering() 範圍內記住。"""
+    if _REAL is None:
+        return _canonical_now(p)
+    key = ("canonical", p)
+    if key not in _REAL:
+        _REAL[key] = _canonical_now(p)
+    return _REAL[key]
+
+
+def _canonical_now(p):
     try:
         cur, tail = p, []
         while not os.path.exists(disk_case(cur)):  # D-604：捷徑夾分大小寫，cd 之後的 base 是小寫

@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 from kb import journal_cli
-from kb._lib import agenda, config, inventory, paths, streams, turn
+from kb._lib import agenda, config, inventory, paths, people, streams, turn
 from kb._lib import io as kio
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
 from kb._lib import machine
@@ -141,6 +141,7 @@ def add_arguments(sub):
     ls.add_argument("--priority", help="只列這一級：高、低")
     ls.add_argument("--waiting", action="store_true", help="只列在等別件（還沒完成的）的")
     ls.add_argument("--late", action="store_true", help="只列會來不及的（前一件比它晚）")
+    ls.add_argument("--person", help="只列這個人名下（誰的或負責人有他）、還開著的；多人時連別人的個人事也列")
     ls.add_argument("--unassigned", action="store_true", help="只列還開著、沒有負責人的（多人時只含看得到的）")
     rd = subs.add_parser("render", help="重寫日程.md", description="手動重寫 系統/日程.md。")
     ex = subs.add_parser("export", help="把日程放到指定資料夾",
@@ -672,17 +673,62 @@ def _in_range(it, start, end):
     return (start is None or last >= start) and (end is None or first <= end)
 
 
+NOT_MEMBER = "「{name}」不是團隊成員（kb who 看名單）；是同事的話先 kb profile add 加進成員"
+
+
+def _names(v):
+    if isinstance(v, str):
+        return [] if v in ("", people.TEAM) else [v]
+    return list(v) if isinstance(v, list) else []
+
+
+def _person(vault, name):
+    """--person 的名字 → 成員正名（別名對得到）；多人時對不到成員拒絕，單人照字面篩。"""
+    name = name.strip()
+    if not people.multi(vault):
+        return name
+    got = people.member_of(vault, name)
+    if got is None:
+        raise agenda.AgendaRefused(NOT_MEMBER.format(name=name))
+    return got
+
+
+HIDDEN_SAY = "另有 {n} 條是同事個人的沒列（{by}）；問某個同事的事用 --person <名>"
+
+
+def _hidden_hint(hidden):
+    """情境修整 43 再修：預設只列全隊加我的時濾掉的同事個人件（範圍內、還開著）→ {"total","by","say"}；沒有回 None。"""
+    by = {}
+    for it in hidden:
+        for name in _names(it.get("whose")):
+            by[name] = by.get(name, 0) + 1
+    if not hidden:
+        return None
+    text = "、".join(f"{k} {v}" for k, v in sorted(by.items(), key=lambda kv: (-kv[1], kv[0])))
+    return {"total": len(hidden), "by": by, "say": HIDDEN_SAY.format(n=len(hidden), by=text)}
+
+
 def _list(vault, args, as_json):
     from kb._lib import entities
     start = agenda.parse_date(args.date_from).isoformat() if args.date_from else None
     end = agenda.parse_date(args.date_to).isoformat() if args.date_to else None
     keys = _keys(vault, args.entity) if args.entity else None
     items = agenda.load(vault)["items"]
-    if not args.all:
-        items = agenda.visible(vault, [i for i in items if i.get("status") == "open"])
+    if args.person:  # 情境修整 43：問同事的事不靠模型在長清單裡篩；不經 visible（個人的照列）
+        who = _person(vault, args.person)
+        items = [i for i in items if i.get("status") == "open" and who in _names(i.get("whose")) + _names(i.get("owner"))]
+    hidden = []
+    if not args.person and not args.all:
+        opened = [i for i in items if i.get("status") == "open"]
+        items = agenda.visible(vault, opened)
+        shown = {id(i) for i in items}
+        hidden = [i for i in opened if id(i) not in shown]  # 同事個人的（多人時才有）
     items = [i for i in items if _in_range(i, start, end)]
+    hidden = [i for i in hidden if _in_range(i, start, end)]
     if keys is not None:
         items = [i for i in items if any(entities.key(n) in keys for n in i.get("entities") or [])]
+        hidden = [i for i in hidden if any(entities.key(n) in keys for n in i.get("entities") or [])]
+    hint = _hidden_hint(hidden)
     if args.tag:  # 都要有（D-553）
         want = {agenda.tag_key(agenda._tag(t)) for t in args.tag}
         items = [i for i in items if want <= {agenda.tag_key(t) for t in i.get("tags") or []}]
@@ -702,17 +748,24 @@ def _list(vault, args, as_json):
                                          i.get("time") or "", i.get("id", "")))
     conflicts = streams.conflicts_of(vault, "agenda")
     if as_json:
-        print(json.dumps({"items": [dict(agenda.public(i), links=agenda.public_links(rel[i.get("id")])) for i in items],
-                          "conflicts": conflicts}, ensure_ascii=False))
+        out = {"items": [dict(agenda.public(i), links=agenda.public_links(rel[i.get("id")])) for i in items],
+               "conflicts": conflicts}
+        if hint:
+            out["hidden_personal"] = hint
+        print(json.dumps(out, ensure_ascii=False))
         return 0
     if not items:
         print("日程是空的")
+        if hint:
+            print(hint["say"])
         return 0
     for it in items:
         names = it.get("entities") or []
         print(f"- {_rank(it)}{_when(it)}{agenda.KIND_TEXT.get(it['kind'], it['kind'])} {it['text']}"
               + (f"（{'、'.join(names)}）" if names else "") + (f"（負責：{'、'.join(it['owner'])}）" if it.get("owner") else "")
               + _progress(it) + _marks(conflicts, it) + _more(it) + _waits(rel[it.get("id")]) + _clash(conflicts, it) + agenda.repeat_suffix(it) + _suffix(it))
+    if hint:
+        print(hint["say"])
     return 0
 
 

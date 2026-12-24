@@ -97,7 +97,8 @@ def _scan(vault, args, as_json):
     from kb._lib import config
     ni = config.not_ingest_machine(vault)
     if ni:  # 裁定 6：不是整理台不掃（清冊與卡由整理台更新）；跟 todo 同一段，skill 照念後停
-        print(json.dumps({"not_ingest_machine": ni}, ensure_ascii=False) if as_json else ni["say"])
+        print(json.dumps({"not_ingest_machine": ni, "scanned": False, "said": config.NOT_SCANNED}, ensure_ascii=False)
+              if as_json else f"{config.NOT_SCANNED}；{ni['say']}")
         return 0
     sources = sources_lib.load(vault)
     only = None

@@ -16,6 +16,7 @@ from pathlib import Path
 from kb._lib import card_index, config, entities, profile
 
 NOTHING = "沒有登記這個名稱，也沒有卡提到它"
+UNLINKED = "卡還沒連到這個名字：照 mentions 那幾張卡答，不說沒有卡"  # 情境測試第 21 項（answer skill 字數滿了，指示放在回傳）
 REDO = "依據變了，要用就重算："
 
 
@@ -23,7 +24,17 @@ def _brief_entity(vault, e, prof):
     from kb._lib import synthesis
     return {"name": e["name"], "type": e.get("type"), "category": synthesis.category_text(prof, e.get("type")),
             "self": entities.is_self(e), "aliases": list(e.get("aliases") or []),
-            "progress": e.get("progress") if e.get("progress") and entities.is_matter(vault, e) else None}
+            "progress": e.get("progress") if e.get("progress") and entities.is_matter(vault, e) else None} | _colleague(vault, e)
+
+
+def _colleague(vault, e):
+    """情境修整 44：多人時第五節的其他成員是同事，不是「你自己」；這台的人、公司、單人照舊。"""
+    from kb._lib import people
+    if not entities.is_self(e):
+        return {}
+    mine = people.me(vault)
+    member = people.member_of(vault, e["name"]) if mine else None
+    return {"self": False, "colleague": True} if member and member != mine else {}
 
 
 def _agenda(vault, name):
@@ -151,6 +162,13 @@ def lookup(vault, query):
         out["findings"] = [_finding(findings.brief(vault, c, titles, ctx)) for c in finds]
     out["agenda"] = _agenda(vault, name)
     out["in_progress"] = [r for r in cards.wip(vault, sorted_=sorted_) if name in r["entities"]]  # 製作中（D-525）
+    if not out["cards"]:  # 情境測試第 21 項：卡做的時候名字還沒登記、卡上沒掛它，照名字找、標還沒連上
+        found = mentions(vault, name)
+        if found:
+            limit = config.get(vault, "lookup_mentions_max")
+            out.update(mentions=found[:limit], mentions_total=len(found), unlinked=UNLINKED)
+        elif not out["in_progress"]:  # 也沒卡提到：可能還在整理（第 5 項，跟沒登記同一條 #37）
+            out["in_progress"], out["in_progress_total"] = wip_hint(vault, [name], [name], sorted_=sorted_)
     return out
 
 

@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from kb import inventory_cli
-from kb._lib import changes_list, inventory, ledger
+from kb._lib import changes_list, config, inventory, ledger
 from kb._lib import sources as sources_lib
 
 SHOW = 10
@@ -22,6 +22,7 @@ HEADER = "跟上次掃描比（還沒套用）："
 INCOMPLETE = "（來源很大還沒比完，數字是比到的部分）"
 NOTHING = "跟上次掃描時相同，沒有變動。"
 FOOTER = "要套用請跑 kb inventory scan。"
+NI_WAITING = "有 {n} 份新檔或改過的檔，等那台整理"
 
 
 def add_arguments(sub):
@@ -227,6 +228,11 @@ def run(args):
         return _moved(vault, report, getattr(args, "json", False))
     if getattr(args, "json", False):
         print(json.dumps(inventory.public(report), ensure_ascii=False))
+        return 0
+    ni = config.not_ingest_machine(vault)
+    if ni:  # 情境修整 39：非整理台比照 cards todo，只講交接句與幾份等那台整理（不列不見、來源、不叫跑 scan）
+        n = len(report["added"]) + len(report["modified"])
+        print("\n".join([ni["say"] + config.last_run(vault, ni["folder"])] + ([NI_WAITING.format(n=n)] if n else [])))
         return 0
     print("\n".join(lines(report, 10 ** 9 if args.all else SHOW)))
     return 0

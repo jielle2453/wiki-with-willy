@@ -229,6 +229,12 @@ def _load(vault):
     return asks, hidden + more_aside, tell, current_keys, seen, expired
 
 
+NOT_CARRIED = ("agenda_owner",)
+NOT_LATER = ("pending_lint",)  # 健檢類：留給 --all、待處理頁、健檢、首頁
+NOT_HERE = ("name", "pending_unreadable", "missing", "credential_same_kind")
+ORDER = "先把答案完整講完；要問的最多一題、放在最後，不能取代答案"
+
+
 def about(vault, names):
     """沒帶 --all 的那一路（kb asks --about，與 kb lookup 順帶的，#46）：{"asks","later","others","tell"}（有關掉的多 expired）；
     回過的題記進 asks_seen（同 session 不再回）。"""
@@ -236,11 +242,18 @@ def about(vault, names):
     sid = turn.SESSION or ""
     ents, files = _scope(vault, names)
     told = {a["key"] for a in asks if sid and sid in (seen.get(a["key"]) or {}).get("sessions", [])}
-    chosen, later, others = _pick([a for a in asks if a["key"] not in told], ents, files)
+    skip = set(NOT_CARRIED)  # 情境測試第 29、35 項：整批的整理題不接在問答後面，留給「整理一下」與 --all
+    if config_lib.not_ingest_machine(vault):  # 第 16、45 項：整理類的題（名字、讀不到、原檔不見、密碼檔）是整理台的事，只在 --all 問
+        skip.update(NOT_HERE)
+    asks = [a for a in asks if a.get("kind") not in skip]
+    pool = [a for a in asks if a["key"] not in told]
+    chosen, later, others = _pick(pool, ents, files)
+    if later and later.get("kind") in NOT_LATER:  # 情境修整 38：維護題不當 later，換下一題不是的
+        later = next((a for a in pool if a not in chosen and a.get("kind") not in NOT_LATER), None)
     shown = chosen + ([later] if later else [])
     plan.renumber(shown)
     _record_seen(vault, shown, current_keys - set(expired), sid)
-    out = {"asks": chosen, "later": later, "others": others, "tell": tell}
+    out = {"asks": chosen, "later": later, "others": others, "tell": tell, "order": ORDER}
     if expired:
         out["expired"] = expired
     return out
@@ -255,6 +268,8 @@ def end_lines(out):
     lines = (["回答末尾要問："] + lines) if lines else []
     if out.get("later"):
         lines.append(f"一段事說完再問：{out['later']['question']}")
+    if lines:
+        lines.insert(0, ORDER)
     if out["tell"]:
         lines += ["回答末尾要說："] + list(out["tell"])
     return lines

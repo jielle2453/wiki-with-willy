@@ -201,12 +201,27 @@ def _brief(data):
     return out
 
 
+NI_KEYS = ("plan", "asks", "tell", "announce", "set_aside")
+
+
 def _todo(vault, args, as_json):
     data = cards.todo(vault, sources_lib.load(vault))
     try:  # 回合狀態：記了才認得出「整理中被按停止」（D-156）；記不到不擋 todo
         turn.mark(vault, "ingest")
     except OSError:
         pass
+    ni = data.get("not_ingest_machine")
+    if ni:  # 情境測試第 3、11、23、25 項：非整理台只留交接句與名字（檔案分桶是整理台的事，這台的清冊沒掃）
+        ni = dict(ni, say=ni["say"] + config.last_run(vault, ni["folder"]))
+        if as_json:
+            print(json.dumps({k: data[k] for k in NI_KEYS if k in data} | {"not_ingest_machine": ni}, ensure_ascii=False))
+        else:
+            # 情境修整 40 b：數字照 plan 的 names（跟 JSON 同一份）；asks 沒列的是先放著的（D-226）
+            names = sum(len(s.get("names") or []) for s in data["plan"] if s.get("step") == "names")
+            later = names - sum(1 for a in data["asks"] if a.get("kind") == "name")
+            line = f"要確認的新名字 {names} 個" + (f"（{later} 個先放著）" if later > 0 else "")
+            print("\n".join([ni["say"]] + ([line] if names else [])))
+        return 0
     if as_json:
         out = data if args.full else _brief(data)
         extra = batches.custom(vault)

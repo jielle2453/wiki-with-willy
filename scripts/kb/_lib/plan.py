@@ -50,6 +50,9 @@ RESUME_NOTE = "這個對話說過停：客戶說「整理」「繼續整理」�
 PAUSED_NOTE = "上一次整理停在一半：客戶說好、「整理」「繼續整理」才跑 do 接著做；沒說就不做，照常回答，不要說她按了停止"  # #85 裁定 7
 NAMES = "names"
 NAMES_DO = "到門檻的新名字：有把握的 kb entity accept，有疑慮的留給 asks"  # D-202
+# 非整理台不讀外掛檔（情境修整 40）：carding.md 第十一節的判斷縮成一句
+NAMES_DO_NI = ("照掛的卡判斷：看得清楚的 kb entity accept；可能跟已登記的同一個（先 kb entity list 比）、分不清人或公司或案子、"
+               "只出現一次像打錯或縮寫的不動，留給 asks")
 JUDGED_TELL = "名字有把握的我直接登記了 {n} 個（{names}）；要看名單或有不對的跟我說"
 JUDGED_SHOWN = 5
 TAGGED_TELL = "{name}標了：{what}"  # 標籤字典第五節（D-238）：這一回合標籤正本多了的詞（D-505，沒有綜合卡的也講）
@@ -144,9 +147,12 @@ def build(out, vault, config, tell_all=True):
     ni = config.not_ingest_machine(vault)
     if ni:  # 不是整理台（D-603、D-605）：不給做卡、綜合卡、搬卡、清卡的步驟（裁定 4：purge 也不留），不催整理；口述、問答照舊
         # #116 裁定 7 甲補：names 照留（只寫實體串流）；原檔不見的題拿掉（答了要 cards drop，這台會拒）
-        asks = [a for a in got["asks"] if a.get("id") != "batch" and a.get("kind") != "missing"]
-        got = dict(got, plan=[s for s in got["plan"] if s.get("step") == NAMES],
-                   asks=_number(asks) if len(asks) != len(got["asks"]) else asks)
+        # 情境修整 41：誰負責的題也不問；39：tell 只留這一回合做了什麼，不帶整理狀態（不製卡、讀不到、待處理頁）
+        asks = [a for a in got["asks"] if a.get("id") != "batch" and a.get("kind") not in ("missing", "agenda_owner")]
+        names = [{k: v for k, v in s.items() if k != "read"} | {"do": NAMES_DO_NI}
+                 for s in got["plan"] if s.get("step") == NAMES]  # 40：判斷寫在 do，不叫讀外掛檔
+        got = dict(got, plan=names, asks=_number(asks) if len(asks) != len(got["asks"]) else asks,
+                   tell=agenda.tell_lines(vault) + _judged_tell(vault) + _tagged_tell(vault))
         if tell_all:
             got.update(announce=None, not_ingest_machine=ni)
     return got
@@ -170,7 +176,7 @@ def _build(out, vault, config, tell_all):
 
 
 UNATTENDED_STEPS = ("sync", "dispatch")
-UNATTENDED_SKIP = {NAMES: "新名字要人判斷", UNLOCK_STEP: "有密碼", "cards": "線上文件或密碼檔要人在", "resume": "對話裡說過停",
+UNATTENDED_SKIP = {NAMES: "新名字要你確認（做卡照常登記、掛上）", UNLOCK_STEP: "有密碼", "cards": "線上文件或密碼檔要人在", "resume": "對話裡說過停",
                    "purge": "清排除夾等有人在", "purge_synthesis": "清排除夾等有人在"}
 
 
@@ -178,7 +184,7 @@ def _unattended(full):
     """定時自動整理（B-821 第 2 點）：只做 sync、dispatch；要問人的留給下次有人的對話（那時 cards todo 會再算出來），
     不問、不 announce；跳過的步驟放 skipped_steps：[{"step","n"（那步的 items，_plan 給的都是份數）,"why"}]（不放 skipped，那是 todo 的檔案分桶，#114、D-596）。"""
     keep = [s for s in full if s["step"] in UNATTENDED_STEPS]
-    skipped = [{"step": s["step"], "n": s["items"], "why": UNATTENDED_SKIP.get(s["step"], "要人在"), "examples": _examples(s)}
+    skipped = [{"step": s["step"], "n": s["items"], "why": UNATTENDED_SKIP.get(s["step"], "要人在"), "examples": _examples(s), "ids": _ids(s)}
                for s in full if s["step"] not in UNATTENDED_STEPS]
     return {"plan": keep, "asks": [], "tell": [], "announce": None, "set_aside": [], "unattended": True,
             "skipped_steps": skipped}
@@ -193,6 +199,13 @@ def _examples(step):
     got += [f.get("name") if isinstance(f, dict) else None for f in step.get("files") or []] if not step.get("labels") else []
     got += step.get("labels") or []
     return [str(x) for x in got if x][:EXAMPLES]
+
+
+def _ids(step):
+    """跳過那步的每一份（不截）：名字用 id（沒有用名字）、檔用 id 或 key；自動整理勾掉後比有沒有新的（情境修整丙補）。"""
+    got = [n.get("id") or n.get("name") for n in step.get("names") or [] if isinstance(n, dict)]
+    got += [(f.get("id") or f.get("name")) if isinstance(f, dict) else f for f in step.get("files") or []]
+    return sorted({str(x) for x in got if x})
 
 
 def _label(item):

@@ -49,7 +49,7 @@ from pathlib import Path
 from kb._lib import cmdparse, config, credentials, sources as sources_lib
 from kb._lib.areas import HOLD_DIR
 from kb._lib.paths import disk_case, inside, normalize, plugin_root
-from kb._lib import machine
+from kb._lib import machine, paths as paths_lib
 
 Decision = namedtuple("Decision", "decision zone reason_code reason ledger_rows vault")
 
@@ -136,7 +136,7 @@ def _lexists(p):
 
 
 def _realpath(p):
-    return os.path.realpath(disk_case(p))
+    return paths_lib.realpath(disk_case(p))
 
 
 def _odd_segments(target):
@@ -3969,7 +3969,8 @@ def decide(payload):
     global _OUTER_SEEN
     _OUTER_SEEN = {}  # 上層 vault 每次判斷重新找、這一次裡重用；結束就關掉
     try:
-        return _decide(payload)
+        with paths_lib.remembering():  # 同一條路徑的 realpath 這次判斷內只問一次（丁）
+            return _decide(payload)
     finally:
         _OUTER_SEEN = None
 

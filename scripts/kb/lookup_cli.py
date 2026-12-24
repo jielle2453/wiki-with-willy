@@ -28,6 +28,8 @@ def add_arguments(sub):
 def _kind(e):
     if e.get("self"):
         return "你自己"
+    if e.get("colleague"):
+        return "同事"
     text = e.get("type") or ""
     if e.get("progress"):
         text += f"，{entities.PROGRESS_TEXT.get(e['progress'], e['progress'])}"
@@ -94,6 +96,11 @@ def _lines(got):
         out.append("標籤：" + "；".join(tags))
     if got["cards"]:
         out += ["檔案卡："] + [_card_line(c) for c in got["cards"]]
+    elif got.get("unlinked"):  # 情境測試第 21 項
+        out.append(f"有 {got['mentions_total']} 張卡提到「{e['name']}」，還沒連到這個名字（照這幾張答）：")
+        out += [f"- {m['title']}（{m['where']}）" for m in got["mentions"]]
+        if got["mentions_total"] > len(got["mentions"]):
+            out.append(f"……還有 {got['mentions_total'] - len(got['mentions'])} 張")
     if got["statements"]:
         out += ["口述："] + [f"- {s['date']} {s['text']}" + (f"（{s['said']}）" if s.get("said") else "")  # 多人帶誰說的（#43）
                            for s in got["statements"]]
@@ -114,7 +121,9 @@ def _lines(got):
             if i.get("start"):
                 when = f"{agenda.with_weekday(i['start'])}～{when}"
             out.append(f"- {when}{agenda.clock_text(i) + ' ' if i.get('time') else ''}{i['kind']} {i['text']}")
-    if got.get("in_progress"):  # 製作中（D-525）：還沒整理，問到讀原檔
+    if "in_progress_total" in got:  # 沒卡也沒卡提到：可能還在整理（情境測試第 5 項，同沒登記那條）
+        out += wip_lines(got)
+    elif got.get("in_progress"):  # 製作中（D-525）：還沒整理，問到讀原檔
         out.append("製作中：" + "、".join(cards.wip_label(r) for r in got["in_progress"]))
     return out
 

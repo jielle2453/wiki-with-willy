@@ -27,6 +27,7 @@ SOURCE = "session"  # log 的 source；turn.py 改成 "turn"
 
 WIP_LINE = "有 {n} 份新放或改過（製作中）：不整理、不跟客戶提；先回答她這句，回答完再跑 kb inventory scan 記進清冊；問到這幾份讀原檔答。"  # D-525
 COLLEAGUE = "（可能是同事動的，不是這台使用者的意思，別從中推測他的偏好）"  # 多人共用 2 第 10 點（D-334(3)）
+WIP_LINE_NI = "有 {n} 份新放或改過，整理台會做：不整理、不跟客戶提；問到這幾份讀原檔答。"  # 非整理台不叫掃（情境測試第 29、35 項）
 MISSING_LINE = "有 {n} 份不見：先回答她這句，回答完再跑 kb inventory scan、kb cards sync 拿掉卡；不派整理、不做卡。"
 NAMES_SHOWN = 3
 WIP_DAILY = "製作中 {n} 份：{names}；跟客戶說一句還有這幾份沒整理、要整理說一聲，不問、不追。"  # D-525 第 5 點
@@ -42,6 +43,8 @@ MISSING_SOURCES_SHOWN = 3
 MISSING_SOURCE_TEAM = "這台找不到來源「{alias}」（預設在 {spec}），請問她這台的「{alias}」在哪，答了跑 kb folders locate {alias} <路徑>。"  # 多人共用 2 第 3 點
 LEARNING_LINE = "這台第一次用，還在認檔案，好了再報變動；先不整理、不跟客戶提變動。"  # D-300
 WHO_LINE = "這台第一次用，請先問她這台電腦是誰在用（預設 {name}），答了跑 kb who set <名字>。"  # D-286
+ME_LINE = ("現在跟你講話的是{name}：「我」「我的事」就是{name}；問她的事先列負責人是{name}的、再列沒寫負責人的，"
+           "別人的不列（她問全部才列）；記她自己的事負責人寫{name}，不反問。")  # 情境測試第 4、18 項
 CARD_EDITS_LINE = "客戶在 Obsidian 改了 {n} 張卡（kb cards edits）：先照 note skill 處理完再回答；那是客戶的意思，照做、不跟客戶提指令名。"  # D-270
 PROFILE_CHANGED = "設定檔被手改了（{summary}）：跑 kb profile apply 套用；做完照核心規則講發現什麼、推測使用者的意思、做了什麼。"
 PROFILE_ERROR = "設定檔有改但讀不懂：{error}；改好下次再問"
@@ -288,12 +291,14 @@ def change_lines(vault, told_files=()):
     def fresh(kind, uris):
         return [u for u in dict.fromkeys(uris) if key(kind, u) not in seen]
     changed = [u for u in report["added"] + report["modified"] if inventory.uri_key(u) not in skip]
-    groups = (("wip", fresh("wip", changed)), ("missing", fresh("missing", report["missing"])))
+    from kb._lib import config
+    here = config.ingest_here(vault)  # 非整理台：不見的留給整理台、不提；製作中不叫掃（情境測試第 29、35 項）
+    groups = (("wip", fresh("wip", changed)), ("missing", fresh("missing", report["missing"]) if here else []))
     lines, keys = [], []
     for kind, uris in groups:
         if not uris:
             continue
-        line = WIP_LINE.format(n=len(uris)) if kind == "wip" else MISSING_LINE.format(n=len(uris))
+        line = (WIP_LINE if here else WIP_LINE_NI).format(n=len(uris)) if kind == "wip" else MISSING_LINE.format(n=len(uris))
         if any(_colleague_uri(vault, sources, u) for u in uris):  # 多人時共用夾裡的變動：不說「你」、不掛這台的人
             line += COLLEAGUE
         lines.append(line)
@@ -315,7 +320,10 @@ def line_drift(vault):
 
 def line_moved_files(vault, told):
     """認出搬動時印給 AI 的一行（放寬丙 5-3）：整夾搬算一件（cards.group_moves）；同一件同一個對話只講一次（鍵記進 told，
-    「moved|舊|新」）。沒有新的件回 None；回 (句子, 新鍵清單)。"""
+    「moved|舊|新」）。沒有新的件回 None；回 (句子, 新鍵清單)。非整理台回 None（改掛、掃清冊是整理台的事）。"""
+    from kb._lib import config
+    if not config.ingest_here(vault):
+        return None
     got = file_compare(vault)
     if got is None or not got[1]["moved"]:
         return None
@@ -387,6 +395,14 @@ def line_who(vault):
     if not people.multi(vault) or people.me(vault):
         return None
     return WHO_LINE.format(name=people.default_name(vault) or "（沒有，請她說）")
+
+
+def line_me(vault):
+    """情境測試第 4、18 項：多人而這台記了是誰，開場明講現在講話的是誰；單人、沒記不印。"""
+    from kb._lib import people
+
+    name = people.me(vault)
+    return ME_LINE.format(name=name) if name else None
 
 
 def _team_missing(vault, got_sources, report):

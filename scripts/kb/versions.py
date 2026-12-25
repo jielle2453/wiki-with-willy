@@ -452,7 +452,7 @@ def _locked_file(vault, target, delete_outputs, sources):
         if e.get("action") == "create":
             if _is_output(vault, rel, sources, ai_keys) and not delete_outputs:
                 continue  # 成品留著，不動它
-        elif not (target["dir"] / "files" / e.get("path")).is_file():
+        elif not turn.backup_file(target["dir"], e.get("path")).is_file():
             continue  # 備份不在，不會寫它
         if not _writable(p):
             return now
@@ -1115,7 +1115,7 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
             if ext is None:
                 lost.append(uri)
                 continue
-            src = target["dir"] / "files" / recorded
+            src = turn.backup_file(target["dir"], recorded)
             if action in ("modify", "delete"):
                 if not src.is_file():
                     lost.append(uri)
@@ -1139,7 +1139,7 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
         dst = machine.at(vault, rel)
         is_z3 = _is_output(vault, rel, sources, ai_keys)
         if action in ("modify", "delete"):
-            src = target["dir"] / "files" / recorded
+            src = turn.backup_file(target["dir"], recorded)
             if not src.is_file():
                 lost.append(rel)
                 continue
@@ -1484,7 +1484,8 @@ def _conflict_entry(it, hits, by_turn, vault=None):
     """conflict 一項：then（那一句做了什麼）、later（之後誰在哪一句改成什麼）、now（現在的值或位置）。"""
     then = {"op": it["op"], "from": it["what"], "to": _uri_name(it["to"]) if it["to"] else None}
     if it["src"] == "manifest" and it["copy"]:
-        then = {"op": it["op"], "backup": f"{turn.VERSIONS_REL.as_posix()}/{it['turn']}/files/{it['row']['path']}"}
+        then = {"op": it["op"], "backup": turn.backup_shown(vault, it["turn"], it["row"]["path"]) if vault is not None
+                else f"{turn.VERSIONS_REL.as_posix()}/{it['turn']}/files/{it['row']['path']}"}
     elif it["src"] == "record":
         then = {"op": it["op"], "key": it["key"], "old": it["old"], "new": it["new"]}
     later = []
@@ -1542,14 +1543,14 @@ def _other_changed(vault, it):
     if not rel or not isinstance(rel, str):
         return None
     try:
-        backup = machine.at(vault, turn.VERSIONS_REL) / it["turn"] / "files" / rel if it.get("copy") else None
+        backup = turn.backup_file_of(vault, it["turn"], rel) if it.get("copy") else None
         got = refresh.other_changed(vault, it["turn"], rel, backup)
     except Exception as e:  # noqa: BLE001  比不出來就照原本的退
         ledger.log_error(vault, f"退回前比別人改過失敗：{type(e).__name__}: {str(e)[:100]}", source="versions")
         return None
     if got is None:
         return None
-    then = {"op": it["op"], "backup": f"{turn.VERSIONS_REL.as_posix()}/{it['turn']}/files/{rel}"}
+    then = {"op": it["op"], "backup": turn.backup_shown(vault, it["turn"], rel)}
     return {"item": it["item"], "why": "later", "then": then,
             "later": [{"side": "other", "who": got["who"], "via": got["via"], "said": f"{got['who']}改過"}], "now": rel,
             "done": got["done"], "copy": got["copy"]}

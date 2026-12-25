@@ -1219,7 +1219,7 @@ def _backup_tree(vault, sources, path, turn_id):
             turn.backup(vault, "/".join(_parts(vault, f)), turn_id, action="delete")
         else:
             turn.backup_source(vault, f, None, turn_id, sources)
-        kept = turn.turn_dir(vault, turn_id) / "files" / _backup_key(vault, sources, f)
+        kept = turn.backup_file(turn.turn_dir(vault, turn_id), _backup_key(vault, sources, f))  # 短代號的也認（D-607）
         ok = ok and kept.is_file() and _same_content(f, kept)
     return ok
 

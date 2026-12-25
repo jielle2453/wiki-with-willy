@@ -1,6 +1,8 @@
 """回合：每句話一個回合（D-074）。目前回合按 session 存 .system/turns/<sid>.json，另有 current.json 給 CLI。
 回合備份住 .system/versions/<turn>/：turn.json、manifest.jsonl（一行一檔）、files/<rel>（modify 與 delete 的舊版）、
 folders.jsonl（kb 程式改的資料夾，一行一個動作，D-142）。
+備份檔完整路徑會超過 BACKUP_PATH_MAX 的改存 files/_k/<sha256(rel) 前 16 碼><副檔名>，manifest 那行多 key（D-607）；
+存哪只由 _store_at 決定，找舊版一律經 backup_file（舊位置有就用、沒有看短代號）。
 綜合卡大改動攔截拿掉了（放寬丙 5，D-322 第 18 件）：改了幾張只記進 ai_synthesis（工作日誌程式段記張數），不擋；舊回合檔的 approved 欄略過。
 相對路徑保留原始大小寫（I-027：paths.normalize 會小寫，備份與還原不能用它）。
 整批製卡（card-maker，D-195）：kb.py 收全域 --turn 時 OVERRIDE 是那個回合，current() 回它、這次呼叫的備份都進它；
@@ -10,6 +12,7 @@ folders.jsonl（kb 程式改的資料夾，一行一個動作，D-142）。
 touched 是這一句查過、動過的實體與檔（kb lookup、convert、cards 在對話裡跑時記），kb asks 照它判斷哪些題跟這一句有關。
 """
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -23,6 +26,8 @@ from kb._lib import machine
 
 TURNS_REL = Path(".system") / "turns"
 VERSIONS_REL = Path(".system") / "versions"
+BACKUP_PATH_MAX = 240  # D-607：備份檔完整路徑超過這個字數改存短代號（Windows 上限 260，留餘地；非 Windows 也照這條）
+KEY_DIR = "_k"
 CURRENT_NAME = "current.json"
 BACKUP_FAILED_REASON = "備份失敗，這次不寫。說「檢查」我看原因"
 LOCK_BUSY_REASON = "上一步還在寫或剛被中斷，鎖還沒放開，這次先不寫；再說一次就好"  # #110 裁定 28
@@ -628,6 +633,54 @@ def entries(vault, turn_id):
     return rows
 
 
+KEY_EXT_MAX = 16  # 副檔名比這長（檔名裡的點不是副檔名）就不帶，短代號才真的短
+
+
+def backup_key(rel):
+    """短代號（D-607）：sha256(rel) 前 16 碼加原副檔名；由 rel 算得出來，manifest 壞一行也找得回。
+    rel 先換成回合備份的鍵寫法（machine.logical，同 backup），寫的與找的算出同一個。"""
+    rel = machine.logical(str(rel).replace("\\", "/"))
+    ext = os.path.splitext(rel.rsplit("/", 1)[-1])[1]
+    return hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16] + (ext if len(ext) <= KEY_EXT_MAX else "")
+
+
+def _store_at(vdir, rel):
+    """寫的那邊唯一決定存哪：(位置, key)。完整路徑會超過 BACKUP_PATH_MAX 才改存 files/_k/<key>，否則照舊（key 是 None）。"""
+    plain = Path(vdir) / "files" / rel
+    if len(os.path.abspath(plain)) <= BACKUP_PATH_MAX:
+        return plain, None
+    key = backup_key(rel)
+    return Path(vdir) / "files" / KEY_DIR / key, key
+
+
+def _is_file(p):
+    try:
+        return os.path.isfile(p)
+    except (OSError, ValueError):
+        return False
+
+
+def backup_file(vdir, rel):
+    """回合夾 vdir 裡 rel 那份舊版的實際位置（D-607）：舊位置有就用、沒有看短代號；兩邊都沒有回舊位置（呼叫端照舊 is_file 判斷）。"""
+    plain = Path(vdir) / "files" / rel
+    if _is_file(plain):
+        return plain
+    keyed = Path(vdir) / "files" / KEY_DIR / backup_key(rel)
+    return keyed if _is_file(keyed) else plain
+
+
+def backup_file_of(vault, turn_id, rel):
+    """同 backup_file，給回合編號。"""
+    return backup_file(machine.at(vault, VERSIONS_REL) / turn_id, rel)
+
+
+def backup_shown(vault, turn_id, rel):
+    """給人看的備份位置（.system/versions/<回合>/files/…，短代號的照實寫 _k/<key>）。"""
+    vdir = machine.at(vault, VERSIONS_REL) / turn_id
+    tail = backup_file(vdir, rel).relative_to(vdir / "files").as_posix()
+    return f"{VERSIONS_REL.as_posix()}/{turn_id}/files/{tail}"
+
+
 def backup(vault, rel, turn_id, action=None, by=None, link_from=None):
     """寫入前把舊版複製到 versions/<turn_id>/files/<rel>，manifest 追加一行。同回合同路徑只做第一次；第二次以後只在
     writes.jsonl 記這次寫的時間（#20 裁定 4，manifest 不動）。
@@ -664,7 +717,7 @@ def backup(vault, rel, turn_id, action=None, by=None, link_from=None):
         action = action or ("modify" if exists else "create")
         row = {"path": rel, "action": action, "time": _now().strftime("%Y-%m-%dT%H:%M:%S")}
         if exists:
-            _keep_old(target, vdir / "files" / rel, link_from, row)
+            _keep_backup(vdir, rel, target, link_from, row)
         if by:
             row["by"] = by
         _append_line(manifest, row)
@@ -675,6 +728,14 @@ CLOUD_ATTRS = 0x400 | 0x1000 | 0x40000 | 0x80000 | 0x100000 | 0x400000  # 重解
 
 def _cloud(path):
     return bool(getattr(os.stat(path), "st_file_attributes", 0) & CLOUD_ATTRS)
+
+
+def _keep_backup(vdir, rel, src, link_from, row):
+    """存舊版：位置照 _store_at；用了短代號，row 記 key（D-607）。"""
+    dst, key = _store_at(vdir, rel)
+    if key:
+        row["key"] = key
+    _keep_old(src, dst, link_from, row)
 
 
 def _keep_old(src, dst, link_from, row):
@@ -727,7 +788,7 @@ def backup_source(vault, target, cwd, turn_id, sources=None, link_from=None):
         exists = src_file.is_file()
         row = {"path": key, "uri": uri, "action": "modify" if exists else "create", "time": _now().strftime("%Y-%m-%dT%H:%M:%S")}
         if exists:
-            _keep_old(src_file, vdir / "files" / key, link_from, row)
+            _keep_backup(vdir, key, src_file, link_from, row)
         _append_line(manifest, row)
     return uri
 

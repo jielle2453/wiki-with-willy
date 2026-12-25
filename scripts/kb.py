@@ -10,4 +10,4 @@ for _stream in (sys.stdout, sys.stderr):  # pythonw 跑的（電腦排程的背�
 from kb.cli import main  # noqa: E402
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(watch=True))

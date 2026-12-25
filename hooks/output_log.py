@@ -171,8 +171,8 @@ def _record_base(vault, rel, turn_id, notify=True):
 
 
 def _backup_of(vault, rel, turn_id):
-    from kb._lib import machine, turn
-    return machine.at(vault, turn.VERSIONS_REL) / turn_id / "files" / rel  # 回合備份在這台的夾（#110）
+    from kb._lib import turn
+    return turn.backup_file_of(vault, turn_id, rel)  # 回合備份在這台的夾（#110）；短代號的也認（D-607）
 
 
 def _entity_names(path):

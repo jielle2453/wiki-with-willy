@@ -92,7 +92,7 @@ class Ledger:
     # ---------- 備份與「改完的樣子」 ----------
 
     def backup_file(self, tid, path):
-        return machine.at(self.vault, turn.VERSIONS_REL) / tid / "files" / path
+        return turn.backup_file_of(self.vault, tid, path)  # 短代號的也認（D-607）
 
     def _backup_index(self):
         if self._backups is None:

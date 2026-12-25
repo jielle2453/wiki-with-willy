@@ -166,7 +166,7 @@ def _touch(vault, agent_id):
         ledger.log_error(vault, f"批次 last_seen 沒記到：{type(e).__name__}: {e}", source="kb")
 
 
-def main(argv=None):
+def main(argv=None, watch=False):
     raw = sys.argv[1:] if argv is None else list(argv)
     if raw[:1] == ["selftest"] and all(a == "--json" for a in raw[1:]):
         # 不建整個 parser（那會先 import 每個子命令模組）：某個模組 import 壞了，自我檢查也要回 step import（換版前先驗新版 裁定 1）
@@ -199,6 +199,7 @@ def main(argv=None):
     module = importlib.import_module(module_name)
     from kb._lib import profile, web_read
     scope = profile.call_scope() if web_read.in_process(raw) else contextlib.nullcontext()  # #112 第 2 點：只讀才記 stat
+    dog = _watchdog(args) if watch else None  # 只有 kb.py 指令列（第 46 項）
     try:
         with scope:
             return module.run(args)
@@ -208,6 +209,119 @@ def main(argv=None):
             raise
         print(line)
         return 3
+    finally:
+        _unleash(dog)
+
+
+# 第 46 項：本來幾秒的短指令卡住（串流碟上某個檔案呼叫不回）就把堆疊寫進這台的 hook-errors.log 後結束，不讓一支 kb 握著鎖幾十分鐘。
+# 只從 kb.py 指令列進來的設（網頁伺服器、google 同步在行程內叫 main 的不設：_exit 會帶走整個伺服器）。
+# 值是不設的子子命令（會掃整庫的）；不在表上的不設（changes 要算指紋、背景比對本來就可跑到 30 分鐘，不放）。
+WATCHDOG = {"agenda": (), "entity": ("rebuild", "clean"), "pending": (), "journal": (), "asks": (), "lookup": (), "who": ()}
+WATCHDOG_SECONDS = 300
+WATCHDOG_ENV = "WILLY_WATCHDOG_SECONDS"  # 測試調秒數；0 關掉
+WATCHDOG_BACKSTOP = 30  # 主執行緒握著 GIL 時 Python 的計時器跑不了：再過這麼久由 faulthandler 自己的執行緒寫堆疊結束
+WATCHDOG_VAULT_WAIT = 10  # 逾時後寫庫裡那份 log 最多等這麼久（串流碟可能整個不回），之後照樣結束
+
+
+def _watchdog(args):
+    """白名單指令設看門狗，回 _Dog；不設或設不起來回 None（指令照常跑）。
+    先只碰 %TEMP%（不碰串流碟）把計時器設好；庫在哪、寫庫裡的 log 都等逾時才做。"""
+    skip = WATCHDOG.get(args.command)
+    sub = getattr(args, f"{args.command}_command", None)
+    if skip is None or sub in skip:
+        return None
+    try:
+        seconds = float(os.environ.get(WATCHDOG_ENV, WATCHDOG_SECONDS))
+        if not 0 < seconds < 86400:
+            return None
+    except ValueError:
+        seconds = WATCHDOG_SECONDS
+    try:
+        return _Dog(args, " ".join(x for x in (args.command, sub) if x), seconds)
+    except Exception:  # noqa: BLE001  看門狗不能讓指令失敗
+        return None
+
+
+class _Dog:
+    def __init__(self, args, name, seconds):
+        import faulthandler
+        import threading
+        from kb._lib import ledger
+        self.args, self.name, self.seconds = args, name, seconds
+        self.gate = threading.Lock()
+        self.done = False
+        self.spare = open(ledger.fallback_error_log(), "a", encoding="utf-8", newline="\n")  # %TEMP%，後備與第一份堆疊寫這裡
+        try:
+            self.timer = threading.Timer(seconds, self.bite)
+            self.timer.daemon = True
+            faulthandler.dump_traceback_later(seconds + WATCHDOG_BACKSTOP, exit=True, file=self.spare)
+            self.timer.start()
+        except BaseException:
+            faulthandler.cancel_dump_traceback_later()
+            self.spare.close()
+            raise
+
+    def _write(self, f, stack):
+        import faulthandler
+        import time
+        f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')}\tkb\t{self.name} 逾時 {self.seconds:g} 秒，自行結束\n")
+        f.flush()
+        faulthandler.dump_traceback(file=f, all_threads=True) if stack is None else f.write(stack)
+        f.flush()
+
+    def _to_vault(self, stack):
+        from kb._lib import ledger, machine
+        from kb.inventory_cli import find_vault
+        vault = find_vault(self.args)
+        if vault is None:
+            return
+        target = machine.at(vault, ledger.ERROR_LOG_REL)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "a", encoding="utf-8", newline="\n") as f:
+            self._write(f, stack)
+
+    def bite(self):
+        import threading
+        with self.gate:
+            if self.done:
+                return
+            self.done = True
+        try:
+            import faulthandler
+            import io
+            self._write(self.spare, None)
+            buf = io.StringIO()  # 寫庫裡那份用同一份堆疊的文字（dump_traceback 要真的 fd，先寫 %TEMP% 再讀回最後一段）
+            try:
+                with open(self.spare.name, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+                buf.write(text[text.rfind(f"{self.name} 逾時"):].split("\n", 1)[1])
+            except (OSError, IndexError):
+                pass
+            t = threading.Thread(target=self._to_vault, args=(buf.getvalue(),), daemon=True)
+            t.start()
+            t.join(WATCHDOG_VAULT_WAIT)
+        except BaseException:  # noqa: BLE001
+            pass
+        finally:
+            os._exit(1)
+
+    def release(self):
+        import faulthandler
+        with self.gate:
+            if self.done:  # 已經在結束了：讓它結束
+                return
+            self.done = True
+        self.timer.cancel()
+        faulthandler.cancel_dump_traceback_later()
+        try:
+            self.spare.close()
+        except OSError:
+            pass
+
+
+def _unleash(dog):
+    if dog is not None:
+        dog.release()
 
 
 NEWER_FORMAT = "同事已經用 {app} 記過東西了，這台是 {mine}，要升級才能繼續記。要現在升嗎？升完要開一個新對話。"  # 多人共用 2 新定 5

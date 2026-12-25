@@ -115,7 +115,7 @@ def target(vault, alias, spec):
     except (OSError, ValueError):
         pass
     for vdir in _version_dirs(vault):
-        data = _read_json(vdir / "files" / inventory.INVENTORY_POSIX)
+        data = _read_json(turn.backup_file(vdir, inventory.INVENTORY_POSIX))
         if isinstance(data, dict):
             take(data.get("entries"))
     alive = {e.get("id") for e in current if e.get("status") == "active"}
@@ -210,9 +210,10 @@ def _titles(vault, ids):
             out[cid] = cards._title(group[0])
     for vdir in _version_dirs(vault):
         root = vdir / "files" / cards.CARDS_DIR
-        if not root.is_dir():
-            continue
-        for f in root.rglob("*.md"):
+        olds = list(root.rglob("*.md")) if root.is_dir() else []
+        keyed = vdir / "files" / turn.KEY_DIR  # 短代號存的（D-607）：不靠 manifest，照檔頭的編號認
+        olds += sorted(keyed.glob("*.md")) if keyed.is_dir() else []
+        for f in olds:
             try:
                 front = cards.parse_front(f.read_text(encoding="utf-8"))
             except (OSError, ValueError, UnicodeDecodeError):
@@ -908,6 +909,9 @@ def _scrub_version_locked(vault, vdir, ids, prefix, mask, counts):
             _scrub_rows(vault, files, rows, ids, prefix, mask, counts, shorts, datas, state)
             _scrub_md(vault, files, rows, mask, counts, datas, state)
         finally:
+            for row in rows:  # 標成 purged 的不留短代號（是原路徑的雜湊，D-607）
+                if isinstance(row, dict) and row.get("action") == "purged" and row.pop("key", None) is not None:
+                    state["dirty"] = True
             if state["dirty"]:
                 try:
                     write_text_atomic(manifest, "".join(
@@ -1041,7 +1045,7 @@ def _scrub_rows(vault, files, rows, ids, prefix, mask, counts, shorts, datas, st
         if not isinstance(row, dict) or row.get("action") == "purged" or not isinstance(row.get("path"), str):
             continue
         rel = row["path"]
-        f = files / rel
+        f = turn.backup_file(files.parent, rel)  # 短代號存的也找得到（D-607）
         if not _under_files(files, f):
             continue  # 紀錄不信（B-080）：解出來不在這個回合的 files/ 底下就不碰
         if _purged_card(rel, shorts, card_dir):
@@ -1130,7 +1134,7 @@ MD_RENDERS = ((pending.PENDING_POSIX, pending.MD_POSIX, lambda vault, data: _pen
 def _scrub_md(vault, files, rows, mask, counts, datas, state):
     """待處理.md、日程.md、裁示.md 的舊版：同一回合有 JSON 舊版就照改過的重渲染，沒有而內容指到那夾就刪掉、標 purged。"""
     for json_rel, md_rel, render in MD_RENDERS:
-        md = files / md_rel
+        md = turn.backup_file(files.parent, md_rel)
         if not _under_files(files, md) or not md.is_file():
             continue  # files/ 底下巢狀的 junction 不跟（第三輪修）
         try:
@@ -1293,7 +1297,7 @@ def _strip_own(vdir, alias, spec):
     """回合夾裡 sources.json 與 purge-pending.json 的舊版：拿掉那條排除記的範圍（卡編號、檔名雜湊）與記的標題
     （第八輪：排除與清不在同一回合時，收尾前的舊版留著明碼標題與編號）。改不了丟 OSError。"""
     key = f"{alias}/{spec}"
-    src = vdir / "files" / sources_lib.SOURCES_REL
+    src = turn.backup_file(vdir, sources_lib.SOURCES_REL)
     data = _read_json(src) if src.is_file() else None
     if isinstance(data, dict):
         changed = False
@@ -1308,7 +1312,7 @@ def _strip_own(vdir, alias, spec):
                             changed = True
         if changed:
             write_json_atomic(src, data)
-    pend = vdir / "files" / PENDING_POSIX
+    pend = turn.backup_file(vdir, PENDING_POSIX)
     data = _read_json(pend) if pend.is_file() else None
     if isinstance(data, dict) and isinstance(data.get("items"), dict) and key in data["items"]:
         data["items"].pop(key)

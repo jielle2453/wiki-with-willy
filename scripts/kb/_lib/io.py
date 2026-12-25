@@ -124,7 +124,7 @@ def _candidates(vault, rel):
     root = machine.at(vault, turn.VERSIONS_REL)
     if root.is_dir():
         for d in sorted((x for x in root.iterdir() if x.is_dir()), key=lambda x: x.name, reverse=True):
-            f = next((d / "files" / k for k in keys if (d / "files" / k).is_file()), None)
+            f = next((p for p in (turn.backup_file(d, k) for k in keys) if p.is_file()), None)  # 短代號的也認（D-607）
             if f is not None:
                 try:
                     yield "回合備份", f.read_bytes()

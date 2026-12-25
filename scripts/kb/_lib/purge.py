@@ -142,8 +142,34 @@ def scope(vault, alias, spec):
     """這次要清的範圍：算得出來的加上記在那條排除裡的。回 {"ids", "hashes"}。"""
     got = target(vault, alias, spec)
     row = _row(vault, alias, spec)
-    return {"ids": got["ids"] | {i for i in row.get("purge_ids") or [] if isinstance(i, str)},
+    return {"ids": got["ids"] | _orphan_cards(vault, folder_uri(alias, spec)) | {i for i in row.get("purge_ids") or [] if isinstance(i, str)},
             "hashes": {name_hash(n) for n in got["names"]} | {h for h in row.get("purge_names") or [] if isinstance(h, str)}}
+
+
+def _uris_in(uris, prefix):
+    """檔頭「原檔」全在那夾（D-608：_長路徑/ 的卡不在那夾的卡夾底下，照原檔認；有一份在別夾的不算）。"""
+    return isinstance(uris, list) and bool(uris) and all(isinstance(u, str) and _in_folder(u, prefix) for u in uris)
+
+
+def _alive_ids(vault):
+    """清冊裡 active 的編號；讀不到回 None（不知道哪些還在用，就不照原檔認孤兒，只靠編號與夾比對，跟改前一樣）。"""
+    try:
+        return {e.get("id") for e in inventory.load(vault)["entries"] if e.get("status") == "active"}
+    except (OSError, ValueError):
+        return None
+
+
+def _orphan_cards(vault, prefix):
+    """清冊已經沒有 active 條目、原檔全在那夾的現有卡的編號（清冊歷史沒記到的孤兒卡，不論放哪個夾）。"""
+    alive = _alive_ids(vault)
+    if alive is None:
+        return set()
+    try:
+        groups = cards._scan_groups(vault)[0]
+    except (OSError, ValueError):
+        return set()
+    return {cid for cid, group in groups.items()  # 同編號每張都全在那夾才算（有一張列了別夾就不動）
+            if cid not in alive and all(_uris_in(c["front"].get("原檔"), prefix) for c in group)}
 
 
 def _write_row(vault, alias, spec, turn_id, change):
@@ -842,6 +868,13 @@ def _is_synthesis(rel):
             and parts[0].casefold() not in inventory.VAULT_RESERVED_DIRS)
 
 
+def _card_front(path):
+    try:
+        return cards.parse_front(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+
+
 def _card_id(path):
     try:
         cid = cards.parse_front(path.read_text(encoding="utf-8")).get("編號")
@@ -903,7 +936,7 @@ def _scrub_version_locked(vault, vdir, ids, prefix, mask, counts):
                 rows.append(json.loads(ln) if ln.strip() else None)
             except ValueError:
                 rows.append(None)
-        state = {"dirty": False}
+        state = {"dirty": False, "alive": _alive_ids(vault)}
         datas = {}
         try:
             _scrub_rows(vault, files, rows, ids, prefix, mask, counts, shorts, datas, state)
@@ -1087,8 +1120,10 @@ def _scrub_row(row, rel, f, ids, prefix, counts, shorts, datas, state, mask=None
     """manifest 一行：那些卡的舊版、引用它們的綜合卡舊版刪掉並標 purged；狀態檔舊版拿掉那些條目；總目錄舊版拿掉那些行。"""
     gone = False
     if rel.startswith(cards.CARDS_DIR + "/") and rel.endswith(".md"):
-        cid = _card_id(f)
-        if cid in ids:
+        front = _card_front(f)
+        cid = front.get("編號") if isinstance(front.get("編號"), str) else None
+        alive = state.get("alive")
+        if cid in ids or (cid and alive is not None and cid not in alive and _uris_in(front.get("原檔"), prefix)):  # 原檔全在那夾的孤兒舊版也算（D-608：_長路徑/）；還在用的卡（搬到別夾了）只換路徑
             counts["card_ids"].add(cid)
             gone = True
         elif mask is not None:  # 別張卡的舊版：「原檔」行等文字裡那夾的路徑換掉（第五輪；第六輪起只換路徑）

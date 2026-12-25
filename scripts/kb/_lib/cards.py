@@ -11,6 +11,7 @@ mount 是 kb cards mount 的本體（重設一張卡掛的實體）。
 """
 import os
 import re
+import urllib.parse
 import urllib.request
 from datetime import date
 from pathlib import Path
@@ -148,13 +149,82 @@ def is_draft(uri):
     return alias == HOLD_DIR and rel.endswith(DRAFT_SUFFIX)
 
 
-def card_dir(entry):
-    """檔案索引/<別名>/<主位置相對夾>（保留別名照字面）；link 條目放 檔案索引/暫存區/<型別>（沒給型別放 線上）。"""
+LONG_DIR = "_長路徑"  # D-608：太長的新卡平放在 檔案索引/<別名>/_長路徑/
+CARD_REL_MAX = 180  # D-608（2026-12-25 定 180）：卡的相對路徑（資料夾＋最長可能的檔名）超過這個字數才放 LONG_DIR；只看相對路徑，每台算出來一樣
+
+
+def normal_dir(entry):
+    """照原檔資料夾疊的位置：檔案索引/<別名>/<主位置相對夾>（保留別名照字面）；link 條目放 檔案索引/暫存區/<型別>（沒給型別放 線上）。"""
     if entry.get("kind") == "link":
         return f"{CARDS_DIR}/{HOLD_DIR}/{entry.get('type') or LINK_DIR}"
     alias, rel = _split(entry["locations"][0].get("uri", ""))
     parent = rel.rpartition("/")[0]
     return f"{CARDS_DIR}/{alias}" + (f"/{parent}" if parent else "")
+
+
+def long_dir(entry):
+    """D-608 的平放夾：檔案索引/<別名>/_長路徑；link 條目沒有（回 None）。"""
+    if entry.get("kind") == "link":
+        return None
+    alias, _rel = _split(entry["locations"][0].get("uri", ""))
+    return f"{CARDS_DIR}/{alias}/{LONG_DIR}"
+
+
+def card_dir(entry):
+    """新卡與搬家的卡該放哪（D-608）：normal_dir 加最長可能的檔名（標題上限＋-短碼.md）超過 CARD_REL_MAX 就放 long_dir，否則 normal_dir。
+    標題上限用 config 的出廠預設，不吃這台的 config.json（那份每台一份）：每台算出同一個位置。
+    已經做好的卡不照這個搬：位置檢查兩個都認（dir_ok）。"""
+    normal = normal_dir(entry)
+    longest = config.defaults()["card_title_max_chars"] + len(f"-{short_id(entry.get('id', 'f-00000000'))}.md")
+    if entry.get("kind") == "link" or len(normal) + 1 + longest <= CARD_REL_MAX:
+        return normal
+    return long_dir(entry)
+
+
+def _move_to(entry, path):
+    """要重寫或搬的舊卡放哪（D-608）：卡已經在照資料夾疊的位置（原檔的夾沒變，例如多了一份同內容的副本、同夾改檔名）就留著；
+    其他（放錯、原檔換了夾）照 card_dir。"""
+    cur = path.rpartition("/")[0]
+    return cur if cur.casefold() == normal_dir(entry).casefold() else card_dir(entry)
+
+
+_INDEX_LINK = re.compile(r"\]\(((?:\.\./)*" + re.escape(CARDS_DIR) + r"/[^)]*-([0-9a-f]{8})\.md)\)")
+
+
+def indexed_dirs(vault):
+    """各台總目錄（每台一份，跟著知識庫同步）列的卡：{短碼: [卡夾…]}。換了整理機、舊卡檔還沒同步到這台時，
+    新卡沿用別台列的位置（D-608：不另做一張放 _長路徑/）。"""
+    own = machine.at(vault, INDEX_POSIX)
+    try:
+        others = sorted(p for p in own.parent.parent.glob(f"*/{own.name}") if p != own)
+    except OSError:
+        others = []
+    out = {}
+    for f in [own, *others, Path(vault) / INDEX_POSIX]:  # 這台優先、別台照名字排、根的舊檔最後：每次順序一樣
+        try:
+            text = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for m in _INDEX_LINK.finditer(text):  # 連結裡的括號、空白寫成 %28 %20（_LINK_ESC）：先比對再解碼
+            rel = urllib.parse.unquote(m.group(1))
+            while rel.startswith("../"):
+                rel = rel[3:]
+            folder = rel.rpartition("/")[0]
+            if folder not in out.setdefault(m.group(2), []):
+                out[m.group(2)].append(folder)
+    return out
+
+
+def _new_dir(entry, listed):
+    """新卡放哪：總目錄已經列過這張卡、那個位置對這筆也合法（舊位置）就照舊，否則照 card_dir。"""
+    olds = listed.get(short_id(entry["id"]), []) if entry.get("id") else []
+    return next((d for d in olds if dir_ok(d, entry)), None) or card_dir(entry)
+
+
+def dir_ok(folder, entry):
+    """卡現在的夾算放對嗎（D-608）：照資料夾疊的位置或 _長路徑/ 都算，舊卡不因超過門檻被搬。"""
+    want = {d.casefold() for d in (normal_dir(entry), long_dir(entry)) if d}
+    return folder.casefold() in want
 
 
 def open_link(path):
@@ -424,7 +494,7 @@ def problems(vault, rel, front, entries_by_id, sources=None, ent_data=False, pro
     if front["開原檔"] != entry_link(vault, sources, entry) and not old_link_same_place(vault, sources, entry, front["開原檔"]):
         out.append(("link", "開原檔那行照 kb cards todo 印的抄"))
     folder, _, name = rel.rpartition("/")
-    if folder.casefold() != card_dir(entry).casefold():
+    if not dir_ok(folder, entry):
         out.append(("dir", f"卡該放在 {card_dir(entry)}"))
     if not _filled(front["標題"]):
         out.append(("title", "標題還沒填"))
@@ -820,6 +890,7 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
     out["profile"] = profile.card_types_for_todo(data)
     have_types = {entities.key(t["name"]) for t in data.get("types") or []}
     today = date.today().isoformat()
+    listed = {} if light else indexed_dirs(vault)
 
     def work_item(entry, card):
         if light:
@@ -830,7 +901,8 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
         return dict({"id": entry["id"], "uri": entry["locations"][0]["uri"], "path": str(path) if path else None,
                      "origin": entry.get("origin"),
                      "kind": "link" if link else extract.kind_by_name(entry["locations"][0]["uri"]),
-                     "dir": card_dir(entry), "filename_pattern": f"<標題>-{short_id(entry['id'])}.md",
+                     "dir": _new_dir(entry, listed) if card is None else card["path"].rpartition("/")[0],  # D-608：舊卡重寫留原位
+                     "filename_pattern": f"<標題>-{short_id(entry['id'])}.md",
                      "existing_card": card["path"] if card else None,
                      "created": _created_date(entry),
                      "header": header_for(vault, sources, entry, today, ent_data)}, **extra)
@@ -879,8 +951,8 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
         redo = bool(entry.get("redo")) and inventory.card_sha(vault, keep["path"]) == entry["redo"]
         if names.keys() & {"missing_key", "format", "crash"}:
             out["broken"].append(broken_item(entry, keep, codes[0][1]))
-        elif "dir" in names or keep["front"].get("原檔") != _uris(entry):
-            out["moved"].append({"id": cid, "from": keep["path"], "to": card_dir(entry)})
+        elif "dir" in names or keep["front"].get("原檔") != _uris(entry):  # 放錯或原檔搬了：照新規則算位置（D-608）
+            out["moved"].append({"id": cid, "from": keep["path"], "to": _move_to(entry, keep["path"])})
         elif entry.get("archived") and ("fingerprint" in names or redo):
             continue  # 封存的：不重做、不算份數（放寬丙 12，D-332）
         elif "fingerprint" in names and not redo and entry.get("card_mode") == "pointer":  # 指路卡：不重做，交 AI 看差別（放寬丙 11）
@@ -898,8 +970,8 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
             out["unlinked"].append(unlinked_item(entry, keep, "types_added"))
         elif others:  # broken 只收開原檔以外的錯（裁定 19）
             out["broken"].append(broken_item(entry, keep, others[0][1]))
-        elif "link" in names:  # 只有開原檔對不上（來源搬家、連結形式改了）：sync 重寫（裁定 19）
-            out["moved"].append({"id": cid, "from": keep["path"], "to": card_dir(entry)})
+        elif "link" in names:  # 只有開原檔對不上（來源搬家、連結形式改了）：sync 重寫（裁定 19），卡留原夾（D-608）
+            out["moved"].append({"id": cid, "from": keep["path"], "to": keep["path"].rpartition("/")[0]})
     check_time()
     for entry in entries:
         status, eid = entry.get("status"), entry.get("id")

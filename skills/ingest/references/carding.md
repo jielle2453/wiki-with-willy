@@ -13,7 +13,7 @@
 共用欄位（`prefix`、`vault`、`<鍵>_abs`、`bucket`、`profile`、`entities`）在 batch.md；日程的在 agenda-scan.md，綜合卡的在 synthesis-batch.md、synthesis-broken.md。
 
 - `profile` 裡做卡用的：`card_types`（`[{"name","sections":[{"name","required","hint"}]}]`，卡型與段落照它）與 `exclusions`（`[{"kind","action"}]`，`action` 是 `kind_only` 或 `no_card`）。`profile_missing` 是 true 時設定檔讀不到、這塊是預設值，人讀最後多一行 `客戶設定檔讀不到，卡型用預設`；照常做卡，不用跟客戶說。
-- `new`、`stale`：每項 `id`、`uri`、`path`（原檔絕對路徑）、`origin`、`kind`、`dir`（卡放的夾）、`filename_pattern`（`<標題>-八碼.md`）、`existing_card`（stale 才有，舊卡路徑）、`created`（條目產出那天，AI 產出的卡寫起草日用）、`header`（照抄的檔頭）。stale 可帶 `reason`：「客戶說卡讀錯了」是客戶糾正過（`kb cards redo`），整張照原檔重讀重寫，不沿用舊卡的寫法。
+- `new`、`stale`：每項 `id`、`uri`、`path`（原檔絕對路徑）、`origin`、`kind`、`dir`（卡放的夾）、`filename_pattern`（`<標題>-八碼.md`）、`existing_card`（stale 才有，舊卡路徑）、`created`（條目產出那天，AI 產出的卡寫起草日用）、`header`（照抄的檔頭）。stale 可帶 `reason`：「客戶說卡讀錯了」是客戶糾正過（`kb cards redo`），整張照原檔重讀重寫，不沿用舊卡的寫法；「程式以前讀錯」（Excel 錯欄、長數字）同樣整張重讀，不沿用舊卡的數字。
 - `moved`：`{"id","from","to"}`，用 `cards sync` 處理；只有開原檔連結對不上（來源搬家）也在這裡，`to` 跟原夾相同。`duplicates`：`{"id","keep","drop":[…]}`，同編號多張卡；`cards sync` 留 `keep`、刪 `drop`（備進回合，退得回來）。
 - `missing`：`{"id","uri","missing_since","pending_id","question"}`；客戶答過（先留著、不用管）的不再列，怎麼問怎麼答由 `asks` 給。`unreadable`：`{"id","uri","reason","pending_id"}`，已在待處理，講法在 `tell`；客戶說先跳過（`pending dismiss <pending_id>`）的不再列進 `new`，檔案換了才重讀。
 - `orphans`：卡的編號不在清冊或原檔已不在；這版不處理，不用動它。`broken`：`{"path","reason"}`，檔頭有問題的卡；編號對得到清冊的多帶 `id`、`header`（第六節）。`skipped`：`{"credential","placeholder","too_large","error","skipped"}` 份數；`skipped` 是跑過 `cards skip` 的（依設定不整理）。說過「可以讀」的密碼檔不算在 `credential`，列進 `new`（第十節）。
@@ -52,6 +52,7 @@
 | `讀取` | 你填 | 完整 或 部分（只讀了一部分頁、工作表抽到一半都算部分） |
 | `製卡日期` | 照抄 | 今天 |
 | `範本版本` | 照抄 | 3 |
+| `抽字版本` | 照抄 | 只有 Excel 有，header 沒這行就不寫 |
 | `敏感資料種類` | 你填 | 清單，只記種類不記值，種類名照 `profile.exclusions` 的 `kind` 原字（表外的見第五節）：`[種類一, 種類二]`；沒有就 `[]` |
 | `開原檔` | 照抄 | `obsidian://` 開頭的連結，客戶點它開原檔 |
 

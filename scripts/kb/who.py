@@ -7,7 +7,7 @@ import json
 from types import SimpleNamespace
 
 from kb import profile_cli
-from kb._lib import env, people
+from kb._lib import agenda, env, ledger, people
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
 
 NEEDS_NAME = "要給名字：kb who set <名字>"
@@ -54,6 +54,11 @@ def _set(vault, name, as_json):
         if code != 0:
             return code
     env.set_person(vault, name)
+    try:  # 看得到的日程變了：這台的日程頁重畫（#126）；沒畫成不影響記名字，下次日程有變動再畫
+        agenda.render(vault)
+    except (ValueError, OSError, TimeoutError) as e:
+        ledger.log_error(vault, f"記了這台是誰，日程頁沒重畫：{type(e).__name__}: {e}", source="who")
+    agenda.safe_export(vault)  # 匯出檔也補回本人私人的
     if as_json:
         print(json.dumps(dict(payload(vault), applied=True), ensure_ascii=False))
     else:

@@ -121,6 +121,8 @@ def _lines(got):
             if i.get("start"):
                 when = f"{agenda.with_weekday(i['start'])}～{when}"
             out.append(f"- {when}{agenda.clock_text(i) + ' ' if i.get('time') else ''}{i['kind']} {i['text']}")
+    if got.get("no_name"):
+        out.append(got["no_name"])
     if "in_progress_total" in got:  # 沒卡也沒卡提到：可能還在整理（情境測試第 5 項，同沒登記那條）
         out += wip_lines(got)
     elif got.get("in_progress"):  # 製作中（D-525）：還沒整理，問到讀原檔

@@ -27,7 +27,7 @@ from datetime import date
 from pathlib import Path
 
 from kb import journal_cli
-from kb._lib import agenda, batches, card_base, card_index, cards, config, credentials, inventory, pending, statements, turn
+from kb._lib import agenda, batches, card_base, card_index, cards, config, credentials, findings, inventory, pending, statements, turn
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb.inventory_cli import NOT_IN_VAULT, find_vault, name_of
@@ -71,6 +71,7 @@ def add_arguments(sub):
     rd.add_argument("id", nargs="?", help="清冊編號（f-…）")
     rd.add_argument("--job", action="append", help="整批重做：這次整理的編號（cards status --json 的 jobs），可以重複")
     rd.add_argument("--ids", help="這幾張一起重做：清冊編號用逗號隔開（健檢「設定檔改了之後的卡」，lint 題）")
+    rd.add_argument("--misread", action="store_true", help="健檢找到、程式以前可能讀錯的 Excel 卡全部重做（她說好才跑）")
     rd.add_argument("--check", action="store_true", help="只列要標的卡，不寫")
     mt = subs.add_parser("mount", help="卡掛錯實體，改掛", description="重設這張卡掛的實體；原本與新掛的實體的綜合卡下次整理會更新。")
     mt.add_argument("id", help="清冊編號（f-…）")
@@ -206,6 +207,8 @@ NI_KEYS = ("plan", "asks", "tell", "announce", "set_aside")
 
 def _todo(vault, args, as_json):
     data = cards.todo(vault, sources_lib.load(vault))
+    from kb.lint.checks import excel_misread
+    excel_misread.refresh(vault, turn.current(vault)["turn"])  # 整理完最後會再跑一次 todo：都重寫好了，待處理那句跟著換
     try:  # 回合狀態：記了才認得出「整理中被按停止」（D-156）；記不到不擋 todo
         turn.mark(vault, "ingest")
     except OSError:
@@ -441,17 +444,25 @@ REDO_JOB_DONE = "已標成要重做：{n} 張卡，下次整理時照原檔重�
 REDO_SHOWN = 30
 
 
-def _redo_ids(vault, ids, check, as_json, conversation):
+def _redo_misread(vault, check, as_json, conversation):
+    """健檢找到、以前抽字讀錯的 Excel 卡（D-613）：份數多先問過她才跑。"""
+    from kb.lint.checks import excel_misread
+    return _redo_ids(vault, ",".join(excel_misread.asked_ids(vault)), check, as_json, conversation,
+                     cards.misread_why(date.today().isoformat(), asked=True), "cards redo --misread")
+
+
+def _redo_ids(vault, ids, check, as_json, conversation, why=None, command="cards redo --ids"):
     """這幾張一起標要重做（lint 題：設定檔改了之後、之前做的卡，她說好）：清冊 active、卡寫好了的才標，其餘跳過。"""
     ids = list(dict.fromkeys(x.strip() for x in ids.split(",") if x.strip()))
-    got = cards.mark_redo_many(vault, ids, turn.current(vault)["turn"], check=check)
+    got = cards.mark_redo_many(vault, ids, turn.current(vault)["turn"], check=check, why=why)
     if not got["cards"]:
         print(REDO_NO_IDS)
         return 3
     if not check and (got["changed"] or got["synthesis_paths"]):
         changed = ([{"path": inventory.INVENTORY_POSIX, "action": "modify"}] if got["changed"] else []) + [
-            {"path": rel, "action": "modify"} for rel in got["synthesis_paths"]]
-        journal_cli.record_program_or_warn(vault, REDO_JOB_DONE.format(n=len(got["cards"])), changed, "cards redo --ids",
+            {"path": rel, "action": "modify"} for rel in got["synthesis_paths"]] + (
+            [{"path": findings.FINDINGS_POSIX, "action": "modify"}] if got["findings"] else [])
+        journal_cli.record_program_or_warn(vault, REDO_JOB_DONE.format(n=len(got["cards"])), changed, command,
                                            conversation)
     if as_json:
         print(json.dumps({"ids": ids, "check": check, "cards": got["cards"], "synthesis": got["synthesis"]}, ensure_ascii=False))
@@ -865,9 +876,11 @@ def run(args):
         if command == "skip":
             return _skip(vault, args.id, (args.kind or "").strip() or None, as_json, conversation)
         if command == "redo":
-            if sum(bool(x) for x in (args.id, args.job, args.ids)) != 1 or (args.check and not (args.job or args.ids)):
+            if sum(bool(x) for x in (args.id, args.job, args.ids, args.misread)) != 1 or (args.check and args.id):
                 print(REDO_WHICH)
                 return 3
+            if args.misread:
+                return _redo_misread(vault, args.check, as_json, conversation)
             if args.ids:
                 return _redo_ids(vault, args.ids, args.check, as_json, conversation)
             if args.job:

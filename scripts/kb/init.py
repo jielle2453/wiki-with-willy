@@ -22,7 +22,7 @@ from kb._lib import vault as vault_lib
 from kb._lib import sources as sources_lib
 from kb._lib.io import read_text, write_json_atomic, write_text_atomic
 from kb._lib.paths import plugin_root
-from kb._lib import machine
+from kb._lib import machine, streams
 
 SKELETON_REL = "skeleton"
 PROFILE_FILES = (profile.PROFILE_POSIX, profile.MD_POSIX)  # 不住 skeleton：由 profile 的預設值與渲染寫（D-067）
@@ -38,6 +38,7 @@ UPGRADE_LINES = {1: "設定檔升級：補第四、五、六、七、八節", 2:
                  6: "設定檔升級：第一節的說明改成型別夾有編號"}  # 磁碟上的舊 schema → 補哪幾節（D-504：第六節多用在哪欄）
 # schema 6 → 7（型別夾編號）只重寫 JSON 與 md：型別的 dir 不補、夾不動，補編號只走 _lib/migrate（kb upgrade --finish）
 UPGRADE_BLOCKED = "設定檔有沒套用的改動，先 kb profile apply 再跑 kb init 升級"
+UNREADABLE = "{what}在，但讀不到（{why}）；先停下來，什麼都沒補。多半是同步還沒跑完，等同步完再試一次，還是不行請找服務人員"
 
 
 def add_arguments(sub):
@@ -67,10 +68,31 @@ def plan_items():
     return [(d, "dir") for d in sorted(dirs)] + [(f, "file") for f in sorted(files)]
 
 
+def _have(p, rel):
+    """這一項在不在。設定檔、來源清單在這台的副本不進同步：剛 clone 的庫沒有副本，共用流水檔裡有就算有（#127），不然會拿預設蓋掉大家的。"""
+    kind = {profile.PROFILE_POSIX: "profile", sources_lib.SOURCES_REL: "sources"}.get(rel)
+    return machine.at(p, rel).exists() or kind is not None and streams.exists(p, kind)
+
+
+def _unreadable(p):
+    """要靠共用流水檔補東西時先讀一次：讀不懂回那句話，不當成沒有（#127）；有比這版新的格式照寫入那條丟 NewerFormat。"""
+    for what, kind, rels, read in (("共用的設定檔", "profile", PROFILE_FILES, profile.load),
+                                   ("共用的來源清單", "sources", (sources_lib.SOURCES_REL,), sources_lib.load_raw)):
+        if not streams.exists(p, kind) or all(machine.at(p, rel).is_file() for rel in rels):
+            continue
+        try:
+            read(p)
+        except (ValueError, OSError) as e:
+            return UNREADABLE.format(what=what, why=e)
+        if kind == "profile":
+            streams.check_writable(p, kind)  # 等一下要記設定檔頁的指紋：先擋，不要畫到一半
+    return None
+
+
 def _fill_profile(p, have_json, have_md, notes):
     """補客戶設定檔（客戶設定檔與型別第 3 點），回 (建了的 rel, 只改了 md_sha256 的 rel)：
     兩份都缺：寫預設 JSON、渲染 md、回填 sha；只缺 md：從 JSON 渲染回來、更新 sha；
-    只缺 JSON（半份）：寫預設 JSON、不動 md、md_sha256 留 null，下次開場就會問要不要套用。"""
+    只缺 JSON（半份；共用流水檔也沒有）：寫預設 JSON、不動 md、md_sha256 留 null，下次開場就會問要不要套用。"""
     if have_json and have_md:
         return [], []
     if have_md:
@@ -150,8 +172,8 @@ def run(args):
     if above is not None:
         print(f"上層 {above} 已經是知識庫，不能在知識庫裡再建一個")
         return 3
-    existed = (machine.at(p, sources_lib.SOURCES_REL)).is_file()
-    status = [(rel, kind, machine.at(p, rel).exists()) for rel, kind in plan_items()]
+    status = [(rel, kind, _have(p, rel)) for rel, kind in plan_items()]
+    existed = any(have for rel, _kind, have in status if rel in (sources_lib.SOURCES_REL, profile.PROFILE_POSIX))
     profile_state = _profile_upgrade(p)
     upgrade_note = UPGRADE_LINES.get(profile.stored_schema(p)) if profile_state else None
     upgrade_line = {"upgrade": upgrade_note, "blocked": UPGRADE_BLOCKED}.get(profile_state)
@@ -177,6 +199,10 @@ def run(args):
         if have and machine.at(p, rel).is_dir() != (kind == "dir"):
             print(f"{machine.at(p, rel)} 已存在但不是{'資料夾' if kind == 'dir' else '檔案'}，請先移開")
             return 3
+    why = _unreadable(p)
+    if why:
+        print(why)
+        return 3
     created, existing, notes = [], [], []
     for rel, kind, have in status:
         if have:

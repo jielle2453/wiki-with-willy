@@ -47,7 +47,7 @@ def _default_row(prof, sec, row):
 def run(ctx):
     limit = ctx.config("lint_inferred_days")
     out = []
-    items = agenda.load(ctx.vault)["items"]  # 日程讀不到就丟出去：這項算沒查成，不把它的件當成已不成立（T-28）
+    items = agenda.shared(ctx.vault, agenda.load(ctx.vault)["items"])  # 待處理是全隊共用的，私人的不列（#126）。 日程讀不到就丟出去：這項算沒查成，不把它的件當成已不成立（T-28）
     old = [it for it in items if it.get("status") == "open" and it.get("source") == "inferred" and _old(ctx, _since(it), limit)]
     if old:
         texts = [f"{it.get('date')} {it.get('text')}" for it in old]

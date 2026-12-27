@@ -7,6 +7,7 @@
 換版之前先在這台電腦驗新版（D-230）：直接跑與背景小修都驗，驗不過不換；直接跑回「新版 X 在這台電腦跑不起來（…），先不換；什麼都沒動」
 exit 3；--check 在背景驗不過的那一版就是清單現在那一版時多一行，--json 多 verify_failed。--downgrade 不驗。
 成功句與拒絕句一字不差（exit 3）。不收 --vault，總資料夾只從 cwd 往上找（跟 convert 一樣）。
+--skip-unreadable 是服務人員在終端機用的（D-610）：升級前那份備份略過一直讀不到的檔；守門擋 AI 帶它，無人模式也不收。
 終端機跑的記一段工作日誌程式段（D-085），對話裡叫的不記（AI 用 kb turn note）。
 """
 import argparse
@@ -15,12 +16,15 @@ import os
 from pathlib import Path
 
 from kb import guard, journal_cli
-from kb._lib import backup, ledger, schedule, skeleton, turn, upgrade
+from kb._lib import backup, batches, ledger, migrate, pending, schedule, skeleton, turn, upgrade
 from kb._lib import io as kio
 
 NOT_A_VAULT = backup.NOT_A_VAULT
 ONE_MODE = "一次只能用一個：--check、--finish、--downgrade、--background，或 skeleton"
 LOCK_TIMEOUT = 30
+SKIP_ONLY = "這個參數只有升級與升級收尾能用"
+SKIP_UNATTENDED = "沒有人在的時候不能略過讀不到的檔；沒有升級"
+UNREADABLE_KEY = "upgrade:unreadable"  # 無人模式升級被讀不到的檔擋住：留一件待處理
 ALREADY = "已經是 {version}"
 FIRST_UP = "已升到 {to}"
 WEB_RESTARTED = "網頁已重開"
@@ -49,6 +53,7 @@ def add_arguments(sub):
     sub.add_argument("--finish", action="store_true", help="新對話開場：換了版之後補骨架、遷移狀態檔、記歷史")
     sub.add_argument("--downgrade", action="store_true", help="退回：先還原升級前的快照再換回舊版（要先 --check、她說好）")
     sub.add_argument("--background", action="store_true", help="開場背景用：查新版、套小修，不印任何東西")
+    sub.add_argument("--skip-unreadable", action="store_true", help=argparse.SUPPRESS)  # 服務人員用，README 疑難排解有寫
     sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 輸出")
     subs = sub.add_subparsers(dest="upgrade_command", metavar="<子子命令>", required=False)
     sk = subs.add_parser("skeleton", help="骨架檔她改過、新版也改了：保留或換新",
@@ -139,8 +144,30 @@ def _restart_web(vault):
         return False
 
 
-def _finish(vault, as_json, conversation):
-    got = upgrade.finish(vault, turn.current(vault)["turn"])
+def _note_unreadable(vault, e):
+    """無人模式被擋：留一件待處理（她下次看得到）；寫不了只記 log。"""
+    try:
+        text = f"沒有升級好：{e}"
+        if migrate.needs_relocate(vault):  # 還沒搬家就寫新夾，搬的時候會蓋掉她原本的待處理；下次開場的收尾會再說一次
+            ledger.log_error(vault, text, source="upgrade")
+            return
+        pending.add_lint(vault, UNREADABLE_KEY, text, {}, turn.current(vault)["turn"], fp=text)
+    except Exception as err:  # noqa: BLE001
+        ledger.log_error(vault, f"升級被擋的待處理寫不進去：{type(err).__name__}: {err}", source="upgrade")
+
+
+def _clear_unreadable(vault):
+    try:
+        ids = [i["id"] for i in pending.load(vault)["items"] if i.get("key") == UNREADABLE_KEY and i.get("status") == "open"]
+        if ids:
+            pending.close_ids(vault, ids, pending.LINT_GONE_HOW, turn.current(vault)["turn"])
+    except Exception as err:  # noqa: BLE001
+        ledger.log_error(vault, f"升級被擋的待處理收不掉：{type(err).__name__}: {err}", source="upgrade")
+
+
+def _finish(vault, as_json, conversation, skip_unreadable=False):
+    got = upgrade.finish(vault, turn.current(vault)["turn"], skip_unreadable)
+    _clear_unreadable(vault)
     _first_run_index(vault, got["to"])
     if got["already"]:  # 第二台走這條：網頁照樣檢查（#110 裁定 29）
         restarted = _restart_web(vault)
@@ -187,6 +214,10 @@ def run(args):
         _out(as_json, ONE_MODE, {"ok": False, "message": ONE_MODE})
         return 3
     vault = Path(os.path.realpath(str(found)))
+    if args.skip_unreadable and (modes not in ([], ["finish"]) or batches.unattended()):
+        line = SKIP_UNATTENDED if batches.unattended() else SKIP_ONLY
+        _out(as_json, line, {"ok": False, "message": line})
+        return 3
     kio.LOCK_TIMEOUT = LOCK_TIMEOUT
     if args.background:
         try:
@@ -201,11 +232,14 @@ def run(args):
             return 0
         conversation = journal_cli.in_conversation(vault)
         if args.finish:
-            return _finish(vault, as_json, conversation)
+            return _finish(vault, as_json, conversation, args.skip_unreadable)
         if args.upgrade_command == "skeleton":
             return _skeleton(vault, args, as_json, conversation)
-        got = upgrade.downgrade(vault, conversation) if args.downgrade else upgrade.upgrade(vault)
+        got = upgrade.downgrade(vault, conversation) if args.downgrade else upgrade.upgrade(vault, args.skip_unreadable)
+        _clear_unreadable(vault)
     except (backup.Refused, skeleton.Refused) as e:
+        if isinstance(e, backup.Incomplete) and batches.unattended():
+            _note_unreadable(vault, e)
         _out(as_json, str(e), {"ok": False, "message": str(e)})
         return 3
     except TimeoutError:
@@ -218,5 +252,5 @@ def run(args):
         return 3
     journal_cli.record_program_or_warn(vault, got["sentence"].rstrip("。"), [],
                                        "upgrade --downgrade" if args.downgrade else "upgrade", conversation)
-    _out(as_json, "\n".join([got["sentence"]] + _others_lines(got)), dict(got, ok=True, message=got["sentence"]))
+    _out(as_json, "\n".join([got["sentence"]] + ([got["gone_line"]] if got.get("gone_line") else []) + _others_lines(got)), dict(got, ok=True, message=got["sentence"]))
     return 0

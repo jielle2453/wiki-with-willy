@@ -4,7 +4,7 @@
 locations（[{uri, size, mtime}]，uri 是 file://<來源別名>/<相對路徑>，正斜線、原始大小寫；同指紋多位置一筆，第一個是主位置）、
 fingerprints（[{sha256, text_sha256?, time, turn}]，最後一筆是現行；text_sha256 只有 OOXML 算得出來才有，D-096）、
 read（ok｜placeholder｜credential｜too_large｜error）、status（active｜missing｜excluded｜turn_reverted｜deleted｜superseded）、
-first_seen、created_turn、missing_since。選填欄 skip_kind、agenda_fp、redo 由各自的 set_ 寫，scan／apply／reconcile 原樣保留；
+first_seen、created_turn、missing_since。選填欄 skip_kind、agenda_fp、redo、redo_why 由各自的 set_ 寫，scan／apply／reconcile 原樣保留；
 收件匣（issue #10）的選填欄 intake（kb intake 收的才有：received、from、name、original_name、pasted、copy）由 register_intake 寫，同樣保留；
 produce 第 4 點的三個選填欄同樣保留：kind（只有 "link"：Claude artifact，位置是網址，不算指紋、不走訪、不算不見）、
 derived_from（成品改自哪份原檔的清冊編號）、unbacked（AI 產出裡沒經程式放進來、掃描才看到的檔，退回拿不掉）；
@@ -594,18 +594,20 @@ def set_redo(vault, fid, value, turn_id):
         entry = next((e for e in data["entries"] if e.get("id") == fid), None)
         if entry is None:
             raise KeyError(fid)
-        if entry.get("redo") == value:
+        if entry.get("redo") == value and "redo_why" not in entry:
             return False
         from kb._lib import turn
         turn.backup(vault, INVENTORY_POSIX, turn_id)
         entry["redo"] = value
+        entry.pop("redo_why", None)
         _write(vault, data["entries"])
     return True
 
 
-def set_redo_many(vault, values, turn_id):
+def set_redo_many(vault, values, turn_id, why=None):
     """整批標要重做（kb cards redo --job，B 段整批重做）：values 是 {編號: 卡檔 sha 前 12 碼}；一把鎖、備份一次、寫一次，
-    值沒變的跳過。回寫了的編號。清冊沒有的編號丟 KeyError。"""
+    值沒變的跳過。回寫了的編號。清冊沒有的編號丟 KeyError。
+    why 記進選填欄 redo_why（程式自己找到的原因，D-613）：卡重寫後 redo 拿掉、redo_why 留著；沒給（客戶說的）就清掉。"""
     p = _path(vault)
     with FileLock(p):
         data = load(vault)
@@ -613,13 +615,16 @@ def set_redo_many(vault, values, turn_id):
         missing = [fid for fid in values if fid not in by_id]
         if missing:
             raise KeyError(missing[0])
-        hit = [fid for fid, v in values.items() if by_id[fid].get("redo") != v]
+        hit = [fid for fid, v in values.items() if (by_id[fid].get("redo"), by_id[fid].get("redo_why")) != (v, why)]
         if not hit:
             return []
         from kb._lib import turn
         turn.backup(vault, INVENTORY_POSIX, turn_id)
         for fid in hit:
             by_id[fid]["redo"] = values[fid]
+            by_id[fid].pop("redo_why", None)
+            if why:
+                by_id[fid]["redo_why"] = why
         _write(vault, data["entries"])
     return hit
 

@@ -9,8 +9,11 @@ NAME = "日程關係繞圈"
 def run(ctx):
     data = agenda.load(ctx.vault)
     by_id = {i.get("id"): i for i in data["items"] if isinstance(i, dict)}
+    team = {i.get("id") for i in agenda.shared(ctx.vault, by_id.values())}
     out = []
     for ring in agenda.link_cycles(data):
+        if not team.issuperset(ring):  # 待處理是全隊共用的：圈裡有私人的就不列（#126）
+            continue
         names = [by_id[i].get("text") for i in ring]
         pairs = "、".join(f"「{names[n]}」等「{names[(n + 1) % len(names)]}」" for n in range(len(names)))
         out.append(runner.finding("agenda_link_cycle", "decide", "agenda_link_cycle:" + ",".join(ring),

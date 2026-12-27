@@ -339,8 +339,9 @@ def _copy_tree(src, dst, mirror):
 SYNCED = ".synced.json"  # 本機那份上次抄回時每份的 [mtime, size]：只抄變了的、刪本機沒了的，不走訪 Drive
 
 
-def _flush(local, remote, record_only=False):
-    """本機 → 庫裡：照 .synced.json 只抄變了的、刪掉本機已經沒有的；回抄了幾份。"""
+def _flush(local, remote, record_only=False, failed=None):
+    """本機 → 庫裡：照 .synced.json 只抄變了的、刪掉本機已經沒有的；回抄了幾份。沒抄成的（相對這台的夾）加進 failed，
+    那幾份（列不出來的夾是整夾）庫裡的先不刪（分不出是刪掉了還是讀不到），下次再抄；其他本機沒有的照刪。"""
     import json as _json
     import shutil
     try:
@@ -348,17 +349,20 @@ def _flush(local, remote, record_only=False):
     except (OSError, ValueError):
         done = {}
     now, n = {}, 0
+    bad = []
+
+    def note(path, e):
+        if not isinstance(e, FileNotFoundError):
+            bad.append(Path(path).relative_to(local).as_posix())
     for d in LOCAL_DIRS:
-        root = local / d
-        if not root.is_dir():
-            continue
-        for p in root.rglob("*"):
-            if not p.is_file() or p.name.endswith((".lock", ".tmp")):
+        for p in [Path(here) / name for here, _dirs, names in os.walk(local / d, onerror=lambda e: note(e.filename, e)) for name in names]:
+            if p.name.endswith((".lock", ".tmp")):
                 continue
             rel = p.relative_to(local).as_posix()
             try:
                 st = p.stat()
-            except OSError:
+            except OSError as e:
+                note(p, e)
                 continue
             sig = [st.st_mtime, st.st_size]
             if done.get(rel) != sig and not record_only:
@@ -368,8 +372,16 @@ def _flush(local, remote, record_only=False):
                     shutil.copy2(p, q)
                     n += 1
                 except OSError:
+                    if not p.exists():
+                        continue  # 剛好被刪掉
+                    bad.append(rel)
                     continue  # 這份下次再抄（不記進 now）
             now[rel] = sig
+    if bad:
+        kept = tuple(b + "/" for b in bad)
+        now.update({rel: done[rel] for rel in set(done) - set(now) if (rel + "/").startswith(kept)})
+        if failed is not None:
+            failed += bad
     for rel in set(done) - set(now):
         if rel.split("/", 1)[0] not in LOCAL_DIRS:  # 舊清單裡不歸本機管的（例如以前的 journal/）：只從清單拿掉，庫裡那份不動
             continue
@@ -393,13 +405,15 @@ def _flush(local, remote, record_only=False):
     return n
 
 
-def sync_local(vault):
+def sync_local(vault, failed=None):
     """本機那份 ⇄ 這台在庫裡的夾（背景跑，kb machine sync）。
     還沒 .ready：把庫裡的 LOCAL_DIRS 抄到本機、寫 .ready，再補抄一次這段時間庫裡新改的（之後就寫本機）。
-    已 .ready：本機為準抄回庫裡——只抄上次抄回後變了的，本機刪掉的庫裡也刪（清理、清空都要跟著走）。回抄了幾份。"""
+    已 .ready：本機為準抄回庫裡——只抄上次抄回後變了的，本機刪掉的庫裡也刪（清理、清空都要跟著走）。回抄了幾份；
+    沒抄成的相對知識庫的路徑加進 failed（D-610）。走長路徑。"""
     if not wanted(vault):
         return 0
-    local, remote = local_dir(vault), machine_dir(vault)
+    from kb._lib.paths import long_path
+    local, remote = Path(long_path(local_dir(vault))), Path(long_path(machine_dir(vault)))
     if not (local / READY).is_file():
         local.mkdir(parents=True, exist_ok=True)
         n = _copy_tree(remote, local, False)
@@ -407,15 +421,20 @@ def sync_local(vault):
         n += _copy_tree(remote, local, False)  # 抄的這段時間 hook 還寫庫裡：再補一次（本機比較新的不蓋）
         _flush(local, remote, record_only=True)  # 記下現況（兩邊一樣，不抄）
         return n
-    return _flush(local, remote)
+    bad = []
+    n = _flush(local, remote, failed=bad)
+    if failed is not None:
+        failed += [machine_rel(vault, rel) for rel in bad]
+    return n
 
 
 def leave_local(vault):
-    """知識庫搬離 Drive（kb moved）：本機那份還在就抄回庫裡（不刪庫裡的）再丟掉，之後照舊寫庫裡。"""
+    """知識庫搬離 Drive（kb moved）：本機那份還在就抄回庫裡（不刪庫裡的）再丟掉，之後照舊寫庫裡。
+    抄的時候不走長路徑，刪也不走：抄不到的深檔留著，不整份刪掉（#118；#128 重寫這支時兩邊一起改）。"""
     local = local_dir(vault)
     if (local / READY).is_file():
         _copy_tree(local, machine_dir(vault), False)
-    drop_local(vault)
+    drop_local(vault, deep=False)
 
 
 def spawn_sync(vault):
@@ -441,12 +460,13 @@ def spawn_sync(vault):
     return True
 
 
-def drop_local(vault):
-    """庫裡那份被換掉了（還原備份）：丟掉本機那份，下次背景重抄（不然本機舊的會蓋回去）。"""
+def drop_local(vault, deep=True):
+    """庫裡那份被換掉了（還原備份）：丟掉本機那份，下次背景重抄（不然本機舊的會蓋回去）。deep=False 不走長路徑，太深的刪不到、留著。"""
     import shutil
     d = local_dir(vault)
     if d.is_dir():
-        shutil.rmtree(d, ignore_errors=True)
+        from kb._lib.paths import long_path
+        shutil.rmtree(long_path(d) if deep else d, ignore_errors=True)
     _LOCAL.pop(("on", str(vault), os.environ.get(HOME_ENV)), None)
 
 

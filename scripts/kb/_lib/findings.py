@@ -243,6 +243,23 @@ def withdraw(vault, cid, turn_id):
     return _mutate(vault, turn_id, fn)
 
 
+def recalc(vault, cards, turn_id):
+    """這些卡以前讀錯（D-613 裁定 13）：依據有它們的有效推算，那筆依據的指紋改成 redo（同綜合卡「整理到」），從此算過期、要重算。
+    原檔沒變、指紋不變，不改就不會自己過期。回有沒有改。"""
+    from kb._lib import synthesis
+    cards = set(cards)
+    if not _path(vault).exists():
+        return False
+
+    def fn(data):
+        hits = [b for c in data["findings"] if c.get("status") == "active" for b in c.get("basis") or []
+                if isinstance(b, dict) and b.get("id") in cards and b.get("fp") != synthesis.REDO]
+        for b in hits:
+            b["fp"] = synthesis.REDO
+        return bool(hits), bool(hits)
+    return _mutate(vault, turn_id, fn)
+
+
 def rename_entity(vault, mapping, turn_id, undo=None):
     """entities.rename／merge 呼叫（B-091，照 statements.rename_entity）：entities 裡 key 在 mapping 的名稱換成新名（去重，順序照原樣），
     任何狀態的條目都換。沒有 findings.json 什麼都不做。undo 是 entities._Undo：寫之前記舊內容。回動到的條目。"""

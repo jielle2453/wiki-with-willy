@@ -690,9 +690,31 @@ _PS_PDF = {
     "excel": "$a=New-Object -ComObject Excel.Application;$a.AutomationSecurity=3;$a.DisplayAlerts=$false;"
              "$k=$a.AskToUpdateLinks;$a.AskToUpdateLinks=$false;$b=$a.Workbooks.Open($env:KB_IN,0,$true);"
              "$b.ExportAsFixedFormat(0,$env:KB_OUT);$b.Close($false);$a.AskToUpdateLinks=$k;$a.Quit()",
-    "powerpoint": "$a=New-Object -ComObject PowerPoint.Application;$a.AutomationSecurity=3;$p=$a.Presentations.Open($env:KB_IN,$true,$false,$false);"
-                  "$p.SaveAs($env:KB_OUT,32);$p.Close();$a.Quit()",
+    # PowerPoint 整台只有一個程式，New-Object 會接到她開著的那個（B-894）：只關自己開的那份；本來就在跑、或還有別的簡報就不 Quit
+    "powerpoint": (
+        "$ErrorActionPreference='Stop';$code=0;$a=$null;$p=$null;"
+        "$sid=[Diagnostics.Process]::GetCurrentProcess().SessionId;"
+        "$running={Get-Process POWERPNT -ErrorAction SilentlyContinue|Where-Object{$_.SessionId -eq $sid}};"
+        "$hers=@(&$running).Count -gt 0;"
+        "try{"
+        "$a=New-Object -ComObject PowerPoint.Application;"
+        "if($a.Presentations.Count -gt 0){$hers=$true};"
+        "$names=@($a.Presentations|ForEach-Object{$_.FullName});"
+        "if($names -contains $env:KB_IN){$code=3}else{"
+        "$s=$a.AutomationSecurity;$a.AutomationSecurity=3;"
+        "try{$p=$a.Presentations.Open($env:KB_IN,$true,$false,$false)}finally{$a.AutomationSecurity=$s};"
+        # 路徑寫法不同（短檔名、雲端網址）但拿到的是她那份：不碰，$p 清掉後面才不會關
+        "if($names -contains $p.FullName){$code=3;$p=$null}else{$p.SaveAs($env:KB_OUT,32)}"
+        "}"
+        "}finally{"
+        "if($p){try{$p.Close()}catch{}};"
+        "if($a -and -not $hers -and $a.Presentations.Count -eq 0){"
+        # 等它真的結束：不然緊接著轉下一份會把還沒走完的這個當成她的，就沒人關了
+        "$a.Quit();$p=$null;$a=$null;[GC]::Collect();[GC]::WaitForPendingFinalizers();"
+        "&$running|Wait-Process -Timeout 5 -ErrorAction SilentlyContinue}"
+        "};exit $code"),
 }
+PPT_IS_OPEN = 3  # 上面那段的結束碼：她正開著同一份
 _PS_RECALC = ("$a=New-Object -ComObject Excel.Application;$a.AutomationSecurity=3;$a.DisplayAlerts=$false;"
               "$k=$a.AskToUpdateLinks;$a.AskToUpdateLinks=$false;$b=$a.Workbooks.Open($env:KB_IN,0);"
               "$a.CalculateFull();$b.Save();$b.Close($true);$a.AskToUpdateLinks=$k;$a.Quit()")
@@ -724,9 +746,18 @@ def _lo_profile(vault):
 LO_SILENT = "LibreOffice 沒有執行成功"
 
 
-def _why(code, text):
-    """失敗的原因一句：非 0 又沒有輸出（閃退）說「LibreOffice 沒有執行成功」（L-1）。"""
-    return LO_SILENT if code != 0 and not str(text or "").strip() else _last_line(text)
+APP_FILE = {"word": "這份文件", "excel": "這份試算表", "powerpoint": "這份簡報"}
+
+
+def _why(vault, src, used, code, text, result):
+    """失敗給她看的一句（B-894）：LibreOffice 閃退沒輸出說「LibreOffice 沒有執行成功」（L-1），結束碼不是 0 說這份可能壞了；程式吐的原文只進錯誤記錄。"""
+    from kb._lib import ledger
+    raw = " ".join(str(text or "").split())
+    ledger.log_error(vault, f"{result}（{used}，結束碼 {code}）：{raw or '沒有輸出'}", source="office")
+    if used == "LibreOffice" and code != 0 and not raw:
+        return f"{result}：{LO_SILENT}"
+    what = APP_FILE.get(_app_for(src), "這份檔")
+    return f"{what}打不開，可能壞了，{result}" if code != 0 else f"{what}{result}，原因不明"  # 結束碼 0：程式說做完了，只是沒有結果
 
 
 def _soffice(vault, soffice, args, seconds):
@@ -767,8 +798,10 @@ def to_pdf(vault, src, ws, env=None):
         raise Unavailable(f"轉 PDF 超過 {seconds} 秒，停掉了") from None
     except FileNotFoundError:
         raise Unavailable(NO_CONVERTER) from None
+    if app == "powerpoint" and used == APP_NAMES[app] and code == PPT_IS_OPEN:
+        raise Unavailable(f"{src.name} 正開著，先關掉再轉")
     if code != 0 or not out.is_file():
-        raise Unavailable(f"轉不出 PDF（{used}）：{_why(code, text)}")
+        raise Unavailable(_why(vault, src, used, code, text, "轉不出 PDF"))
     return out, used
 
 
@@ -801,7 +834,7 @@ def recalc(vault, src, env=None):
     except FileNotFoundError:
         raise Unavailable(NO_CONVERTER + "\n" + NO_RECALC_TAIL) from None
     if code != 0 or (os.stat(src).st_mtime_ns, os.stat(src).st_size) == before:
-        raise Unavailable(f"沒有重算成（{used}）：{_why(code, text)}\n{NO_RECALC_TAIL}")
+        raise Unavailable(_why(vault, src, used, code, text, "沒有重算") + "\n" + NO_RECALC_TAIL)
     try:
         formulas, errors = formula_report(src, vault)
     except TooBig:

@@ -41,7 +41,7 @@ from kb._lib import batches, config, credentials, entities, extract, inventory, 
 from kb._lib import sources as sources_lib
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
 from kb._lib.paths import read_manifest
-from kb._lib import machine
+from kb._lib import machine, streams
 
 BUILD_POSIX = ".system/build.json"
 SCHEMA_VERSION = 1
@@ -325,8 +325,8 @@ def start(cwd):
             if data is not None:
                 raise Refused(ALREADY if data["step"] == "done" else
                               BUSY.format(step=STEP_TEXT[data["step"]], time=_last_action(data)))
-            if (machine.at(p, sources_lib.SOURCES_REL)).is_file():
-                raise Refused(ALREADY)
+            if (machine.at(p, sources_lib.SOURCES_REL)).is_file() or streams.exists(p, "profile") or streams.exists(p, "sources"):
+                raise Refused(ALREADY)  # 剛 clone 的庫這台還沒有副本，看共用流水檔（#127）
             buf = _io.StringIO()
             with contextlib.redirect_stdout(buf):
                 code = init.run(argparse.Namespace(path=str(p), check=False, json=False))

@@ -25,8 +25,8 @@ CARDS_DIR = "檔案索引"
 INDEX_POSIX = "總目錄.md"
 INDEX_PENDING = ".system/index-pending"  # 寫卡前記、總目錄重產成功才刪：hook 被取消時開場補產（#110 裁定 28）
 KEYS = ("編號", "出處", "收件", "原檔", "指紋", "內容指紋", "標題", "卡型", "實體", "提到", "待補型別", "文件日期", "讀取", "製卡日期",
-        "範本版本", "敏感資料種類", "開原檔")
-OPTIONAL = ("內容指紋", "收件", "提到")  # 收件：只有 kb intake 收的檔有（收件匣第 2 點）；提到：範本第三版加的選填欄，舊卡沒有全算主要（放寬丙 7）
+        "範本版本", "抽字版本", "敏感資料種類", "開原檔")
+OPTIONAL = ("內容指紋", "收件", "提到", "抽字版本")  # 抽字版本：只有 Excel 的卡有，舊的沒有（B-897）； 收件：只有 kb intake 收的檔有（收件匣第 2 點）；提到：範本第三版加的選填欄，舊卡沒有全算主要（放寬丙 7）
 V2_KEYS = ("實體", "待補型別")  # 範本第二版加的兩欄（實體與綜合卡第 4 點）；第一版的卡沒有，不算少鍵
 LIST_KEYS = ("原檔", "敏感資料種類", "實體", "提到", "待補型別")
 # 程式照清冊補的選填欄（不在 KEYS：範本、header、對帳都不管它們，只驗型別）：卡式只有指路卡寫「指路」（kb cards mode，放寬丙 11，D-331）；
@@ -44,6 +44,9 @@ OK_VERSIONS = ("2", "3")  # 第二版的卡照舊有效：只少「提到」一�
 OLD_TEMPLATE_VERSION = "1"  # 第一版的卡只補掛載（D-116），不算檔頭有問題
 SKIPPED_READS = ("credential", "placeholder", "too_large", "error")  # error 也列份數（裁定 29）
 REDO_REASON = "客戶說卡讀錯了"
+MISREAD = "D-613"  # 清冊 redo_why 的開頭：0.67.3 以前抽字錯欄、長數字失真；以後再修抽字要用別的編號，不然這批會被當成重做過
+MISREAD_REASON = "程式以前讀錯"
+READER = 2  # Excel 卡檔頭「抽字版本」：照哪一版抽字做的；沒有這行＝0.67.3 以前（D-613 修好之前）。以後再修抽字才加 1
 # orphans 的原因（B-059）：其他狀態（missing、turn_reverted、superseded）照填狀態名（疑義第 7 條）
 ORPHAN_REASONS = {None: "not_in_inventory", "excluded": "excluded", "deleted": "deleted"}
 INDEX_HEAD = ("# 總目錄\n"
@@ -377,7 +380,21 @@ def header_for(vault, sources, entry, today=None, ent_data=False):
                   "文件日期": DATE_FILL, "讀取": READ_FILL,
                   "製卡日期": today or date.today().isoformat(),
                   "範本版本": TEMPLATE_VERSION, "敏感資料種類": [], "開原檔": entry_link(vault, sources, entry)})
+    if _is_excel(entry):
+        front["抽字版本"] = READER
     return "\n".join(_front_lines(front)) + "\n"
+
+
+def _is_excel(entry):
+    from kb._lib import extract
+    uri = str((entry.get("locations") or [{}])[0].get("uri") or "")
+    return uri.startswith("file://") and uri.lower().endswith(extract.EXCEL_EXTS)
+
+
+def read_right(front):
+    """這張 Excel 卡是修好抽字之後做的嗎：看檔頭「抽字版本」，不看日期。舊版電腦印的檔頭沒有這行。"""
+    got = str(front.get("抽字版本") or "")
+    return got.isdecimal() and int(got) >= READER
 
 
 # ---------- 對帳 ----------
@@ -554,6 +571,37 @@ def validate(vault, rel, entries_by_id, sources=None):
         return False, f"檔頭解析不了：{e}"
     found = safe_problems(vault, rel, front, entries_by_id, sources)
     return (False, found[0][1]) if found else (True, "")
+
+
+READER_WRONG = "抽字版本那行照 header 抄"
+
+
+def reader_wrong(vault, rel, entries_by_id, sources, before, whole):
+    """剛寫好的 Excel 卡，header 給了「抽字版本」卻漏抄、抄錯嗎（B-897）。只給寫卡當下的檢查用，不進 problems：舊卡本來就沒有這行。
+    before 是寫之前那份的路徑（沒有就是新卡）；whole：整張寫的（只改幾行的，本來沒有就不要求）。"""
+    from kb._lib import inventory
+    front = parse_front(_read(vault, rel))
+    entry = entries_by_id.get(front.get("編號"))
+    if entry is None or not _is_excel(entry) or read_right(front):
+        return False
+    if "抽字版本" in front:
+        return True
+    if before is None or not Path(before).is_file():  # 檔名改了：舊的那張還在別的檔名
+        before = next((Path(vault) / c["path"] for c in _scan_groups(vault)[0].get(entry["id"], []) if c["path"] != rel), None)
+    if before is None:
+        return whole
+    try:
+        old = parse_front(Path(before).read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return False  # 檔頭壞掉的舊卡：todo 給的 header 沒有這行（broken_item）
+    if read_right(old):
+        return True
+    codes = {c for c, _why in safe_problems(vault, rel, old, entries_by_id, sources)} - {"link", "dir"}
+    if not whole or codes & {"missing_key", "format", "crash"}:
+        return False
+    # 要重做的（原檔改過、標了重做），或照今天新印的 header 寫的：header 有這行
+    return ("fingerprint" in codes or entry.get("redo") == inventory.card_sha(vault, before)
+            or not codes and front.get("製卡日期") != old.get("製卡日期"))
 
 
 def _uris(entry):
@@ -911,8 +959,10 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
         """編號對得到 active 條目的壞卡：多帶 id 與 header，製卡者照它整張寫回 path（審閱後補）。"""
         if light:
             return {"path": card["path"], "reason": reason, "id": entry["id"]}
-        return {"path": card["path"], "reason": reason, "id": entry["id"],
-                "header": header_for(vault, sources, entry, today, ent_data)}
+        header = header_for(vault, sources, entry, today, ent_data)
+        if not read_right(card.get("front") or {}):  # 修檔頭不一定重讀原檔：舊內容不能變成新抽字做的（B-897）
+            header = set_front_value(header, "抽字版本", None)
+        return {"path": card["path"], "reason": reason, "id": entry["id"], "header": header}
 
     def unlinked_item(entry, card, reason):
         types = [t for t in card["front"].get("待補型別") or [] if entities.key(t) in have_types] if reason != "v1" else []
@@ -963,7 +1013,7 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
             item = work_item(entry, keep)
             if not light:
                 item["change"] = change_info(vault, sources, entry, keep, ent_data)
-            out["stale"].append(dict(item, **({"reason": REDO_REASON} if redo else {})))
+            out["stale"].append(dict(item, **({"reason": redo_reason(entry)} if redo else {})))
         elif {c[0] for c in others} == {"v1"}:  # 第一版、其他都過：只補掛載（D-116）
             out["unlinked"].append(unlinked_item(entry, keep, "v1"))
         elif {c[0] for c in others} == {"missing_type"}:  # 待補型別後來進了型別表（D-124）
@@ -1112,7 +1162,7 @@ def wip(vault, sources=None, deadline=None, sorted_=None):
     s = sorted_ or light_sort(vault, sources, deadline)
     by_id = {e.get("id"): e for e in s["entries"]}
     rows = []
-    for item in s["out"]["new"] + [i for i in s["out"]["stale"] if i.get("reason") != REDO_REASON]:
+    for item in s["out"]["new"] + [i for i in s["out"]["stale"] if not i.get("reason")]:
         entry = by_id.get(item["id"])
         if entry is None or entry.get("kind") == "link" or not entry.get("locations") or not_wip(entry):  # 跟每句開頭同一套（裁定 13）
             continue
@@ -1133,6 +1183,36 @@ def wip_label(row):
     """一份製作中的檔給人讀：「<檔名>（M/D 改）」，沒有修改時間只給檔名。"""
     m = row.get("mtime") or ""
     return f"{row['name']}（{int(m[5:7])}/{int(m[8:10])} 改）" if len(m) >= 10 else row["name"]
+
+
+def misread(entry):
+    """這份為 D-613 標過重做嗎（卡重寫過也算）。"""
+    return str(entry.get("redo_why") or "").startswith(MISREAD)
+
+
+MISREAD_ASKED = "問過"
+
+
+def misread_why(day, asked=False):
+    """redo_why 的值：D-613 加標的那天；同一天第二批是 <日期>-2；先問過她才標的多「問過」（不必再開一件告訴她）。"""
+    return " ".join([MISREAD] + ([MISREAD_ASKED] if asked else []) + [day])
+
+
+def misread_day(entry):
+    """健檢直接標的是哪一批（<日期> 或 <日期>-2）；問過她才標的、沒標過的回空字串。"""
+    why = str(entry.get("redo_why") or "")
+    return "" if MISREAD_ASKED in why else why[len(MISREAD):].strip()
+
+
+def misread_undone(vault, entry, card):
+    """標過 D-613、記號卻沒了，卡又沒有新的抽字版本：卡檔被手改或改掛、改名動過，或舊版電腦重寫的，還沒照新抽字重做。
+    標的時候記卡檔的指紋（redo），卡沒再變過就不會再標；新版寫的卡一定有那行（reader_wrong），不會一直標。"""
+    return misread(entry) and not read_right(card["front"]) and card_state(vault, entry, card) != "redo"
+
+
+def redo_reason(entry):
+    """標了重做的原因：她說的，還是程式自己找到的（AI 才不會對她說「你說過這份讀錯」）。"""
+    return MISREAD_REASON if misread(entry) else REDO_REASON
 
 
 def card_state(vault, entry, card):
@@ -1163,13 +1243,14 @@ def _text_or(front, key, default=""):
 
 def card_brief(vault, entry, card, ruled_out):
     """lookup 與 cards list 的一張卡：編號、標題、卡型、文件日期、實體、讀取、卡的路徑、stale（原檔改過或標了重做）、
-    redo（是標了重做的那種）、ruled_out、archived（清冊封存的，放寬丙 12）。"""
+    redo（是標了重做的那種，多帶 redo_reason）、ruled_out、archived（清冊封存的，放寬丙 12）。"""
     front = card["front"]
     state = card_state(vault, entry, card)
     names = front.get("實體")
     return {"id": entry["id"], "title": _title(card), "card_type": _text_or(front, "卡型"),
             "date": _text_or(front, "文件日期", "未載"), "entities": list(names) if isinstance(names, list) else [],
             "read": _text_or(front, "讀取"), "path": card["path"], "stale": state is not None, "redo": state == "redo",
+            **({"redo_reason": redo_reason(entry)} if state == "redo" else {}),
             "ruled_out": entry["id"] in ruled_out, "archived": bool(entry.get("archived"))}
 
 
@@ -1302,10 +1383,11 @@ def _wake(vault, fids, turn_id):
         ledger.log_error(vault, f"先放著沒拿回來：{type(e).__name__}: {e}", source="cards")
 
 
-def mark_redo_many(vault, fids, turn_id, check=False):
+def mark_redo_many(vault, fids, turn_id, check=False, why=None):
     """kb cards redo --job（B 段整批重做）：這幾張（清冊 active、卡寫好了的；其餘跳過）照 mark_redo 標要重做，讀一次卡、清冊寫一次，
-    每張綜合卡只改一次。check 只回要標的卡、不寫。回 {"cards":[{"id","title","source"}],"changed","synthesis","synthesis_paths"}。"""
-    from kb._lib import entities, inventory, synthesis, turn
+    每張綜合卡只改一次。check 只回要標的卡、不寫。回 {"cards":[{"id","title","source"}],"changed","synthesis","synthesis_paths","findings"}。
+    why（D-613：程式以前讀錯）記進清冊 redo_why，依據這些卡的推算也標成要重算；findings 是推算有沒有動。"""
+    from kb._lib import entities, findings, inventory, synthesis, turn
     groups = _scan_groups(vault)[0]
     by_id = {e.get("id"): e for e in inventory.load(vault)["entries"]}
     picked = [(fid, groups[fid][0]) for fid in dict.fromkeys(fids)
@@ -1313,9 +1395,10 @@ def mark_redo_many(vault, fids, turn_id, check=False):
     shown = [{"id": fid, "title": _title(card), "source": str((by_id[fid].get("locations") or [{}])[0].get("uri", "")).rpartition("/")[2]}
              for fid, card in picked]
     if check or not picked:
-        return {"cards": shown, "changed": False, "synthesis": [], "synthesis_paths": []}
+        return {"cards": shown, "changed": False, "synthesis": [], "synthesis_paths": [], "findings": False}
+    recalc = bool(why) and findings.recalc(vault, [fid for fid, _c in picked], turn_id)  # 先標推算：後面出錯重跑時還會再做
     changed = bool(inventory.set_redo_many(vault, {fid: inventory.card_sha(vault, card["path"]) for fid, card in picked},
-                                           turn_id))
+                                           turn_id, why))
     ids = {fid for fid, _c in picked}
     names, paths = [], []
     with entities.lock(vault):
@@ -1342,7 +1425,7 @@ def mark_redo_many(vault, fids, turn_id, check=False):
             names.append(e["name"])
             paths.append(loc)
     _wake(vault, [c["id"] for c in shown], turn_id)
-    return {"cards": shown, "changed": changed, "synthesis": names, "synthesis_paths": paths}
+    return {"cards": shown, "changed": changed, "synthesis": names, "synthesis_paths": paths, "findings": recalc}
 
 
 def mount(vault, fid, names, turn_id):

@@ -331,10 +331,8 @@ def _record(vault, aid, back):
 
 
 def _visible(vault, items):
-    """私人件照網頁（agenda.visible，看 people.me）；多人庫沒設這台的人時只給全隊的（裁定 3，網頁那邊是全給）。"""
-    from kb._lib import agenda, people
-    if people.multi(vault) and people.me(vault) is None:
-        return [i for i in items if i.get("whose") in (None, people.TEAM, [], "")]
+    """私人件照網頁（agenda.visible）；多人庫沒設這台的人時只給全隊的（裁定 3）。"""
+    from kb._lib import agenda
     return agenda.visible(vault, items)
 
 

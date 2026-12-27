@@ -32,7 +32,7 @@ def progress(vault, ref, state):
         return _refused(e)
     name = entry["name"]
     was = entry.get("progress") or "ongoing"
-    items = [i for i in agenda.load(vault)["items"] if i.get("status") == "open"
+    items = [i for i in agenda.visible(vault, agenda.load(vault)["items"]) if i.get("status") == "open"  # 同事私人的不念（#126）
              and any(entities.key(n) == entities.key(name) for n in i.get("entities") or [])]
     periods = [i for i in items if i.get("kind") == "period"]
     others = [i for i in items if i.get("kind") != "period"]

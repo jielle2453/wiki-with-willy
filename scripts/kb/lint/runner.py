@@ -36,7 +36,7 @@ NOT_TRUE_HOW = pending.LINT_GONE_HOW
 KEY_CHECKS = (("guard_stale", "guard"), ("versions_unwritable", "backup"), ("system_link", "system_dir"),
               ("inferred:", "inferred"), ("skeleton:", "versions"), ("synthesis_big:", "sizes"),
               ("redo_by_profile:", "stale_by_profile"), ("promote:", "rulings_promote"), ("preference:", "preferences"),
-              ("sync_untrack", "sync_untrack"))
+              ("sync_untrack", "sync_untrack"), ("excel_misread", "excel_misread"))
 CLOSED_TEXT = "關掉 {n} 件已經不成立的待處理"
 ASIDE_TEXT = "收起 {n} 件放超過 {days} 天沒動的待處理（先放著，有變化會再拿出來）"
 OPENING_LOCK_WAIT = 0.5  # 開場記「今天開過了」只等這麼久，等不到這次不開（開場 hook 有時限）
@@ -323,6 +323,8 @@ def _run_check(ctx, mod, done, notes, failed, numbers, ingest, decided, ran, key
 
 
 def _owner(item):
+    if item.get("check") == "agenda_link_cycle":  # 這項記的不是模組名，關件時對不起來（#126）
+        return "agenda_links"
     if item.get("check"):
         return item["check"]
     key = str(item.get("key") or "")
@@ -488,26 +490,39 @@ def _close_guard_stale(vault, today=None):
         ledger.log_error(vault, f"開場關「守門好像沒在跑」出錯：{type(e).__name__}: {e}", source="lint")
 
 
+def excel_waiting(vault, st):
+    """以前抽字讀錯的 Excel 卡還沒掃過、或上次掃到一半（D-613）：不等 lint_background_days。只有整理台掃。
+    設了整理台：那台掃完才算（中途當掉隔天再開）。沒設：開過一次就不再是「沒掃過」，搶不到共用檢查的電腦才不會天天開。"""
+    got = st.get("excel_misread")
+    if not config.ingest_here(vault):
+        return False
+    return got is None or bool(got.get("next")) or (not got.get("done") and config.ingest_machine(vault) is not None)
+
+
 def opening(vault, today=None):
-    """開場叫：先關掉已經不成立的「守門好像沒在跑」（#63）。沒跑過或距上次超過 lint_background_days 天、今天還沒開過，就先記今天再背景開 kb lint --background。不等它。
+    """開場叫：先關掉已經不成立的「守門好像沒在跑」（#63）。沒跑過、距上次超過 lint_background_days 天或 Excel 卡還沒掃完（excel_waiting），今天還沒開過（從沒掃過 Excel 卡的不看這條，只多這一次），就先記今天再背景開 kb lint --background。不等它。
     回有沒有開。環境變數 WIKI_WITH_WILLY_NO_BACKGROUND 有值時不開（測試）。"""
     _close_guard_stale(vault, today)
+    from kb.lint.checks import excel_misread
+    excel_misread.refresh(vault)
     if os.environ.get(NO_BACKGROUND_ENV):
         return False
     today = today or date.today().isoformat()
     st = state.load(vault)
-    if st.get("last_spawn") == today:
+    never = st.get("excel_misread") is None and config.ingest_here(vault)  # 換版那天舊版已經開過健檢：從沒掃過的不受「今天開過了」限制
+    if st.get("last_spawn") == today and not never:
         return False
     last = st.get("last_background")
     if last:
         try:
             days = (date.fromisoformat(today) - date.fromisoformat(str(last)[:10])).days
-            if 0 <= days <= config.get(vault, "lint_background_days"):  # 未來的日期（時鐘曾經錯）當過期（測試 T-15）
+            if 0 <= days <= config.get(vault, "lint_background_days") and not excel_waiting(vault, st):  # 未來的日期（時鐘曾經錯）當過期（測試 T-15）
                 return False
         except ValueError:
             pass
     try:
-        state.change(vault, lambda d: d.update(last_spawn=today) or True, timeout=OPENING_LOCK_WAIT)
+        state.change(vault, lambda d: d.update(last_spawn=today, excel_misread=d["excel_misread"] or {"done": False}) or True,
+                     timeout=OPENING_LOCK_WAIT)
     except TimeoutError:
         return False  # 記不到今天開過了就不開（免得兩個對話各開一個），下次開場再試
     _spawn(vault)

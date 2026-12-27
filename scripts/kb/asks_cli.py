@@ -21,7 +21,7 @@ from datetime import date
 from pathlib import Path
 
 from kb import journal_cli
-from kb._lib import cards, config as config_lib, entities, pending, plan, turn
+from kb._lib import agenda, cards, config as config_lib, entities, pending, plan, turn
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
@@ -303,6 +303,9 @@ def run(args):
                 out["expired"] = expired
         else:
             out, tail = about(vault, args.about), []
+        note = agenda.no_name_note(vault)
+        if note:
+            out["no_name"] = note
     except ValueError as e:
         print(f"狀態檔讀不到：{e}")
         return 3
@@ -321,4 +324,6 @@ def run(args):
     if out["tell"]:
         print("回答末尾要說：")
         print("\n".join(out["tell"]))
+    if out.get("no_name"):
+        print(out["no_name"])
     return 0

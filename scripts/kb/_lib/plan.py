@@ -566,11 +566,12 @@ def _ruling_asks(vault):
 # ---------- 日程的三種題（日程第 5 點：逾期、日程有出入、結案） ----------
 
 def _agenda_asks(vault):
-    """逾期（程式自己認得）、日程有出入（條目有 proposal）、結案（待處理 kind close）。狀態檔讀不到就不問，開場那行會記 log。"""
+    """逾期（程式自己認得）、日程有出入（條目有 proposal）、結案（待處理 kind close）。狀態檔讀不到就不問，開場那行會記 log。
+    同事私人的日程不拿來問這台的人（題目帶日程原文，B-868）。"""
     out = []
     titles = None
     try:
-        data = agenda.load(vault)
+        data = {"items": agenda.visible(vault, agenda.load(vault)["items"])}
     except ValueError:
         data = {"items": []}
     out.extend(_overdue(it) for it in agenda.overdue_items(data))
@@ -593,7 +594,7 @@ def owner_items(vault):
     if not people.multi(vault):
         return []
     try:
-        items = agenda.load(vault)["items"]
+        items = agenda.visible(vault, agenda.load(vault)["items"])
     except ValueError:
         return []
     today = agenda._today()

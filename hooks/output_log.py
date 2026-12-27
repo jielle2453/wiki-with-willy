@@ -141,6 +141,8 @@ def _check_card(vault, rel, sources, turn_id, payload):
         return
     by_id = {e.get("id"): e for e in inventory.load(vault)["entries"]}
     ok, reason = cards.validate(vault, rel, by_id, sources)
+    if ok and cards.reader_wrong(vault, rel, by_id, sources, _backup_of(vault, rel, turn_id), payload.get("tool_name") == "Write"):
+        ok, reason = False, cards.READER_WRONG
     if not ok:
         _record_base(vault, rel, turn_id, notify=False)  # 擋回的版本也是 Claude 寫的，不能下次被當成她改（裁定 5 #2）
         _block(BLOCK_REASON.format(reason))

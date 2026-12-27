@@ -728,7 +728,8 @@ def _list(vault, args, as_json):
     if keys is not None:
         items = [i for i in items if any(entities.key(n) in keys for n in i.get("entities") or [])]
         hidden = [i for i in hidden if any(entities.key(n) in keys for n in i.get("entities") or [])]
-    hint = _hidden_hint(hidden)
+    no_name = None if args.person or args.all else agenda.no_name_note(vault)
+    hint = _hidden_hint(hidden) if people.me(vault) else None  # 不知道這台是誰，不能說那些是「同事的」（#126）；無人執行也是（B-889）
     if args.tag:  # 都要有（D-553）
         want = {agenda.tag_key(agenda._tag(t)) for t in args.tag}
         items = [i for i in items if want <= {agenda.tag_key(t) for t in i.get("tags") or []}]
@@ -747,25 +748,30 @@ def _list(vault, args, as_json):
     items = sorted(items, key=lambda i: (i.get("start") or i.get("date", ""), i.get("date", ""), agenda.priority_rank(i),
                                          i.get("time") or "", i.get("id", "")))
     conflicts = streams.conflicts_of(vault, "agenda")
+    if not args.all and people.multi(vault):  # 別人私人的兩邊改得不一樣也不帶（#126）；列出來的那幾件照帶
+        keep = allowed | {i.get("id") for i in items}
+        conflicts = [c for c in conflicts if c["id"] in keep]
     if as_json:
         out = {"items": [dict(agenda.public(i), links=agenda.public_links(rel[i.get("id")])) for i in items],
                "conflicts": conflicts}
         if hint:
             out["hidden_personal"] = hint
+        if no_name:
+            out["no_name"] = no_name
         print(json.dumps(out, ensure_ascii=False))
         return 0
     if not items:
         print("日程是空的")
-        if hint:
-            print(hint["say"])
+        if hint or no_name:
+            print(no_name or hint["say"])
         return 0
     for it in items:
         names = it.get("entities") or []
         print(f"- {_rank(it)}{_when(it)}{agenda.KIND_TEXT.get(it['kind'], it['kind'])} {it['text']}"
               + (f"（{'、'.join(names)}）" if names else "") + (f"（負責：{'、'.join(it['owner'])}）" if it.get("owner") else "")
               + _progress(it) + _marks(conflicts, it) + _more(it) + _waits(rel[it.get("id")]) + _clash(conflicts, it) + agenda.repeat_suffix(it) + _suffix(it))
-    if hint:
-        print(hint["say"])
+    if hint or no_name:
+        print(no_name or hint["say"])
     return 0
 
 

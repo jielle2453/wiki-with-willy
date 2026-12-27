@@ -318,12 +318,28 @@ def drop_inventory(data, ids, prefix):
     return changed
 
 
+def _item_ids(item):
+    """這件待處理提到的檔：file_ids，加上 data.ids（一件講好幾份 Excel 的不帶 file_ids，excel_misread）。"""
+    more = (item.get("data") or {}).get("ids") if isinstance(item.get("data"), dict) else None
+    return set(item.get("file_ids") or []) | {i for i in (more if isinstance(more, list) else []) if isinstance(i, str)}
+
+
 def drop_pending(data, ids):
+    """提到那些檔的待處理整件拿掉；一件講好幾份、她答過的只拿掉那幾份（答過的紀錄沒了，下次健檢會再問一次）。回動到幾件。"""
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         return 0
-    before = len(data["items"])
-    data["items"] = [i for i in data["items"] if not (isinstance(i, dict) and set(i.get("file_ids") or []) & ids)]
-    return before - len(data["items"])
+    keep, n = [], 0
+    for i in data["items"]:
+        if isinstance(i, dict) and _item_ids(i) & ids:
+            n += 1
+            rest = [x for x in (i.get("data") or {}).get("ids") or [] if x not in ids]
+            if i.get("status") == "open" or not rest or set(i.get("file_ids") or []) & ids:
+                continue
+            i["data"] = dict(i["data"], ids=rest)
+            i["text"] = str(i.get("text") or "").partition("（")[0]  # 檔名都列在括號裡；檔名自己也可能有括號，從第一個切
+        keep.append(i)
+    data["items"] = keep
+    return n
 
 
 def drop_agenda(data, ids, turn_id=None):
@@ -767,7 +783,7 @@ def _derived(vault, ids, names=()):
         pass
     try:
         for i in pending.load(vault)["items"]:
-            if set(i.get("file_ids") or []) & set(ids):
+            if _item_ids(i) & set(ids):
                 gone.add(i.get("id"))
     except (OSError, ValueError):
         pass

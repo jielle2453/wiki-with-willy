@@ -2,7 +2,7 @@
 
 AI 在對話裡直接跑；第一次沒記過放哪回 need_to（人讀「還沒說備份要放哪」exit 3），AI 問客戶，帶 --to 再跑、程式記住。
 --check 只算：放哪、幾份、多大、是不是同步夾、會不會被擋（refuse），一律 exit 0，不寫任何東西。
-成功句與拒絕句一字不差（exit 3）；成功後接著清理（_lib/clean）。總資料夾只從 cwd 往上找（不收 --vault）。
+有檔讀不到 exit 4：備份做了、zip 留著，照實說漏了哪幾份（D-610）。成功句與拒絕句一字不差（exit 3）；成功後接著清理（_lib/clean）。總資料夾只從 cwd 往上找（不收 --vault）。
 終端機跑的記一段工作日誌程式段（D-085），對話裡叫的不記（AI 用 kb turn note）。備份本身不改知識庫。
 """
 import argparse
@@ -15,6 +15,10 @@ from kb._lib import backup, clean, config
 
 LOCK_BUSY = backup.BUSY
 SUCCESS = "備份好了：{path}（{files} 份、{mb}）；那裡留最近 {keep} 份。"
+INCOMPLETE = "備份做了，但有 {n} 份沒備到。{missed}"
+INCOMPLETE_KEPT = "這份在 {path}（{files} 份、{mb}）；之前完整的備份都留著。"
+LINKS = "裡面有 {n} 個連結沒有備到（{names}），連到的內容要另外備份。"
+EXIT_INCOMPLETE = 4  # 做了但有漏：不是沒做成，不要重跑
 SYNC_NOTE = "放在雲端同步的夾裡：會上傳到雲端，第一次比較久"
 
 
@@ -58,12 +62,17 @@ def run(args):
         return 3
     except (ValueError, OSError) as e:
         line = backup.oserror_sentence(e) if isinstance(e, OSError) else None
-        line = line or f"備份沒有做成：{type(e).__name__}"
+        line = line or f"備份沒有做成：{backup.why_text(e)}"
         _out(as_json, line, {"ok": False, "message": line})
         return 3
     line = SUCCESS.format(path=got["path"], files=got["files"], mb=clean.mb_text(got["bytes"]),
                           keep=config.get(vault, "backup_keep"))
+    if got["missed"]:
+        line = INCOMPLETE.format(n=len(got["missed"]), missed=backup.missed_text(got["missed"])) + "\n" \
+            + INCOMPLETE_KEPT.format(path=got["path"], files=got["files"], mb=clean.mb_text(got["bytes"]))
+    if got["links"]:
+        line += "\n" + LINKS.format(n=len(got["links"]), names=backup.names_text(got["links"]))
     extra = clean.sentence(got["clean"]) if got["clean"] else None
-    journal_cli.record_program_or_warn(vault, line.split("；")[0], [], "backup", conversation)
+    journal_cli.record_program_or_warn(vault, line.splitlines()[0].split("；")[0], [], "backup", conversation)
     _out(as_json, line + (("\n" + extra) if extra else ""), dict(got, ok=True, message=line))
-    return 0
+    return EXIT_INCOMPLETE if got["missed"] else 0

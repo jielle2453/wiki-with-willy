@@ -99,10 +99,12 @@ def synced_lines(mounts_of_it, stmts=(), ruls=(), redo=(), finds=()):
 def knowledge(vault):
     """口述清單、裁示與推算清單（讀一次給整批用）、實體清單（推算記的名稱轉成現在的名稱）、清冊的 redo 記號 {卡編號: 記號}；
     titles 是檔案卡標題、fctx 是推算算過期要的東西，要用時才讀（_titles、_finding_ctx）。讀不到丟 ValueError（帶檔名）。"""
-    from kb._lib import findings, inventory, rulings, statements
-    marks = {e["id"]: e["redo"] for e in inventory.load(vault)["entries"] if e.get("redo") and e.get("id")}
+    from kb._lib import cards, findings, inventory, rulings, statements
+    entries = inventory.load(vault)["entries"]
+    marks = {e["id"]: e["redo"] for e in entries if e.get("redo") and e.get("id")}
     return {"statements": statements.load(vault), "rulings": rulings.load(vault), "findings": findings.load(vault),
-            "entities": entities.load(vault), "titles": None, "fctx": None, "redo": marks}
+            "entities": entities.load(vault), "titles": None, "fctx": None, "redo": marks,
+            "misread": {e.get("id") for e in entries if cards.misread(e)}}
 
 
 def redo_ids(vault, know, mounts_of_it):
@@ -1488,7 +1490,7 @@ def _stale_item(vault, e, rel, text, ms, data, mounts, prof, today, know):
     now.update({r["id"]: ("-", _ruling_source(r)) for r in ruls})
     now.update({c["id"]: ("-", _finding_source(c)) for c in finds})
     added = [now[c][1] for c in sorted(now) if c not in have]
-    changed = [dict(now[c][1], **({"reason": cards.REDO_REASON} if have[c] == REDO else {}))
+    changed = [dict(now[c][1], **({"reason": cards.MISREAD_REASON if c in know["misread"] else cards.REDO_REASON} if have[c] == REDO else {}))
                for c in sorted(now) if c in have and have[c] != now[c][0]]
     gone = [c for c in sorted(have) if c not in now]
     groups = cards._scan_groups(vault)[0] if any(c.startswith("f-") for c in gone) else {}

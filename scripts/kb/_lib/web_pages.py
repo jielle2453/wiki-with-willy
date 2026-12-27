@@ -1149,9 +1149,9 @@ class Hidden(Exception):
 
 
 def _seen(vault, aid):
-    from kb._lib import people
+    from kb._lib import agenda
     it = _item(vault, aid)
-    if it is None or not people.visible(it.get("whose"), people.me(vault)):
+    if it is None or not agenda.visible(vault, [it]):
         raise Hidden()
 
 

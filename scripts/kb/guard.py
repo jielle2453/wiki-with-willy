@@ -1101,6 +1101,33 @@ def _original_segment(target, seg):
 
 
 KB_CALL_REASON = "知識庫腳本"
+# D-610：升級略過讀不到的檔只有服務人員在終端機能用，AI 帶一律擋。旗標要寫全名（allow_abbrev=False）；引號、跳脫、字串相接拿掉再比；
+# upgrade 後面有變數、展開看不出帶了什麼的也擋；單一 kb 呼叫的子命令不是 upgrade 就不看（文字參數裡可以提到升級）
+SKIP_UNREADABLE = "skip_unreadable"
+SKIP_UNREADABLE_REASON = "略過讀不到的檔只有服務人員能在終端機做；請她先關掉開著的檔、等雲端的檔下載完，再升級一次。"
+_JOINED = re.compile(r"[\\`^]\r?\n")
+_SPLICE = re.compile(r"""["'`\\^+(){}]|\$(?=["'])""")
+_SUBCOMMAND = re.compile(r"""kb\.py["']?\s+([a-z][a-z-]*)(?=\s|$)""", re.I)
+_UPGRADE_EXPANDS = re.compile(r"kb\.py\s+(?:-\S+\s+)*upgrade\b[^\n;|&>]*[$@%{`(]", re.I)
+_PIECES = re.compile(r"skip|unread", re.I)
+_BUILDS = re.compile(r"[$@%{`(]|\bxargs\b", re.I)
+
+
+def skips_unreadable(command, single=False):
+    """single：整句是一個 kb 呼叫（is_single_plugin_call 認過，沒有指令替換）。"""
+    command = _JOINED.sub("", command)
+    sub = _SUBCOMMAND.search(command) if single else None
+    if sub and sub.group(1).casefold() != "upgrade":
+        return False
+    text = _SPLICE.sub("", command).casefold()
+    runs = "kb.py" in text or "python" in text and "upgrade" in text
+    if runs and "skip-unreadable" in text.replace("_", "-"):
+        return True
+    if _UPGRADE_EXPANDS.search(re.sub(r"""["']""", "", command)):
+        return True
+    return "kb.py" in text and "upgrade" in text and bool(_PIECES.search(text) and _BUILDS.search(command))
+
+
 # D-212：開新口子的動作（密碼、手機登入、工具夾）要客戶按允許（PreToolUse 回 ask）；理由句只用名稱、檔名，不帶密碼值
 SECRET_ACTION = "secret_action"
 SECRET_COMMANDS = ("unlock", "ruling", "convert", "tools")  # tools 也列：包在 bash -c 裡的 kb tools add 由 secret_in 照 ASK_UNKNOWN 問
@@ -4012,6 +4039,9 @@ def _decide(payload):
                 call, call_cwd = pre
                 # cd 到知識庫外：hook 照原 cwd 的知識庫管（子代理範圍、自帶旗標照擋，review 1）
                 call_vault = find_vault(call_cwd) or vault
+        if skips_unreadable(call if single else command, single):
+            return Decision("deny", "", SKIP_UNREADABLE, SKIP_UNREADABLE_REASON,
+                            [_row(tool, "deny", "", SKIP_UNREADABLE, command)], vault)
         if single or cmdparse.KB_SCRIPT.rsplit("/", 1)[-1] in command.casefold():
             try:  # 單一呼叫照 secret_action（含後面接註解，#50）；串在一起的照 secret_in 逐段看
                 ask = (secret_action(call, tool, call_vault, call_cwd) if single

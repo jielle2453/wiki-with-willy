@@ -6,6 +6,7 @@ wiki-with-willy-backup.json（schema 1：kind、reason、created、plugin_versio
 放哪：env.json 這台電腦的 backup_dir；沒有回 need_to，AI 問客戶，帶 --to 再跑、程式記住。網路位置（\\ 或 // 開頭）不收：
 防 AI 被藏在檔案裡的指令騙去把整個知識庫寫到別台（D-204 補）；雲端同步程式的夾（OneDrive、Dropbox）與對應好的磁碟機是本機路徑，照收。
 留 backup_keep 份：只算這個夾裡檔名合格、根目錄有 meta、vault_id 相同的 zip；客戶自己放的別的檔不碰。
+讀不到的檔不中止、也不無聲略過（D-610）：由 write_zip 數，meta 記 complete、missed、missed_files；快照不完整就不留、丟 Refused。
 背景整理（card-maker）只擋還有動靜的批次，判斷用 batches 同一套（live、_idle）：視窗當掉留下的舊批次不擋。
 鎖是 .system/revert.lock（跟退回共用），搶不到不等。快照（snapshot）跟備份寫同一種 zip，放 .system/snapshots/，留 snapshots_keep 份。
 備份本身不改知識庫，不進回合備份；寫 zip 的程式只讀知識庫。
@@ -17,6 +18,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 import zipfile
 import zlib
@@ -54,10 +56,47 @@ BROKEN = "這份備份壞了（{why}），換一份"
 NEWER = "這份備份是比較新的版本（{version}）做的，先升級再還原"
 FILE_OPEN = "有檔案開著（{name}），關掉再說一次；什麼都沒動"
 NOT_FOUND = "找不到這份：{}"
+NAMES_MAX = 5  # 句子裡最多列幾份
+BUSY_FILES = "有 {n} 份正開著（{names}）：關掉再說一次，還是不行再找服務人員"
+UNREADABLE = "有 {n} 份讀不到（{names}）：先關掉可能開著它的程式、雲端的檔等下載完，再說一次；還是不行再找服務人員"
+STATE_TEXT = {"restore": "還沒還原，什麼都沒動", "upgrade": "還沒升級，什麼都沒動"}
 
 
 class Refused(Exception):
     """拒絕：訊息就是要給人看的那句（exit 3、一字不差）。"""
+
+
+class Incomplete(Refused):
+    """還原前、升級前的那份有檔讀不到：後面那一步不做。missed 同 write_zip 回的。"""
+
+    def __init__(self, missed, state):
+        super().__init__(f"{missed_text(missed)}。{state}")
+        self.missed = missed
+
+
+def names_text(rels):
+    """「a、b、c」，超過 NAMES_MAX 份只列前幾份。"""
+    rels = list(rels)
+    return "、".join(rels[:NAMES_MAX]) + (" 等" if len(rels) > NAMES_MAX else "")
+
+
+def missed_text(missed):
+    """漏的那幾份給人看的說法：是哪幾份、下一步（先是她自己能做的）。"""
+    out = []
+    for why, text in (("busy", BUSY_FILES), ("unreadable", UNREADABLE)):
+        rels = [m["rel"] for m in missed if m["why"] == why]
+        if rels:
+            out.append(text.format(n=len(rels), names=names_text(rels)))
+    return "。".join(out)
+
+
+def why_text(e):
+    """例外 → 給她看的原因（不印英文例外名）。"""
+    if isinstance(e, FileNotFoundError):
+        return "有檔案或資料夾找不到"
+    if isinstance(e, PermissionError):
+        return "有檔案不讓讀寫"
+    return "讀寫磁碟時出錯" if isinstance(e, OSError) else "程式出錯"
 
 
 def plugin_version():
@@ -102,41 +141,109 @@ def batch_running(vault):
 
 # ---------- 走訪與寫 zip ----------
 
+def _link(path):
+    """是不是連結；屬性讀不到照丟 OSError。只認會轉到別處的（name surrogate 位元）：OneDrive 雲端占位的夾、檔也有 reparse 屬性，不是連結。"""
+    st = os.lstat(paths.long_path(path))
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400
+                                            and getattr(st, "st_reparse_tag", 0) & 0x20000000)
+
+
 def _is_link(path):
     try:
-        if os.path.islink(path):
-            return True
-        return bool(getattr(os.stat(path, follow_symlinks=False), "st_file_attributes", 0) & 0x400)  # reparse point
+        return _link(path)
     except OSError:
         return False
 
 
+def _reopen_code(path):
+    """Windows 再開、再從頭讀到尾一次看錯誤碼（open()、read() 的 PermissionError 沒有 winerror，占用、沒權限、壞軌分不出來）；
+    都成回 32（剛剛被占用）。"""
+    import _winapi
+    try:
+        handle = _winapi.CreateFile(paths.long_path(path), 0x80000000, 7, 0, 3, 0, 0)  # GENERIC_READ、全分享、OPEN_EXISTING
+        try:
+            while _winapi.ReadFile(handle, 1 << 20)[0]:
+                pass
+        finally:
+            _winapi.CloseHandle(handle)
+    except OSError as e:
+        return e.winerror
+    return 32
+
+
+def _vanished(e, base):
+    """剛好被刪掉的（不算漏）。磁碟或網路斷線也會變成 FileNotFoundError：知識庫的根不在了就不是被刪掉。"""
+    return isinstance(e, FileNotFoundError) and getattr(e, "winerror", None) not in (53, 67) and os.path.isdir(base)
+
+
+def _miss(rel, path, e):
+    """讀不到的一份 → {"rel", "why"}：busy 是正被別的程式開著（Windows 32、33），其他 unreadable。非 Windows 沒有占用鎖，一律 unreadable。"""
+    code = getattr(e, "winerror", None)
+    if os.name == "nt" and code is None and isinstance(e, PermissionError):
+        code = _reopen_code(path)
+    return {"rel": rel, "why": "busy" if code in (32, 33) else "unreadable"}
+
+
+def system_links(links):
+    """links 裡是 .system 或它底下的：口述、清冊、升級紀錄這些主資料在連結後面，沒進備份。"""
+    return [r for r in links or [] if r == machine.SYSTEM or r.startswith(machine.SYSTEM + "/")]
+
+
+def whole(meta):
+    """這份備份沒有讀不到的檔（只略過 .system 以外的連結也算）：輪替、升級沿用看這個；給人看的完整標記是 complete。舊版做的沒有標記，回 False。"""
+    meta = meta or {}
+    links = meta.get("links")
+    return meta.get("complete") is True or bool(links) and not meta.get("missed") and not system_links(links)
+
+
 def _excluded(rel):
-    return any(rel == d or rel.startswith(d + "/") for d in EXCLUDED_DIRS) or rel.endswith(".lock") \
+    return any(rel == d or rel.startswith(d + "/") for d in EXCLUDED_DIRS) \
+        or rel.endswith(".lock") and rel.startswith(machine.SYSTEM + "/") \
         or any(machine.logical(rel) == d or machine.logical(rel).startswith(d + "/") for d in EXCLUDED_DIRS)  # 各台夾裡的（#110）
 
 
-def collect(vault):
-    """要放進 zip 的：(檔案 [(絕對路徑, zip 內路徑)], 空夾 [zip 內路徑/], 未壓縮總位元組)。連結與排除項目略過。"""
+def collect(vault, missed=None, links=None):
+    """要放進 zip 的：(檔案 [(絕對路徑, zip 內路徑)], 空夾 [zip 內路徑/], 未壓縮總位元組)。連結與排除項目略過，略過的連結記進 links。
+    走長路徑（256 字以上的夾沒加前綴進不去、也不報錯）。進不去、看不出是不是連結的記進 missed；剛好被刪掉的不算。"""
     root = Path(vault)
+    base = paths.long_path(root)
     files, empty, total = [], [], 0
+    missed = [] if missed is None else missed
+    links = [] if links is None else links
     if machine.local_on(root):  # B-816：回合、回合備份在本機那份，先抄回庫裡再打包
-        machine.sync_local(root)
-    for dirpath, dirs, names in os.walk(str(root)):
-        here = Path(dirpath)
-        rel_dir = here.relative_to(root).as_posix()
+        failed = []
+        machine.sync_local(root, failed)
+        missed += [{"rel": rel, "why": "unreadable"} for rel in failed]
+
+    def note(path, e):
+        if not _vanished(e, base):
+            missed.append(_miss(os.path.relpath(path, base).replace("\\", "/"), path, e))
+
+    def usable(path, rel):
+        if _excluded(rel):
+            return False
+        try:
+            if not _link(path):
+                return True
+            links.append(rel)
+        except OSError as e:
+            note(path, e)
+        return False
+    for dirpath, dirs, names in os.walk(base, onerror=lambda e: note(e.filename, e)):
+        rel_dir = os.path.relpath(dirpath, base).replace("\\", "/")
         rel_dir = "" if rel_dir == "." else rel_dir
-        dirs[:] = [d for d in dirs if not _is_link(here / d)
-                   and not _excluded((rel_dir + "/" + d).lstrip("/"))]
+        here = Path(dirpath)
+        dirs[:] = [d for d in dirs if usable(here / d, (rel_dir + "/" + d).lstrip("/"))]
         kept = 0
         for name in names:
             rel = (rel_dir + "/" + name).lstrip("/")
-            if _excluded(rel) or _is_link(here / name):
+            if not usable(here / name, rel):
                 continue
             try:
-                size = os.stat(paths.long_path(here / name)).st_size
-            except OSError:
-                continue  # 走訪到一半不見了：不算
+                size = os.stat(here / name).st_size
+            except OSError as e:
+                note(here / name, e)
+                continue
             files.append((here / name, rel))
             total += size
             kept += 1
@@ -145,26 +252,75 @@ def collect(vault):
     return files, empty, total
 
 
+def _open_source(path):
+    return open(paths.long_path(path), "rb")
+
+
+def unreadable(files):
+    """files（collect 回的）裡現在打不開的：[{"rel", "why"}]。只開不讀，還原演練用。"""
+    out = []
+    for src, rel in files:
+        try:
+            _open_source(src).close()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            out.append(_miss(rel, src, e))
+    return out
+
+
+def _add(z, src, rel):
+    """一份檔寫進 zip，回大小。讀不到丟 _Unread（zip 裡不留半份）；zip 那邊寫不進去的錯照原樣丟。"""
+    try:
+        with _open_source(src) as f:
+            info = zipfile.ZipInfo.from_file(paths.long_path(src), rel, strict_timestamps=False)
+            info.compress_type = z.compression
+            try:
+                with z.open(info, "w") as out:
+                    while True:
+                        try:
+                            data = f.read(1 << 20)
+                        except OSError as e:
+                            raise _Unread(e) from None
+                        if not data:
+                            break
+                        out.write(data)
+            except _Unread:
+                z.filelist.remove(info)  # 讀到一半斷的：從目錄拿掉，留下的位元組沒有人指到
+                del z.NameToInfo[info.filename]
+                raise
+    except OSError as e:
+        if getattr(e, "filename", None) is None:
+            raise  # 寫 zip 的錯（空間不夠）沒有檔名；開檔、看屬性的錯帶來源的檔名
+        raise _Unread(e) from None
+    return info.file_size
+
+
+class _Unread(Exception):
+    """來源檔讀不到；args[0] 是原本的 OSError。"""
+
+
 def write_zip(vault, dest_path, meta):
-    """把知識庫寫成 dest_path 這個 zip（呼叫端決定要不要先寫 .tmp）；meta 補上 files、bytes 寫在根目錄。回 {"files","bytes"}。
-    meta 最後才寫、用真的寫進去的份數（走訪到寫入之間不見的檔略過，不算）；修改時間早於 1980 的檔也照寫（strict_timestamps=False，T-5）。
-    檔案被別的程式開著讀不了丟 Refused（FILE_OPEN），已寫的半成品由呼叫端清掉。"""
-    files, empty, _total = collect(vault)
+    """把知識庫寫成 dest_path 這個 zip（呼叫端決定要不要先寫 .tmp）；meta 補上 files、bytes、complete、missed、missed_files、links 寫在根目錄（有略過的連結就不是 complete）。
+    回 {"files","bytes","missed": [{"rel","why"}],"links": [rel]}。meta 最後才寫、用真的寫進去的份數（走訪到寫入之間被刪掉的檔不算漏）；
+    修改時間早於 1980 的檔也照寫（strict_timestamps=False，T-5）。讀不到的那份略過、記進 missed，不中止（D-610）。"""
+    missed, links = [], []
+    files, empty, _total = collect(vault, missed, links)
     written, size = 0, 0
     with zipfile.ZipFile(str(dest_path), "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
         for rel in empty:
             z.writestr(rel, "")
         for src, rel in files:
             try:
-                z.write(paths.long_path(src), rel)
-            except FileNotFoundError:
-                continue  # 走訪之後被刪掉了：不算
-            except PermissionError:
-                raise Refused(FILE_OPEN.format(name=Path(rel).name)) from None
+                size += _add(z, src, rel)
+            except _Unread as e:
+                if not _vanished(e.args[0], paths.long_path(Path(vault))):
+                    missed.append(_miss(rel, src, e.args[0]))
+                continue
             written += 1
-            size += z.getinfo(rel).file_size
-        z.writestr(META_NAME, json.dumps(dict(meta, files=written, bytes=size), ensure_ascii=False, indent=2) + "\n")
-    return {"files": written, "bytes": size}
+        z.writestr(META_NAME, json.dumps(dict(meta, files=written, bytes=size, complete=not missed and not links, missed=len(missed),
+                                              missed_files=[m["rel"] for m in missed], links=links), ensure_ascii=False, indent=2) + "\n")
+    return {"files": written, "bytes": size, "missed": missed, "links": links}
 
 
 def read_meta(zip_path):
@@ -198,7 +354,9 @@ def _unsafe_member(name):
 def local_parts(name):
     """zip 成員名 → 這台的路徑段（空段拿掉）。Windows 檔名不能有冒號（還會變成資料流）：換成全形「：」。"""
     segs = [s for s in name.replace("\\", "/").split("/") if s]
-    return [s.replace(":", "：") for s in segs] if os.name == "nt" else segs
+    if os.name != "nt":
+        return segs
+    return [s.replace(":", "：").rstrip(". ") or s for s in segs]  # 結尾的點與空白 Windows 平常會吃掉；加了長路徑前綴就不會，先拿掉
 
 
 def member_target(dest, name):
@@ -383,16 +541,18 @@ def _snapshot_key(path):
 
 
 def keep(directory, vault_id, n):
-    """留最近 n 份：只算 directory 裡檔名合格、meta 在、kind 是 backup 而且 vault_id 相同的 zip；更舊的刪。回刪掉的檔名。"""
-    mine = []
+    """留最近 n 份：只算 directory 裡檔名合格、meta 在、kind 是 backup 而且 vault_id 相同的 zip；更舊的刪。回刪掉的檔名。
+    有漏的（complete 是 false，而且不是只略過連結）不占這 n 份，自己只留最新一份（D-610 裁定 4）。"""
+    mine, partial = [], []
     for p in Path(directory).glob("*.zip"):
         key = _backup_key(p)
         meta = read_meta(p) if key else None
         if key and meta and meta.get("kind") == "backup" and meta.get("vault_id") == vault_id:
-            mine.append((key, p))
+            (partial if meta.get("complete") is False and not whole(meta) else mine).append((key, p))
     mine.sort(key=lambda kp: kp[0], reverse=True)
+    partial.sort(key=lambda kp: kp[0], reverse=True)
     removed = []
-    for _key, p in mine[n:]:
+    for _key, p in mine[n:] + partial[1:]:
         try:
             p.unlink()
             removed.append(p.name)
@@ -407,11 +567,13 @@ def _meta_for(vault, kind, reason):
             "vault_id": vault_lib.ensure_vault_id(vault)}
 
 
-def _write_verified(vault, dest, meta):
-    """先寫同目錄的 .tmp、驗過再改名；任何一步失敗拿掉 .tmp。"""
+def _write_verified(vault, dest, meta, accept=None):
+    """先寫同目錄的 .tmp、驗過再改名；任何一步失敗拿掉 .tmp。回 write_zip 的結果；accept(missed) 不收有漏的就丟例外。"""
     tmp = dest.with_name(dest.name + ".tmp")
     try:
-        write_zip(vault, tmp, meta)
+        got = write_zip(vault, tmp, meta)
+        if got["missed"] and accept is not None:
+            accept(got["missed"])
         verify(tmp)
         for i in range(kio.REPLACE_RETRIES):
             try:
@@ -428,10 +590,11 @@ def _write_verified(vault, dest, meta):
         except OSError:
             pass
         raise
+    return got
 
 
 def backup(vault, to=None):
-    """做一份備份。回 {"path","files","bytes","removed","clean"}；clean 是清理的結果（做不了回 None，不影響備份）。
+    """做一份備份。回 {"path","files","bytes","removed","clean","missed","links"}；missed 是沒備到的（zip 照留），links 是略過的連結；clean 是清理的結果（做不了回 None，不影響備份）。
     放哪記進 env.json（成功之後）。拒絕丟 Refused。"""
     target = to or env.backup_dir(vault)
     if target is None:
@@ -451,7 +614,7 @@ def backup(vault, to=None):
         dest_dir.mkdir(parents=True, exist_ok=True)
         taken = {p.name for p in dest_dir.iterdir()}
         dest = dest_dir / backup_name(vault, taken)
-        _write_verified(vault, dest, meta)
+        got = _write_verified(vault, dest, meta)
         done = read_meta(dest) or {}
         env.set_backup_dir(vault, dest_dir.resolve().as_posix())
         removed = keep(dest_dir, meta["vault_id"], config.get(vault, "backup_keep"))
@@ -466,15 +629,16 @@ def backup(vault, to=None):
     except OSError:
         size = total
     return {"path": dest.resolve().as_posix(), "files": done.get("files", len(files)), "bytes": size,
-            "removed": removed, "clean": cleaned}
+            "removed": removed, "clean": cleaned, "missed": got["missed"], "links": got["links"]}
 
 
 # ---------- 快照 ----------
 
-def snapshot(vault, reason, rotate=True, protect=()):
+def snapshot(vault, reason, rotate=True, protect=(), state=None, skip_unreadable=False):
     """拍快照（還原前、升級前）：跟備份同一種 zip，放 .system/snapshots/，留 snapshots_keep 份。回快照路徑。
     呼叫端（restore、升級）已拿著鎖；這裡不搶。rotate 是 False 先不輪替（還原要等成功了才輪替，失敗才不會擠掉較舊有用的那份，T-10）；
-    protect 是輪替時不刪的快照（來源是快照時，T-6）。"""
+    protect 是輪替時不刪的快照（來源是快照時，T-6）。有檔讀不到就不留這份、丟 Incomplete（D-610 裁定 3），句尾接 state（現在停在哪）；
+    skip_unreadable（只有升級、服務人員在終端機帶）略過一直讀不到的、記進 meta；正開著的照擋。"""
     if reason not in REASON_TEXT:
         raise ValueError(f"快照的原因只收 restore、upgrade：{reason}")
     folder = machine.at(vault, SNAPSHOT_REL)
@@ -492,7 +656,11 @@ def snapshot(vault, reason, rotate=True, protect=()):
         n += 1
         name = f"{base} ({n}).zip"
     dest = folder / name
-    _write_verified(vault, dest, _meta_for(vault, "snapshot", reason))
+
+    def accept(missed):
+        if not skip_unreadable or any(m["why"] == "busy" for m in missed):
+            raise Incomplete(missed, state or STATE_TEXT[reason])
+    _write_verified(vault, dest, dict(_meta_for(vault, "snapshot", reason), **({"skipped": True} if skip_unreadable else {})), accept)
     if rotate:
         rotate_snapshots(vault, protect)
     return dest

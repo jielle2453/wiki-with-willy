@@ -611,12 +611,31 @@ def _member(vault, name):
 
 
 def visible(vault, items):
-    """這台這個人看得到的日程：單人、全隊、或自己在 whose 裡（D-289）。"""
+    """這台這個人看得到的日程：單人、全隊、或自己在 whose 裡（D-289）。多人庫這台還沒記是誰，只給全隊的（#126）。"""
     from kb._lib import people
-    mine = people.me(vault)
-    if mine is None:
+    if not people.multi(vault):
         return list(items)
+    mine = people.me(vault) or ""
     return [i for i in items if people.visible(i.get("whose"), mine)]
+
+
+NO_NAME = ("這台還沒設是誰在用，私人的日程一律不列（固定提示，不代表有或沒有）。這段對話問過她名字就不要再提；還沒問過，先照答，"
+           "最後只加一句「這台是誰在用？」，問的是日程就先說列的是大家都看得到的。不教她操作；她答了你直接跑 kb who set <名字> 再查一次")
+
+
+def no_name_note(vault):
+    """多人庫這台還沒記是誰 → NO_NAME；否則 None（#126）。不讀日程：有沒有這句跟私人日程有關的話，試得出別人有私人日程（B-889）。
+    定時自動整理那輪沒人可問，不給這句。"""
+    from kb._lib import batches, people
+    return NO_NAME if people.multi(vault) and not people.me(vault) and not batches.unattended() else None
+
+
+def shared(vault, items):
+    """要寫進全隊共用的地方（待處理）的日程：多人庫只留全隊的，自己私人的也不寫（#126）。"""
+    from kb._lib import people
+    if not people.multi(vault):
+        return list(items)
+    return [i for i in items if people.visible(i.get("whose"), "")]
 
 
 def _edit_fn(vault, aid, turn_id, by, card, new):

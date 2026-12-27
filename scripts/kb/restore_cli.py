@@ -2,6 +2,7 @@
 
 list [--from <夾>]：這台電腦記的備份夾與 --from 裡合格的 zip，加上知識庫裡的快照；新的在前，標出不能用的與原因。
 check <zip 路徑或快照名>：只讀；比現在與那份，會不見的與會回來的；擋住時第一行是原因、exit 3。
+現在有、那份沒有的檔 check 會說；apply 發現有還沒說過的就先拒絕（D-610）。
 apply <zip 路徑或快照名>：先拍快照、解開驗過、換進去；任何一步失敗全部移回、什麼都沒動。「剛剛的還原不要了」= apply 最新的快照。
 沒有知識庫的 cwd 也能跑：cwd 是空資料夾就在那裡還原（開場那時沒有知識庫，桌面版這次會跳「允許嗎」）。拒絕句一字不差（exit 3）。
 終端機跑的記一段工作日誌程式段（D-085），對話裡叫的不記。
@@ -88,6 +89,8 @@ def _apply(cwd, args, as_json):
     if vault is not None:
         _note_place(vault)  # 成功才記（拒絕時什麼都不動）
     lines = [got["sentence"]]
+    if got["gone_line"]:
+        lines.append(got["gone_line"])
     for name in got["hidden_reapplied"]:
         lines.append(f"你設成不想讓 AI 看到的「{name}」留著、也再清了一次"
                      + ("" if got["snapshot"] else "（還原前的快照也一起清掉了）"))
@@ -113,6 +116,6 @@ def run(args):
         _out(as_json, str(e), {"ok": False, "message": str(e)})
         return 3
     except (ValueError, OSError) as e:
-        line = f"還原沒有做成：{type(e).__name__}"
+        line = f"還原沒有做成：{backup.why_text(e)}"
         _out(as_json, line, {"ok": False, "message": line})
         return 3

@@ -40,7 +40,7 @@ def _colleague(vault, e):
 def _agenda(vault, name):
     from kb._lib import agenda
     k = entities.key(name)
-    items = [i for i in agenda.load(vault)["items"] if i.get("status") == "open"
+    items = [i for i in agenda.visible(vault, agenda.load(vault)["items"]) if i.get("status") == "open"  # 同事私人的不帶（B-868）
              and any(entities.key(n) == k for n in i.get("entities") or [])]
     items.sort(key=lambda i: (i.get("start") or i.get("date", ""), i.get("date", ""), i.get("time") or "", i.get("id", "")))
     out = []
@@ -161,6 +161,9 @@ def lookup(vault, query):
         ctx = findings.context(vault, ent, mounts, groups)
         out["findings"] = [_finding(findings.brief(vault, c, titles, ctx)) for c in finds]
     out["agenda"] = _agenda(vault, name)
+    note = agenda.no_name_note(vault)
+    if note:
+        out["no_name"] = note
     out["in_progress"] = [r for r in cards.wip(vault, sorted_=sorted_) if name in r["entities"]]  # 製作中（D-525）
     if not out["cards"]:  # 情境測試第 21 項：卡做的時候名字還沒登記、卡上沒掛它，照名字找、標還沒連上
         found = mentions(vault, name)

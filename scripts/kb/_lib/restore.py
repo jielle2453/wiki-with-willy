@@ -15,9 +15,12 @@ check 用 tempfile 解需要的檔到系統暫存，不寫知識庫。
 重寫總目錄與綜合卡快取、purge），kind 不同（備份裡是 unused）也換成 hidden；purge 刪快照跳過這次的還原前快照（拍的時候現在的 hidden 都清完了才留，
 使用者定）；換入任何例外（含中斷）都倒回，倒不回就留著 restore-old 並說放哪（T-3）；來源是快照時輪替不刪它、失敗就拿掉這次拍的快照、
 動手前做空間檢查、OSError 依 errno 分三種白話（T-6、T-10）；成功句依有沒有還原前快照換說法（T-8）；別個知識庫的備份 check 回 other_vault（照樣放行）。比對用各自的 load（舊備份的 schema 照現有遷移讀）。
+D-610：解壓、比對、換入的根路徑都加長路徑前綴（long_path，只在根加一次，往下的 rglob、mkdir 就進得去）。現在有、那份沒有的檔
+（_gone_files）check 會說並記下（CHECKED_REL，只記雜湊），apply 發現有沒說過的就先拒絕；check 也走 apply 動手前的檢查（_preflight）。
 """
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -48,6 +51,9 @@ CLASSES = (("statements", "口述", "條"), ("rulings", "裁示", "條"), ("agen
            ("findings", "推算", "條"),
            ("entities", "實體", "個"), ("cards", "檔案卡", "張"), ("synthesis", "綜合卡", "張"),
            ("outputs", HOLD_DIR, "份"), ("journal_turns", "工作日誌", "個回合"))
+BACK_THEN = "{n} 件會回到備份那天，之後新增、改過的會不見"
+REVERTS = (("reports", "健檢報告", "{n} 份會不見，過去月份的不會再產生"), ("pending", "待處理", BACK_THEN), ("profile", "客戶設定檔", BACK_THEN),
+           ("set_aside", "先放著的題", BACK_THEN), ("handedits", "你手改過、另外留的底", "{n} 份會不見"))  # 只講幾件，不逐件列（#118）
 NOT_EMPTY = "這個資料夾不是空的，也不是知識庫；換一個空資料夾"
 NOT_FOUND = "找不到這份：{}"
 FILE_OPEN = backup.FILE_OPEN
@@ -249,8 +255,185 @@ def _skeleton_diff(target, extracted):
     return out
 
 
+GONE = "有 {n} 份現在有、這份備份裡沒有，還原後不會在（{names}）"
+MISSED = "這份做的時候有 {n} 份沒備到"
+LINKS_AWAY = "有 {n} 個連結的位置在這份備份裡是別的東西，還原後改放「暫存區」的「還原前的連結」夾（{names}）；連到的內容不會動"
+LINKS_PUT = "有 {n} 個連結的位置換成備份裡的東西了，連結改放在 {where}（{names}）；連到的內容沒有動"
+LINKED_DIR = "「{name}」是連結，還原會動到它連到的地方；先請服務人員換成真的資料夾再還原，什麼都沒動"
+NOT_TOLD = "{what}。要先跟你講過、你說好才還原；什麼都沒動"
+GONE_KEPT = "有 {n} 份這份備份裡沒有，現在不在了（{names}）；還原前（{when}）另外留了一份，要拿回來再跟我說"
+GONE_LOST = "有 {n} 份這份備份裡沒有，現在不在了（{names}）；還原前留的那份也清掉了，拿不回來"
+BAD_NAME = "這份備份裡有這台電腦放不下的檔名（{name}），還原不了；請找服務人員"
+CHECKED_REL = ".system/temp/restore-check.json"  # 上次演練說過會少哪幾份（只記雜湊：檔名不留在暫存）
+RENDERED = {"系統/待處理.md", "系統/日程.md", "系統/裁示.md", "系統/客戶設定檔.md", "系統/自動整理.md", "總目錄.md"}  # 程式會重產的頁；系統/ 底下其他的當她自己的
+RENDERED_DIRS = ("系統/健檢報告/", "系統/工作日誌/")
+
+
+def _same(rel):
+    """比對用的鍵：各台的夾換回舊寫法、收件匣與 AI 產出算暫存區（0.62、0.33 以前的排法）、不分大小寫。"""
+    segs = machine.logical(rel).split("/")
+    k = 1 if segs[0] == "檔案索引" and len(segs) > 1 else 0
+    if segs[k] in (OLD_INBOX, OLD_OUTPUT):
+        segs[k] = HOLD_DIR
+    return "/".join(segs).casefold()
+
+
+def _gone_files(vault, files, names):
+    """現在有（files 是 backup.collect 的）、那份備份裡沒有（names）、還原後不會在的檔。還原不動的、程式自己的
+    （.system/ 每句話都會多出回合備份與日誌，算進來每次都對不上）、渲染頁、會自動補的骨架檔不算。"""
+    from kb._lib import obsidian, profile
+    theirs = {_same(n) for n in names} | {_same(n) for n in _skeleton_rels()}
+    me = machine.folder(vault)
+    tops = {rel.split("/")[0] for _p, rel in files}
+    out = []
+    for _path, rel in files:
+        segs = rel.split("/")
+        numbered = profile._DEFAULT_DIR.match(segs[0])
+        if numbered and numbered.group(2) not in tops and _same("/".join([numbered.group(2)] + segs[1:])) in theirs:
+            continue  # 升級把「案子」改成「01 案子」：同一份檔，只是夾換了名字
+        if segs[0] == SYSTEM or segs[-1] == ".gitkeep" or kept_current(segs) or rel in ("總目錄.md", obsidian.COMMUNITY_REL):
+            continue
+        page = machine.logical(rel)
+        if page in RENDERED or page.startswith(RENDERED_DIRS) or segs[0] == machine.PAGES and len(segs) > 2 \
+                and segs[1] != me and machine.is_folder_name(vault, segs[1]):  # 別台的夾還原不動
+            continue
+        if _same(rel) not in theirs:
+            out.append(rel)
+    return sorted(out)
+
+
+def _state_rows(root):
+    """待處理、客戶設定檔、先放著的題，每件一串內容（比新增與改過的）。讀不到的當沒有。"""
+    from kb._lib import pending, plan, profile
+
+    def rows(pairs):
+        return {json.dumps(p, ensure_ascii=False, sort_keys=True) for p in pairs}
+    prof = {k: v for k, v in (_safe(profile.load, root) or {}).items() if k not in ("schema_version", "applied", "md_sha256")}
+    return {"pending": rows((_safe(pending.load, root) or {}).get("items", [])),
+            "profile": rows((k, x) for k, v in prof.items() for x in (v if isinstance(v, list) else [v])),
+            "set_aside": rows(plan.set_aside_keys(root).items())}
+
+
+def _gone_pages(vault, files, names):
+    """這台的健檢報告、手改留底裡，那份備份沒有的各幾份（_gone_files 不逐份列這兩種）。"""
+    theirs, me = {_same(n) for n in names}, machine.folder(vault)
+    out = {"reports": 0, "handedits": 0}
+    for _path, rel in files:
+        segs, page = rel.split("/"), machine.logical(rel)
+        key = "reports" if page.startswith("系統/健檢報告/") else "handedits" if page.startswith(".system/handedits/") else None
+        if key and (page == rel or me in segs[1:3]) and _same(rel) not in theirs:  # 別台的夾還原不動
+            out[key] += 1
+    return out
+
+
+def _link_home(rel, has_top):
+    """連結還原後該在的相對路徑：升級把「案子」改成「01 案子」而備份裡是「案子」時，跟著回「案子」。"""
+    from kb._lib import profile
+    top, sep, rest = rel.partition("/")
+    numbered = profile._DEFAULT_DIR.match(top)
+    return numbered.group(2) + sep + rest if numbered and not has_top(top) and has_top(numbered.group(2)) else rel
+
+
+def _links_away(vault, zip_path, links):
+    """現在的連結裡，原來的位置在那份備份是別的東西、還原後放不回去的。"""
+    files, dirs = set(), set()
+    with zipfile.ZipFile(str(zip_path)) as z:
+        for n in z.namelist():
+            segs = _same("/".join(backup.local_parts(n))).split("/")
+            dirs.update("/".join(segs[:i]) for i in range(1, len(segs)))
+            (dirs if n.endswith("/") else files).add("/".join(segs))
+    moved = {parts for _src, parts in _top_moves(vault, True, machine.folder(vault))}  # 還原不動的位置（別台的夾、PRESERVED）不算
+    out = []
+    for rel in links:
+        parts = tuple(rel.split("/"))
+        if not any(parts[:i] in moved for i in range(1, len(parts) + 1)):
+            continue
+        segs = _same(_link_home(rel, lambda top: top.casefold() in dirs)).split("/")
+        if "/".join(segs) in files | dirs or any("/".join(segs[:i]) in files for i in range(1, len(segs))):
+            out.append(rel)
+    return sorted(out)
+
+
+def _digests(rels):
+    return {hashlib.sha256(r.encode("utf-8", "surrogatepass")).hexdigest() for r in rels}
+
+
+def _zip_key(zip_path):
+    st = os.stat(zip_path)
+    return [paths.normalize(str(zip_path), None), st.st_size, st.st_mtime_ns]
+
+
+def _told(vault, zip_path):
+    """上次演練這份 zip 時說過會少的：(檔與連結的雜湊, 各類會不見幾件)；沒演練過這份回 None。"""
+    try:
+        data = json.loads(machine.at(vault, CHECKED_REL).read_text(encoding="utf-8"))
+        return (set(data["gone"]), dict(data["lose"])) if data["zip"] == _zip_key(zip_path) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _heard(vault, zip_path, rels):
+    told = _told(vault, zip_path)
+    return told is not None and _digests(rels) <= told[0]
+
+
+def heard(vault, source, got):
+    """got（check 剛算的）裡會少的，上次給人看的演練都說過了。退回舊版動手前用（#118）。
+    工作日誌不比：每說一句話就多一個回合，比了永遠退不成。"""
+    zip_path = find_source(source, vault, vault)
+    # shortcut: 口述、日程這類只比件數，看過之後刪一條又加一條認不出來；要逐條認時改成 _compare 回編號、記雜湊
+    return _heard(vault, zip_path, got["gone"] + got["links_away"]) and all(
+        n <= _told(vault, zip_path)[1].get(k, 0) for k, n in got["lose"].items() if k != "journal_turns")
+
+
+def _remember(vault, zip_path, gone, lose):
+    try:
+        machine.at(vault, CHECKED_REL).parent.mkdir(parents=True, exist_ok=True)
+        kio.write_json_atomic(machine.at(vault, CHECKED_REL), {"zip": _zip_key(zip_path), "gone": sorted(_digests(gone)), "lose": lose})
+    except OSError as e:
+        raise backup.Refused(GENERIC_FAILED.format(why=backup.why_text(e))) from None
+
+
+def _member_names(zip_path):
+    with zipfile.ZipFile(str(zip_path)) as z:
+        return ["/".join(backup.local_parts(n)) for n in z.namelist() if not n.endswith("/")]
+
+
+def _preflight(vault, target, zip_path, meta):
+    """check 與 apply 動手前同一套檢查，不過丟 Refused。回 (collect 的檔, 會少的檔, 放不回原位的連結, 要幾 MB, 剩幾 MB)。"""
+    _guard_target(vault, target)
+    if vault is not None:  # 這幾個夾是逐項搬的：是連結就會搬到、刪到庫外的東西
+        for p in (target / SYSTEM, target / SYSTEM / machine.MACHINES, machine.machine_dir(vault), target / machine.PAGES):
+            if backup._is_link(p):
+                raise backup.Refused(LINKED_DIR.format(name=p.name))
+    if vault is not None and backup.batch_running(vault):
+        raise backup.Refused(backup.BATCH_RUNNING.format(what="還原"))
+    names = _member_names(zip_path)
+    if meta.get("files") is not None and len(names) - 1 != meta["files"]:  # 扣掉 meta
+        raise backup.Refused(backup.BROKEN.format(why="裡面的檔數對不上"))
+    bad = next((s for n in names for s in n.split("/") if len(s) > 255 or os.name == "nt" and _BAD_CHARS.search(s)), None)
+    if bad:
+        raise backup.Refused(BAD_NAME.format(name=bad[:60]))
+    missed, links = [], []
+    files, _empty, total = backup.collect(vault, missed, links) if vault is not None else ([], [], 0)
+    if missed:
+        raise backup.Incomplete(missed, backup.STATE_TEXT["restore"])
+    need = int(meta.get("bytes") or 0) + total  # 解出來的未壓縮大小，加上現在知識庫的大小（拍快照）
+    free = backup._free_bytes(target)
+    need_mb, free_mb = backup._mb_up(need), free // (1024 * 1024)
+    if need > free:
+        raise backup.Refused(backup.NO_SPACE.format(need=need_mb, free=free_mb))
+    if vault is None:
+        return files, [], [], need_mb, free_mb
+    return files, _gone_files(vault, files, names), _links_away(vault, zip_path, links), need_mb, free_mb
+
+
+_BAD_CHARS = re.compile(r'[<>"|?*\x00-\x1f]')
+
+
 def _compare(vault, target, zip_path):
-    tmp = Path(tempfile.mkdtemp(prefix="wwb-check-"))
+    tmp = Path(paths.long_path(tempfile.mkdtemp(prefix="wwb-check-")))
+    target = Path(paths.long_path(target))
     try:
         names = _extract(zip_path, tmp)
         theirs = _labels(tmp, names)
@@ -259,6 +442,10 @@ def _compare(vault, target, zip_path):
         hidden_now = _hidden_keys(target) if vault is not None else set()
         build_step = _build_step(tmp)
         skeleton = _skeleton_diff(target, tmp) if vault is not None else []
+        reverts = {}
+        if vault is not None:
+            now, then = _state_rows(target), _state_rows(tmp)
+            reverts = {k: len(now[k] - then[k]) for k in now}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     lose, back, examples, examples_back = {}, {}, {}, {}
@@ -284,28 +471,35 @@ def _compare(vault, target, zip_path):
         if came and key != "journal_turns":
             examples_back[key] = [other[k] for k in sorted(came)[:EXAMPLES_MAX]]
     reapply = sorted(f"{a}/{s}" for a, s in hidden_now - hidden_theirs)
-    return lose, back, examples, examples_back, reapply, build_step, skeleton
+    return lose, back, examples, examples_back, reapply, build_step, skeleton, reverts
 
 
-def check(cwd, source):
+def check(cwd, source, remember=True):
     """演練：回 {"created","machine","kind","lose","back","examples","examples_back","hidden_reapply","build_step",
-    "skeleton_changed","other_vault","refuse"}。
-    只讀。擋的原因放 refuse（其他欄位盡量算、算不出來給空的）。"""
+    "skeleton_changed","reverts","other_vault","gone","links_away","complete","missed","links","refuse"}。reverts 是 REVERTS 各類幾件；gone 是現在有、那份沒有的檔；complete 是那份的 meta 記的（舊版做的沒有，None）。
+    links_away 是放不回原位的連結，links 是那份略過幾個連結。
+    不動知識庫的內容，只在這台的暫存記下說過會少哪幾份；結果不是給人看的（退回舊版內部那次）帶 remember=False，不記。擋的原因放 refuse（其他欄位盡量算、算不出來給空的）。"""
     vault, target = target_of(cwd)
     got = {"created": None, "machine": None, "kind": None, "lose": {}, "back": {}, "examples": {}, "examples_back": {},
-           "hidden_reapply": [], "build_step": None, "skeleton_changed": [],
-           "other_vault": False, "refuse": None}
+           "hidden_reapply": [], "build_step": None, "skeleton_changed": [], "reverts": {},
+           "other_vault": False, "gone": [], "links_away": [], "complete": None, "missed": 0, "links": 0, "refuse": None}
     try:
         zip_path = find_source(source, vault, cwd)
         meta = backup.verify(zip_path)
         got.update(created=meta.get("created"), machine=meta.get("machine"), kind=meta.get("kind"),
-                   other_vault=_other_vault(vault, meta))
-        _guard_target(vault, target)
-        if vault is not None and backup.batch_running(vault):
-            raise backup.Refused(backup.BATCH_RUNNING.format(what="還原"))
-        lose, back, ex, exb, reapply, step, skeleton = _compare(vault, target, zip_path)
+                   other_vault=_other_vault(vault, meta), complete=meta.get("complete"), missed=meta.get("missed") or 0,
+                   links=len(meta.get("links") or []))
+        files, gone, away, _need, _free = _preflight(vault, target, zip_path, meta)
+        closed = backup.unreadable(files)
+        if closed:
+            raise backup.Incomplete(closed, backup.STATE_TEXT["restore"])
+        lose, back, ex, exb, reapply, step, skeleton, reverts = _compare(vault, target, zip_path)
+        if vault is not None:
+            reverts.update(_gone_pages(vault, files, _member_names(zip_path)))
         got.update(lose=lose, back=back, examples=ex, examples_back=exb, hidden_reapply=reapply, build_step=step,
-                   skeleton_changed=skeleton)
+                   skeleton_changed=skeleton, reverts=reverts, gone=gone, links_away=away)
+        if vault is not None and remember:
+            _remember(vault, zip_path, gone + away, lose)
     except backup.Refused as e:
         got["refuse"] = str(e)
     return got
@@ -339,6 +533,16 @@ def lines(result):
         out.append("這份是另一個知識庫的備份，不是這個知識庫自己的")
     if result.get("machine"):
         out.append(f"這份是 {result['machine']} 做的{'快照' if result.get('kind') == 'snapshot' else '備份'}")
+    if result.get("complete") is None:
+        out.append("這份是舊版做的，不確定當時有沒有檔沒備到")
+    elif result.get("missed"):
+        out.append(MISSED.format(n=result["missed"]))
+    if result.get("links"):
+        out.append(f"這份做的時候有 {result['links']} 個連結沒備到")
+    if result.get("gone"):
+        out.append(GONE.format(n=len(result["gone"]), names=backup.names_text(result["gone"])))
+    if result.get("links_away"):
+        out.append(LINKS_AWAY.format(n=len(result["links_away"]), names=backup.names_text(result["links_away"])))
     for key, word, unit in CLASSES:
         n_lose, n_back = result["lose"].get(key, 0), result["back"].get(key, 0)
         parts = []
@@ -350,9 +554,12 @@ def lines(result):
             parts.append(f"會回來 {n_back} {unit}" + (f"（{'、'.join('「' + e + '」' for e in ex)}）" if ex else ""))
         if parts:
             out.append(f"{word}：" + "；".join(parts))
+    reverts = result.get("reverts") or {}
+    out += [f"{word}：{text.format(n=reverts[key])}" for key, word, text in REVERTS if reverts.get(key)]
     if result.get("skeleton_changed"):
         out.append("這幾個知識庫自己的設定檔會變回那份的樣子（之後改的會不見）：" + "、".join(result["skeleton_changed"]))
-    if not any(result["lose"].values()) and not any(result["back"].values()) and not result.get("skeleton_changed"):
+    if not any(result["lose"].values()) and not any(result["back"].values()) and not result.get("skeleton_changed") \
+            and not result.get("gone") and not result.get("links_away") and not any(reverts.values()):
         out.append("跟現在幾乎一樣，沒有會不見或回來的")
     for name in result.get("hidden_reapply") or []:
         out.append(f"你設成不想讓 AI 看到的「{name}」會留著，還原後再清一次")
@@ -378,7 +585,7 @@ class _Incomplete(backup.Refused):
 def oserror_sentence(e, need_mb=None, free_mb=None, source=None, source_path=None):
     """OSError 依 errno 分：檔案開著（帶檔名）、空間不夠、找不到那份（只有真的是來源找不到，N-4）；其他說沒有做成（T-6）。"""
     return (backup.oserror_sentence(e, need_mb, free_mb, source, source_path)
-            or GENERIC_FAILED.format(why=type(e).__name__))
+            or GENERIC_FAILED.format(why=backup.why_text(e)))
 
 
 def _is_lock(name):
@@ -409,13 +616,13 @@ def _unpack(zip_path, dest, meta):
                 target.mkdir(parents=True, exist_ok=True)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            with z.open(info) as src, open(paths.long_path(target), "wb") as out:
+            with z.open(info) as src, open(target, "wb") as out:
                 shutil.copyfileobj(src, out)
-            if os.path.getsize(paths.long_path(target)) != info.file_size:
-                raise backup.Refused(backup.BROKEN.format(why=f"{Path(n).name} 解出來的大小不對"))
+            if os.path.getsize(target) != info.file_size:
+                raise backup.Refused(GENERIC_FAILED.format(why=f"{Path(n).name} 解出來的大小不對"))
     got = sum(1 for p in Path(dest).rglob("*") if p.is_file()) - 1 + skipped  # 扣掉 meta、加回沒解的
-    if meta.get("files") is not None and got != meta["files"]:
-        raise backup.Refused(backup.BROKEN.format(why="解出來的檔數對不上"))
+    if got != sum(1 for i in infos if not i.is_dir()) - 1:  # zip 自己的份數 _preflight 對過了：這裡對不上是我們沒解好
+        raise backup.Refused(GENERIC_FAILED.format(why="解出來的檔數對不上"))
 
 
 def _top_moves(root, vault_exists, folder=None):
@@ -481,26 +688,53 @@ def _new_layout(extracted, target, vault_exists):
     return folder
 
 
-def _swap_in(target, extracted, old_dir, vault_exists, need_mb=None, free_mb=None):
-    """把現在的移到 old_dir、解出來的移到位；任何例外（含中斷）都全部移回。
+def _taken(root, dst):
+    """dst 放不進去：那裡已經有東西，或上層有一段是檔。"""
+    return os.path.lexists(dst) or any(os.path.lexists(p) and not os.path.isdir(p) for p in dst.parents if p != root and root in p.parents)
+
+
+def _return_links(target, old_dir, links, hold, done, made):
+    """備份裡沒有的連結從 old_dir 搬回來（old_dir 做完就刪）：原位空著就回原位，被占了放 hold。只搬連結本身，不進去。
+    回放到 hold 的；done、made 記搬了哪些、建了哪些夾，倒回用。"""
+    root, away = Path(paths.long_path(target)), []
+    found = [(Path(paths.long_path(old_dir)) / rel, rel, root / _link_home(rel, lambda top: (root / top).is_dir())) for rel in links]
+    found = [(src, rel, home) for src, rel, home in found if os.path.lexists(src)]
+    for src, rel, home in sorted(found, key=lambda x: not _taken(root, x[2])):  # 被占的先放：連結「暫存區」回了原位就不能往裡放
+        dst = home
+        if _taken(root, home):
+            dst = root / hold / rel
+            away.append(rel)
+        made[:0] = [p for p in dst.parents if root in p.parents and not p.exists()]  # 先記再建：建到一半失敗也要收得掉
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        _move_all([(src, dst)], done)
+    return away
+
+
+def _swap_in(target, extracted, old_dir, vault_exists, need_mb=None, free_mb=None, links=(), hold=None):
+    """把現在的移到 old_dir、解出來的移到位、連結搬回來（回放到 hold 的那幾個）；任何例外（含中斷）都全部移回。
     倒不回丟 _Incomplete（說還原前的東西放在哪，restore-old 不刪）；倒得回的 OSError 依 errno 說、其他 Exception 說沒有做成，
     KeyboardInterrupt 這類倒回後照原樣往外丟。"""
-    moved_old, placed = [], []
+    moved_old, placed, linked, made = [], [], [], []
     folder = _new_layout(extracted, target, vault_exists)
     try:
         _move_all([(src, Path(old_dir).joinpath(*parts)) for src, parts in _top_moves(target, vault_exists, folder)
                    if parts != (SYSTEM, "temp")], moved_old)
         _move_all([(src, Path(target).joinpath(*parts)) for src, parts in _top_moves(extracted, vault_exists, folder)],
                   placed)
+        return _return_links(target, old_dir, links, hold, linked, made)
     except BaseException as e:  # noqa: BLE001  中斷也要倒回，不然還原前的資料會留在 restore-old 裡被刪掉
-        bad = _undo(placed) + _undo(moved_old)
+        bad = _undo(linked)
+        for d in made:  # 為了放連結才建的空夾先拿掉，不然原本的夾搬不回來
+            with contextlib.suppress(OSError):
+                d.rmdir()
+        bad += _undo(placed) + _undo(moved_old)
         if bad:
-            where = Path(old_dir).relative_to(target).as_posix()
-            raise _Incomplete(UNDO_FAILED.format(where=where, why=type(e).__name__)) from e
+            where = Path(paths.long_path(old_dir)).relative_to(paths.long_path(target)).as_posix()
+            raise _Incomplete(UNDO_FAILED.format(where=where, why=backup.why_text(e))) from e
         if isinstance(e, OSError):
             raise backup.Refused(oserror_sentence(e, need_mb, free_mb)) from None
         if isinstance(e, Exception):
-            raise backup.Refused(GENERIC_FAILED.format(why=type(e).__name__)) from None
+            raise backup.Refused(GENERIC_FAILED.format(why=backup.why_text(e))) from None
         raise
 
 
@@ -581,7 +815,7 @@ def _reapply_hidden(vault, hidden_now, keep_snapshots=()):
         except purge.Blocked as b:
             left.append(f"還有綜合卡寫著「{name}」的內容：{'、'.join(b.args[0])}")
         except Exception as e:  # noqa: BLE001  換入已經成功：這一步出任何例外都照實說沒做完，不讓 apply 丟出去（N-3）
-            left.append(f"沒做完：重清「{name}」（{type(e).__name__}），請再說一次不想讓 AI 看到這一夾")
+            left.append(f"沒做完：重清「{name}」（{backup.why_text(e)}），請再說一次不想讓 AI 看到這一夾")
     return done, left
 
 
@@ -589,7 +823,9 @@ def _run_init(target):
     from kb import init
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        init.run(argparse.Namespace(path=str(target), check=False, json=False))
+        code = init.run(argparse.Namespace(path=str(target), check=False, json=False))
+    if code:  # 停下來沒補（#127：共用的設定檔讀不到）：算沒做完，不能不說
+        raise backup.Refused(buf.getvalue().strip())
 
 
 def _count_to_reorganize(vault):
@@ -602,46 +838,44 @@ def _count_to_reorganize(vault):
     return sum(len(report[k]) for k in ("added", "modified", "moved", "missing"))
 
 
-def _mb_numbers(vault, target, meta):
-    """(要幾 MB, 剩幾 MB)：解出來的未壓縮大小，加上現在知識庫的大小（拍快照）。"""
-    need = int(meta.get("bytes") or 0) + (backup.collect(vault)[2] if vault is not None else 0)
-    return backup._mb_up(need), backup._free_bytes(target) // (1024 * 1024), need
-
-
 def apply(cwd, source, conversation=False):
-    """還原。回 {"sentence","snapshot","created","hidden_reapplied","hidden_left","to_reorganize","build_step"}；
+    """還原。回 {"sentence","snapshot","created","hidden_reapplied","hidden_left","to_reorganize","build_step","not_finished","gone","gone_line"}；gone_line 說現在不在的那幾份、換了位置的連結留在哪（沒有回 None）。
     不過、做不到丟 backup.Refused（一句話）。呼叫端在 cwd 跑（cwd 在知識庫裡就還原那個知識庫）。"""
     vault, target = target_of(cwd)
     zip_path = find_source(source, vault, cwd)
     meta = backup.verify(zip_path)
-    _guard_target(vault, target)
-    if vault is not None and backup.batch_running(vault):
-        raise backup.Refused(backup.BATCH_RUNNING.format(what="還原"))
-    need_mb, free_mb, need = _mb_numbers(vault, target, meta)
-    if need > backup._free_bytes(target):  # 動手之前：連快照都還沒拍
-        raise backup.Refused(backup.NO_SPACE.format(need=need_mb, free=free_mb))
+    _files, gone, away, need_mb, free_mb = _preflight(vault, target, zip_path, meta)  # 動手之前：連快照都還沒拍
+    what = [text.format(n=len(rels), names=backup.names_text(rels)) for text, rels in ((GONE, gone), (LINKS_AWAY, away)) if rels]
+    if meta.get("missed"):  # 沒備到的可能是口述、裁示這類，不在上面兩行裡
+        what.insert(0, MISSED.format(n=meta["missed"]))
+    if vault is not None and what and not _heard(vault, zip_path, gone + away):
+        raise backup.Refused(NOT_TOLD.format(what="。".join(what)))
     (target / SYSTEM).mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     # 這台夾裡的暫存（#110）；還不是知識庫的夾還沒有「這台的夾」（夾名要等解出來才定），先放 .system/temp、做完收掉
     temp = machine.at(target, ".system/temp") if vault is not None else target / SYSTEM / "temp"
-    extracted, old_dir = temp / f"restore-{stamp}", temp / f"restore-old-{stamp}"
+    extracted, old_dir = (Path(paths.long_path(temp)) / f"{n}-{stamp}" for n in ("restore", "restore-old"))  # 往下都帶著前綴（D-610）
     source_is_snapshot = vault is not None and zip_path.parent.resolve() == (machine.at(vault, backup.SNAPSHOT_REL)).resolve()
     if vault is not None and machine.local_on(vault):  # B-816：本機那份先抄回庫裡（快照才拍得到），還原後整份換掉、下次重抄
-        machine.sync_local(vault)
+        failed = []
+        machine.sync_local(vault, failed)
+        if failed:  # 沒抄成的只有本機那份：不能丟
+            raise backup.Incomplete([{"rel": rel, "why": "unreadable"} for rel in failed], backup.STATE_TEXT["restore"])
         machine.drop_local(vault)
     with backup.acquire(target):
         snapshot = None
         hidden_now = _hidden_rows(target) if vault is not None else []
         clean_before = _hidden_all_clean(hidden_now)
-        step = None
+        step, links, hold = None, [], f"{HOLD_DIR}/還原前的連結 {stamp}"
         try:
             if vault is not None:
                 snapshot = backup.snapshot(vault, "restore", rotate=False)  # 成功了才輪替：失敗時不擠掉較舊有用的快照
+                links = (backup.read_meta(snapshot) or {}).get("links") or []
             extracted.mkdir(parents=True)
             _unpack(zip_path, extracted, meta)
             (extracted / backup.META_NAME).unlink()
             step = _build_step(extracted)
-            _swap_in(target, extracted, old_dir, vault is not None, need_mb, free_mb)
+            away = _swap_in(target, extracted, old_dir, vault is not None, need_mb, free_mb, links, hold)
         except _Incomplete:
             shutil.rmtree(paths.long_path(extracted), ignore_errors=True)  # restore-old 留著：還原前的東西在裡面
             raise
@@ -660,10 +894,12 @@ def apply(cwd, source, conversation=False):
                     raise backup.Refused(backup.BROKEN.format(why="不是完整的 zip 檔")) from None
                 raise backup.Refused(oserror_sentence(e, need_mb, free_mb, source, zip_path)) from None
             if isinstance(e, Exception):
-                raise backup.Refused(GENERIC_FAILED.format(why=type(e).__name__)) from None
+                raise backup.Refused(GENERIC_FAILED.format(why=backup.why_text(e))) from None
             raise
         shutil.rmtree(paths.long_path(old_dir), ignore_errors=True)
         shutil.rmtree(paths.long_path(extracted), ignore_errors=True)
+        with contextlib.suppress(OSError):
+            machine.at(target, CHECKED_REL).unlink()  # 說過的這次用掉了
         if vault is None:
             try:
                 temp.rmdir()
@@ -678,13 +914,20 @@ def apply(cwd, source, conversation=False):
             try:
                 fn()
             except Exception as e:  # noqa: BLE001
-                not_finished.append(f"{label}（{type(e).__name__}），{fix}")  # 「<哪一步>（原因），<怎麼補>」，restore_cli 前面接「還原好了，但有一步沒做完：」
+                not_finished.append(f"{label}（{backup.why_text(e)}），{fix}")  # 「<哪一步>（原因），<怎麼補>」，restore_cli 前面接「還原好了，但有一步沒做完：」
     keep = (snapshot,) if snapshot is not None and clean_before else ()
     try:
         reapplied, left = (_reapply_hidden(target, hidden_now, keep) if hidden_now else ([], []))
     except Exception as e:  # noqa: BLE001
-        reapplied, left = [], [f"沒做完：重清不想讓 AI 看到的夾（{type(e).__name__}），請再說一次不想讓 AI 看到那一夾"]
+        reapplied, left = [], [f"沒做完：重清不想讓 AI 看到的夾（{backup.why_text(e)}），請再說一次不想讓 AI 看到那一夾"]
     kept = snapshot is not None and snapshot.exists()
+    gone_line = None
+    if gone:
+        when_kept = when_text((backup.read_meta(snapshot) or {}).get("created")) if kept else None
+        gone_line = (GONE_KEPT if kept else GONE_LOST).format(n=len(gone), names=backup.names_text(gone), when=when_kept)
+    if away:
+        put = LINKS_PUT.format(n=len(away), where=hold, names=backup.names_text(away))
+        gone_line = f"{gone_line}\n{put}" if gone_line else put
     n = _count_to_reorganize(target)
     when = when_text(meta.get("created"))
     sentence = (SNAPSHOT_LINE if kept else NO_SNAPSHOT_LINE).format(when=when, n=n)
@@ -693,7 +936,8 @@ def apply(cwd, source, conversation=False):
                                        [{"path": SYSTEM, "action": "modify"}], "restore apply", conversation)
     return {"sentence": sentence, "snapshot": snapshot.name if kept else None,
             "created": meta.get("created"), "hidden_reapplied": reapplied, "hidden_left": "；".join(left) or None,
-            "to_reorganize": n, "build_step": step, "not_finished": not_finished}
+            "to_reorganize": n, "build_step": step, "not_finished": not_finished,
+            "gone": gone, "gone_line": gone_line}
 
 
 def list_for(cwd, from_dir=None):

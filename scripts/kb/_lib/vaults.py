@@ -97,9 +97,11 @@ def _drop_gone(items):
 
 
 def seed_from_schedule():
-    """工作排程器裡有 --vault 而且是知識庫的路徑（沒有清單時補用）；讀不到回 []。"""
+    """工作排程器裡有 --vault 而且是知識庫的路徑（沒有清單時補用）；讀不到、設了 NO_SCHEDULE_ENV（測試）回 []。"""
+    from kb._lib import schedule
+    if os.environ.get(schedule.NO_SCHEDULE_ENV):
+        return []  # list_tasks 設了也照讀（kb schedule list 要用）：測試的清單不能混進這台真的庫
     try:
-        from kb._lib import schedule
         return [t["vault"] for t in schedule.list_tasks() if t.get("vault") and t.get("is_vault")]
     except Exception as e:  # noqa: BLE001
         _log(f"從工作排程器補知識庫清單出錯：{type(e).__name__}: {e}")

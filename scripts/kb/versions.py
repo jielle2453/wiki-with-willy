@@ -2046,12 +2046,22 @@ def _ow_sentence(vault, it):
             f"　[{it['code']}]")
 
 
+def _ow_of(vault, kind):
+    """這一種被改回舊值的改動；日程不含別人私人的（#126），列與 --undo 同一份。"""
+    from kb._lib import agenda, streams
+    out = streams.overwritten(vault, kind)
+    if kind == "agenda" and out:
+        recs = streams.load(vault, kind).records
+        out = [it for it in out if agenda.visible(vault, [recs.get(it["id"]) or {}])]
+    return out
+
+
 def _ow_find(vault, kind=None, since=None):
     from kb._lib import streams
     out = []
     for k in ([kind] if kind else [k for k in streams.KINDS if k not in streams.OVERWRITTEN_ASK]):  # 第二輪裁定 2
         if streams.exists(vault, k):
-            out += streams.overwritten(vault, k)
+            out += _ow_of(vault, k)
     if since:
         out = [it for it in out if str(it["line"]["at"] or "")[:10] >= since]
     out.sort(key=lambda it: (str(it["line"]["at"] or ""), it["kind"], it["id"], it["field"]))
@@ -2116,7 +2126,7 @@ def _overwritten_undo(vault, code, yes, as_json, conversation):
         if eff is None or streams.current(vault, kind, rid) is None:
             return fail(OW_NOT_FOUND.format(code=code))
         try:
-            mine = [it for it in streams.overwritten(vault, kind) if it["code"] == code]
+            mine = [it for it in _ow_of(vault, kind) if it["code"] == code]
         except ValueError as e:
             return fail(f"讀不了：{e}")
         if not mine:  # 只退列得出來的行：建立的行、已退過的行、一般的改動不從這裡退（review 2）

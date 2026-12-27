@@ -45,7 +45,12 @@ UP_TO_DATE = "目前是最新版（{version}）"
 NOT_YET = "新版剛出來，幾分鐘後再說一次"
 NO_CLAUDE = "這台找不到 Claude 的更新程式：自己找 claude.exe（%LOCALAPPDATA%、Program Files），找到就照它的路徑再跑；找不到才請服務人員。"
 UPDATE_FAILED = "更新沒成功：{why}"
+FINISH_STATE = "程式已經換成新版，知識庫還沒跟著轉好；處理好之後開一個新對話，會接著做完"
+FINISH_FAILED = "{why}。" + FINISH_STATE
 HISTORY_BROKEN = "更新沒成功：升級紀錄（.system/upgrade-history.json）讀不懂，請服務人員看一下；什麼都沒動"
+SYSTEM_LINKED = "「{name}」是連結，升級前的備份會漏掉裡面的東西；先請服務人員換成真的資料夾"
+NOT_HEARD = "要先跟你講過、你說好才退回；什麼都沒動"
+NO_REHEARSAL = "退回前要先看會少什麼，這次沒看成；再說一次，還是不行請服務人員幫忙，什麼都沒動"
 NO_SNAPSHOT = "升級前的快照已經不在，不能退回；請服務人員幫忙"
 OFFLINE_ASK = "現在連不上更新的地方，晚點再問。"
 OFFLINE_RETRY = "現在連不上更新的地方，晚點再說一次"
@@ -660,8 +665,8 @@ def check(vault):
     return _check(vault)[0]
 
 
-def _check(vault):
-    """check 的本體，另回清單那一版的 source（kb upgrade 驗新版要用，--check 不印）。"""
+def _check(vault, remember=True):
+    """check 的本體，另回清單那一版的 source（kb upgrade 驗新版要用，--check 不印）。remember=False：演練結果沒給人看，不記成說過了（#118）。"""
     plugin = plugin_version()
     try:
         hist = load_history(vault)
@@ -685,7 +690,7 @@ def _check(vault):
         if name:
             from kb._lib import restore
             try:
-                out["restore"] = restore.check(vault, name)
+                out["restore"] = restore.check(vault, name, remember=remember)
             except (backup.Refused, OSError, ValueError):
                 pass
     return out, got["source"]
@@ -733,7 +738,7 @@ def _guard_ready(vault, what):
 
 def _check_for_action(vault):
     """kb upgrade／--downgrade 開頭那次 --check；連不上丟那句。回 (check 的結果, 清單那一版的 source)。"""
-    info, source = _check(vault)
+    info, source = _check(vault, remember=False)
     if info["error"]:
         raise backup.Refused(OFFLINE_RETRY)
     return info, source
@@ -760,17 +765,30 @@ def _clear_pending(vault):
         pass
 
 
-def _room_for_snapshot(vault):
-    """拍升級前快照之前比空間（跟備份、還原同一套算法：未壓縮總大小對磁碟剩餘）；不夠丟 backup.Refused，什麼都還沒動。"""
-    need = backup.collect(vault)[2]
+def _take_snapshot(vault, skip_unreadable=False, finishing=False):
+    """升級前快照：先比空間（跟備份、還原同一套算法：未壓縮總大小對磁碟剩餘）再拍；不夠、拍不成、有檔讀不到都丟 backup.Refused。
+    finishing 是換版之後才拍的（--finish）：句子照實說程式已經是新的、知識庫還沒轉好（D-610 裁定 5）。"""
+    said = FINISH_FAILED if finishing else UPDATE_FAILED
+    links = []
+    need = backup.collect(vault, links=links)[2]
+    linked = backup.system_links(links) + [r for r in links if r == machine.PAGES]
+    if linked:  # 拍了也不能拿來退版，還原也不收（restore.LINKED_DIR）
+        raise backup.Refused(said.format(why=SYSTEM_LINKED.format(name=linked[0])) + ("" if finishing else "；什麼都沒動"))
     free = backup._free_bytes(vault)
     if need > free:
-        raise backup.Refused(UPDATE_FAILED.format(why=backup.NO_SPACE.format(need=backup._mb_up(need), free=free // (1024 * 1024))))
+        raise backup.Refused(said.format(why=backup.NO_SPACE.format(need=backup._mb_up(need), free=free // (1024 * 1024))))
+    try:
+        return backup.snapshot(vault, "upgrade", state=FINISH_STATE if finishing else None, skip_unreadable=skip_unreadable)
+    except (OSError, ValueError) as e:
+        why = (backup.oserror_sentence(e) if isinstance(e, OSError) else None) or backup.why_text(e)
+        if finishing:
+            why = why.replace("；什麼都沒動", "")
+        raise backup.Refused(said.format(why=f"升級前的備份沒做成：{why}")) from None
 
 
-def upgrade(vault):
+def upgrade(vault, skip_unreadable=False):
     """kb upgrade：先在這台電腦驗新版（D-230，不管 update_check 記過什麼每次都驗），大升級再拍快照、記 pending、換版；小修直接換。
-    回 {"sentence","kind","to","snapshot"}；不行丟 backup.Refused（那一句）。"""
+    回 {"sentence","kind","to","snapshot"}；不行丟 backup.Refused（那一句）。skip_unreadable：升級前快照略過一直讀不到的檔（D-610）。"""
     info, source = _check_for_action(vault)
     if info["kind"] == "downgrade" and info["allowed"]:
         raise backup.Refused(USE_DOWNGRADE.format(version=info["plugin"]))
@@ -793,23 +811,21 @@ def upgrade(vault):
                 raise backup.Refused(HISTORY_BROKEN) from None
             prev = hist.get("pending") if isinstance(hist.get("pending"), dict) else {}
             kept = _snapshot_file(vault, prev.get("snapshot")) if prev.get("to") == latest else None
-            if kept is not None and time.time() - kept.stat().st_mtime < REUSE_SNAPSHOT_SECONDS:
+            if kept is not None and time.time() - kept.stat().st_mtime < REUSE_SNAPSHOT_SECONDS \
+                    and backup.whole(backup.read_meta(kept)):  # 舊版拍的不知道有沒有漏：重拍（D-610）
                 snapshot = kept  # 上次升級到同一版、快照還在而且是一天內拍的：不再拍一份（確認 B-3）
             else:
                 kept = None
-                _room_for_snapshot(vault)
+                snapshot = _take_snapshot(vault, skip_unreadable)
         try:
             if k in ("minor", "major"):
-                snapshot = snapshot or backup.snapshot(vault, "upgrade")
                 started = prev.get("started") if kept is not None else None
                 hist["pending"] = {"to": latest, "snapshot": snapshot.name,
                                    "started": started or datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}
                 write_history(vault, hist)
-        except backup.Refused:
-            raise
         except (OSError, ValueError) as e:
-            why = (backup.oserror_sentence(e) if isinstance(e, OSError) else None) or type(e).__name__
-            raise backup.Refused(UPDATE_FAILED.format(why=f"快照沒拍成：{why}")) from None
+            why = (backup.oserror_sentence(e) if isinstance(e, OSError) else None) or backup.why_text(e)
+            raise backup.Refused(UPDATE_FAILED.format(why=f"升級紀錄寫不進去：{why}")) from None
         try:
             run_update(identity, seconds)
             got = installed_version(identity)
@@ -950,32 +966,39 @@ def downgrade(vault, conversation=False):
     identity = _guard_ready(vault, "升級")
     latest = info["latest"]
     from kb._lib import restore
-    restore.apply(vault, name, conversation)  # 自己搶鎖；鎖被占丟 Refused（BUSY）
+    would = info.get("restore")
+    if not would or would["refuse"]:
+        raise backup.Refused(would["refuse"] if would else NO_REHEARSAL)
+    if not restore.heard(vault, name, would):  # 沒給她看過，或看過之後又多了會少的檔、口述、日程這類：列出來就停（#118）
+        raise backup.Refused("\n".join(restore.lines(would) + [NOT_HEARD]))
+    done = restore.apply(vault, name, conversation)  # 自己搶鎖；鎖被占丟 Refused（BUSY）
     try:
         run_update(identity, config.get(vault, "update_run_seconds"))
         got = installed_version(identity)
     except UpdateError as e:
-        raise backup.Refused(f"{e}\n{DOWNGRADE_HALF}") from None
+        raise backup.Refused("\n".join(filter(None, (str(e), DOWNGRADE_HALF, done.get("gone_line"))))) from None
     if got != latest:
-        raise backup.Refused(f"{NOT_YET}\n{DOWNGRADE_HALF}")
+        raise backup.Refused("\n".join(filter(None, (NOT_YET, DOWNGRADE_HALF, done.get("gone_line")))))
     hist = ensure_history(vault)
     hist["current"], hist["pending"] = latest, None
     hist["history"].append({"from": info["plugin"], "to": latest, "date": _today(), "kind": "downgrade",
                             "snapshot": name, "by": "customer"})
     write_history(vault, hist)
-    return {"sentence": DOWNGRADED.format(version=latest), "to": latest, "snapshot": name}
+    return {"sentence": DOWNGRADED.format(version=latest), "to": latest, "snapshot": name, "gone_line": done.get("gone_line")}
 
 
 # ---------- 新對話開場的轉格式（--finish） ----------
 
 def _run_init(vault, turn_id=None):
-    """補骨架（kb init 同一支，只補缺的）；turn_id 給 .gitignore 補行備份用（#91）。"""
+    """補骨架（kb init 同一支，只補缺的）；turn_id 給 .gitignore 補行備份用（#91）。停下來沒補（#127）回那句話的清單，補好回空的。"""
     import argparse
     import contextlib
     import io
     from kb import init
-    with contextlib.redirect_stdout(io.StringIO()):
-        init.run(argparse.Namespace(path=str(vault), check=False, json=False, turn_id=turn_id))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = init.run(argparse.Namespace(path=str(vault), check=False, json=False, turn_id=turn_id))
+    return [buf.getvalue().strip()] if code else []
 
 
 _INDEX_TARGET = re.compile(r"\]\(([^)]*)")
@@ -1009,6 +1032,12 @@ def _snapshot_file(vault, name):
         return None
     p = machine.at(vault, backup.SNAPSHOT_REL) / name
     return p if p.is_file() else None
+
+
+def _whole(vault, name):
+    """快照有完整標記，或服務人員同意略過的；舊版拍的沒有標記，不確定有沒有漏（D-610 裁定 6）。"""
+    meta = backup.read_meta(_snapshot_file(vault, name)) or {}
+    return backup.whole(meta) or bool(meta.get("skipped")) and not backup.system_links(meta.get("links"))
 
 
 def _pending_snapshot(vault, hist, plugin):
@@ -1066,19 +1095,14 @@ def _old_area(vault, cur):
     return notes
 
 
-def _relocate(vault, turn_id=None):
+def _relocate(vault, turn_id=None, skip_unreadable=False):
     """舊位置還有東西：拍快照（升級前那種）、搬進這台的夾；回快照檔名，沒搬回 None。鎖被占丟 backup.Refused，什麼都沒動。
     快照沒拍成就不搬（升級前一律先備份）。"""
     if not migrate.needs_relocate(vault):
         migrate.note_skipped(vault, turn_id)  # 舊位置又出現的照樣記待處理（裁定 20 #8）
         return None
     with backup.acquire(vault):
-        _room_for_snapshot(vault)
-        try:
-            name = backup.snapshot(vault, "upgrade").name
-        except (OSError, ValueError) as e:
-            why = (backup.oserror_sentence(e) if isinstance(e, OSError) else None) or type(e).__name__
-            raise backup.Refused(UPDATE_FAILED.format(why=f"快照沒拍成：{why}")) from None
+        name = _take_snapshot(vault, skip_unreadable, finishing=True).name
         migrate.relocate_machine(vault, turn_id)
     _rerender(vault, turn_id)
     return name
@@ -1097,13 +1121,13 @@ def _rerender(vault, turn_id):
             ledger.log_error(vault, f"搬家後重產{name}失敗：{type(e).__name__}: {e}", source="upgrade")
 
 
-def finish(vault, turn_id):
+def finish(vault, turn_id, skip_unreadable=False):
     """kb upgrade --finish。回 {"already": True, "to": X}（一樣版本、第一次記錄）或
     {"already": False, "from","to","kind","snapshot","migrated","migrate_skipped","migrate_notes","cards_migrated",
     "skeleton_created","skeleton_replaced","skeleton_ask","note","by"}。鎖被占丟 backup.Refused，什麼都沒動。
     已裝的版本不比 update_check 記的驗不過那一版舊時，那筆清掉（裁定 13：例如她在外面換上了那一版）。"""
     plugin = plugin_version()
-    moved_snapshot = _relocate(vault, turn_id)  # 每台一個夾（#110）：先把舊位置搬進這台的夾，升級紀錄才讀得到
+    moved_snapshot = _relocate(vault, turn_id, skip_unreadable)  # 每台一個夾（#110）：先把舊位置搬進這台的夾，升級紀錄才讀得到
     _clear_verify_failed(vault, plugin)
     hist = load_history(vault)
     if hist is None or hist["current"] == plugin:
@@ -1122,13 +1146,13 @@ def finish(vault, turn_id):
                   "skeleton_ask": [], "left_in_output": []}
         snapshot = _pending_snapshot(vault, hist, plugin) or moved_snapshot
         by = "customer" if _pending_snapshot(vault, hist, plugin) else "outside"
+        if k in ("minor", "major") and snapshot and snapshot != moved_snapshot and not _whole(vault, snapshot):
+            # 舊版拍的可能漏檔：重拍，不拿來退版。先記回 pending：轉到一半失敗再跑時要沿用這份，不能再拍轉到一半的庫
+            snapshot = moved_snapshot or _take_snapshot(vault, skip_unreadable, finishing=True).name
+            hist["pending"]["snapshot"] = snapshot
+            write_history(vault, hist)
         if k in ("minor", "major") and snapshot is None:
-            _room_for_snapshot(vault)
-            try:
-                snapshot = backup.snapshot(vault, "upgrade").name
-            except (OSError, ValueError) as e:
-                why = (backup.oserror_sentence(e) if isinstance(e, OSError) else None) or type(e).__name__
-                raise backup.Refused(UPDATE_FAILED.format(why=f"快照沒拍成：{why}")) from None
+            snapshot = _take_snapshot(vault, skip_unreadable, finishing=True).name
         if k == "patch":
             snapshot = None
             chk = env.update_check(vault) or {}
@@ -1137,7 +1161,7 @@ def finish(vault, turn_id):
         if k != "downgrade":
             mig = migrate.apply(vault, turn_id)  # 先於 kb init：init 自己也會升設定檔 schema，但不備進回合（驗收 8 要退得回）
             had = {rel for rel in skeleton.files() if (machine.at(vault, rel)).exists()}
-            _run_init(vault, turn_id)
+            stopped = _run_init(vault, turn_id)
             _relink(vault, turn_id)
             sk = skeleton.reconcile(vault, turn_id, from_version=cur)
             old_area = _old_area(vault, cur)  # init 之後：系統/ 已在
@@ -1145,7 +1169,7 @@ def finish(vault, turn_id):
                              | set(sk["created"]))  # 缺的骨架檔多半是 init 補的，reconcile 看到時已經在了
             result.update(migrated=mig["migrated"], migrate_skipped=mig["skipped"], cards_migrated=mig["cards"],
                           left_in_output=mig.get("left_in_output") or [],
-                          migrate_notes=(mig.get("notes") or []) + old_area,
+                          migrate_notes=(mig.get("notes") or []) + stopped + old_area,
                           skeleton_created=created, skeleton_replaced=sk["replaced"], skeleton_ask=sk["ask"])
         result["snapshot"] = snapshot if k != "patch" else None
         if os.environ.get(FINISH_BY_ENV) == "others":

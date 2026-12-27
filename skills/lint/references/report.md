@@ -31,6 +31,7 @@
   `kb upgrade skeleton <檔> --replace`（她那份備進回合，說「退回」就回來），再 resolve。
 - `redo_by_profile:<卡型>:<日期>`：設定檔那類改過之後，之前做的卡。她說好跑 `do`（`kb cards redo --ids …`），
   再照 ingest 整理（交製卡助手背景做），跟她說在背景做，她說停就停、做好的留著（D-200）。
+- `excel_misread:<日期>`、`excel_misread:ask`：以前可能讀錯欄或數字的 Excel。帶日期的已標好重讀，照問句講影響，她說知道了就 resolve；`ask` 是份數多先問，她說好跑 `do`，再照 ingest 整理。
 - `promote:<種類>:<卡型>`：同一種裁示說了很多次，提議升格。見第四節。
 - `pending_handedit`：她手改了待處理、日程或裁示。見第五節。
 - 做完一件跑那件的 resolve；她說不用管跑 dismiss（條件沒變下週不會再開，變了才會）；她說先不要跑 `kb asks set-aside <key>`（逾期的先放著就不再拿出來，除非她問）。條件消失的（推測確認了、捷徑拿掉了）下次健檢自己關。

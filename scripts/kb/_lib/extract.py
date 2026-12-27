@@ -5,7 +5,7 @@ _shared_strings、_cell_value、_number（搬過來，content_fp import 這裡�
 不 errors="replace"（I-003、I-004）。
 - docx：word/document.xml 文件順序，段落一段一行、空段跳過；w:tbl 每列一行、格用 | 接；標題樣式（Heading／標題 開頭）前面加 #。
 - xlsx：每個工作表一段 ## 工作表「名」（workbook 順序，名稱經 rels 對檔），每列一行「第 N 列：」開頭（實作疑義裁定 1）、格用 | 接、
-  空列跳過；公式格沒快取值印 =<公式>（無快取值）（I-012）；超過 max_chars 停、最後一行標只抽到哪。
+  照格子的位置放（一律從 A 欄補空欄，連續空 GAP_FOLD 欄以上收成「（空 N 欄）」）、數字留 15 位有效數字（D-613，跟指紋用的 _number 分開）；空列跳過；公式格沒快取值印 =<公式>（無快取值）（I-012）；超過 max_chars 停、最後一行標只抽到哪。
 - pptx：每張投影片一段 ## 投影片 N（presentation 順序），備忘稿只取 body 佔位框，以（備忘稿）開頭接在後面。
 - pdf（測試後修正裁定 36，D-099 修訂）：選配套件 pypdfium2 逐頁抽文字層，每頁前面 <!-- 第 N 頁 -->；去空白後少於 min_chars 的頁
   算掃描頁，render_pages 轉成 PNG（PNG 用標準函式庫 zlib 自己寫，不裝 Pillow）。沒裝丟 Unreadable("還沒裝 PDF 元件（…）")。
@@ -15,6 +15,7 @@ _shared_strings、_cell_value、_number（搬過來，content_fp import 這裡�
   工具夾已經在 PYTHONPATH 上（自己就是子行程、或 office.render 的子行程）還 import 不到，就不再開子行程。
 """
 import json
+import math
 import os
 import posixpath
 import re
@@ -24,6 +25,7 @@ import sys
 import zipfile
 import zlib
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 from kb._lib.paths import long_path
@@ -70,6 +72,10 @@ _PAGE = re.compile(rb"/Type\s*/Page(?![s])")
 _SHEET = re.compile(r"^xl/worksheets/sheet(\d+)\.xml$")
 _SLIDE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
 _ROW_REF = re.compile(r"\d+")
+_CELL_REF = re.compile(r"([A-Za-z]{1,3})[0-9]+")
+_INTEGER = re.compile(r"-?[0-9]+")
+MAX_COLUMNS = 16384  # XFD
+GAP_FOLD = 100  # 連續空這麼多欄就收成一格（D-613 裁定 2）
 
 
 class Unreadable(Exception):
@@ -184,7 +190,18 @@ def _joined(node, tag):
     return "".join(t.text or "" for t in node.iter(tag))
 
 
-def _cell_value(c, strings):
+def _full_number(raw):
+    """給人讀的數字（D-613）：純整數原樣（16 位以上的單號不經過浮點），其他 15 位有效數字；nan、inf、轉不了的留原文。"""
+    if _INTEGER.fullmatch(raw):
+        return raw
+    try:
+        value = float(raw)
+    except ValueError:
+        return raw
+    return format(value, ".15g") if math.isfinite(value) else raw
+
+
+def _cell_value(c, strings, number=_number):
     kind = c.get("t")
     v = c.find(S + "v")
     raw = v.text if v is not None and v.text is not None else None
@@ -200,7 +217,7 @@ def _cell_value(c, strings):
             return raw
     if kind in ("str", "b", "e", "d"):
         return raw
-    return _number(raw)
+    return number(raw)
 
 
 def _shared_strings(z, should_stop):
@@ -355,6 +372,15 @@ def _row_number(elem, last):
     return int(r) if r and r.isdigit() else last + 1
 
 
+def _column(ref):
+    """格子位置（C3）→ 第幾欄（3）；沒有、看不懂、超過 XFD 回 0。"""
+    m = _CELL_REF.fullmatch(ref or "")
+    n = 0
+    for ch in m.group(1).upper() if m else "":
+        n = n * 26 + ord(ch) - 64
+    return n if n <= MAX_COLUMNS else 0
+
+
 def xlsx_text(path, max_chars=None, max_bytes=None):
     def work(z):
         sheets = _sheets(z)
@@ -366,32 +392,91 @@ def xlsx_text(path, max_chars=None, max_bytes=None):
             if i:
                 out.append("")
             out.append(f"## 工作表「{name}」")
-            row_no, last, cells = 0, 0, []
+            row_no, last = 0, 0
+            cells, width, filled = [], 0, False  # 這一列要印的格、接起來幾個字、有沒有真的內容（補的空欄不算）
+            col = shown = 0  # 讀到第幾欄、印到第幾欄
             for event, elem in _events(z, member):
-                if event != "end":
+                if event == "start":
+                    if elem.tag == S + "row":
+                        row_no = _row_number(elem, row_no)
                     continue
                 if elem.tag == S + "c":
-                    value = _cell_value(elem, strings)
+                    at = _column(elem.get("r"))
+                    col = at if at > col else col + 1  # 重複、往回跳、看不懂的位置當成沒有，接在前一格的下一欄
+                    value = _cell_value(elem, strings, _full_number)
                     if value is None:
                         f = elem.find(S + "f")
                         if f is not None and f.text:
                             value = f"={f.text}（無快取值）"
-                    cells.append(value if value is not None else "")
                     elem.clear()
+                    if value is None:
+                        continue
+                    gap = col - shown - 1
+                    new = ([""] * gap if gap < GAP_FOLD else [f"（空 {gap} 欄）"]) + [value]
+                    width += sum(map(len, new)) + 3 * (len(new) if cells else len(new) - 1)
+                    cells += new
+                    shown = col
+                    filled = filled or bool(value.strip())
+                    if filled and max_chars is not None and size + len(f"第 {row_no} 列：") + width > max_chars:
+                        where = f"第 {last} 列" if last else f"第 {row_no} 列之前"  # 第一列就停不印第 0 列（裁定 30）
+                        out.append(f"（只抽到工作表「{name}」{where}）")
+                        return "\n".join(out)
                 elif elem.tag == S + "row":
-                    row_no = _row_number(elem, row_no)
-                    if any(c.strip() for c in cells):
-                        line = f"第 {row_no} 列：" + " | ".join(cells)
-                        if max_chars is not None and size + len(line) > max_chars:
-                            where = f"第 {last} 列" if last else f"第 {row_no} 列之前"  # 第一列就停不印第 0 列（裁定 30）
-                            out.append(f"（只抽到工作表「{name}」{where}）")
-                            return "\n".join(out)
-                        out.append(line)
-                        size += len(line) + 1
+                    if filled:
+                        out.append(f"第 {row_no} 列：" + " | ".join(cells))
+                        size += len(out[-1]) + 1
                         last = row_no
-                    cells = []
+                    cells, width, filled, col, shown = [], 0, False, 0, 0
                     elem.clear()
         return "\n".join(out)
+    return _open(path, None, work, max_bytes)
+
+
+def _lost_digits(c):
+    """存成數字、0.67.3 以前的寫法（_number）會丟位數、又值得重看的格（D-613 裁定 6）：100 億以上（帳號、條碼、單號），
+    或小數 4 位內（上億又帶角分的金額）；公式算出來的長尾小數不算。"""
+    v = c.find(S + "v")
+    if c.get("t") not in (None, "n") or v is None or v.text is None:
+        return False
+    try:
+        x = float(v.text)
+    except ValueError:
+        return False
+    full = format(x, ".15g")
+    if not math.isfinite(x) or float(_number(v.text)) == float(full):
+        return False
+    return abs(x) >= 1e10 or ("e" not in full and len(full.partition(".")[2]) <= 4)
+
+
+def xlsx_misread(path, max_bytes=None, should_stop=None):
+    """這份 Excel 用 0.67.3 以前的抽字會不會讀錯（D-613）：有長數字丟位數，或某一列的格「實際欄 − 出現順序」跟同一張表大多數的格
+    不同（整張從 B 欄開始的不算，欄跟表頭還是對齊的）。should_stop 回真丟 _Stopped。"""
+    def work(z):
+        budget = _Budget(should_stop, max_bytes)
+        for _name, member in _sheets(z):
+            cells, rows = Counter(), set()  # 每個差有幾格；每列出現的差的組合
+            order, shifts = 0, set()
+            for event, elem in _events(z, member, budget):
+                if event != "end":
+                    continue
+                if elem.tag == S + "c":
+                    order += 1
+                    if _lost_digits(elem):
+                        return True
+                    at = _column(elem.get("r"))
+                    f = elem.find(S + "f")
+                    if at and (_cell_value(elem, ()) is not None or (f is not None and f.text)):
+                        shifts.add(at - order)
+                        cells[at - order] += 1
+                    elem.clear()
+                elif elem.tag == S + "row":
+                    if shifts:
+                        rows.add(frozenset(shifts))
+                    order, shifts = 0, set()
+                    elem.clear()
+            if cells and rows != {frozenset([cells.most_common(1)[0][0]])}:
+                return True
+        return False
     return _open(path, None, work, max_bytes)
 
 

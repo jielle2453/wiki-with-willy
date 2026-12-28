@@ -2,8 +2,9 @@
 
 一筆一份內容：id（f- 加 8 碼 hex；舊的 out- 不改）、origin（client_file｜intake｜ai_output）、
 locations（[{uri, size, mtime}]，uri 是 file://<來源別名>/<相對路徑>，正斜線、原始大小寫；同指紋多位置一筆，第一個是主位置）、
-fingerprints（[{sha256, text_sha256?, time, turn}]，最後一筆是現行；text_sha256 只有 OOXML 算得出來才有，D-096）、
-read（ok｜placeholder｜credential｜too_large｜error）、status（active｜missing｜excluded｜turn_reverted｜deleted｜superseded）、
+fingerprints（[{sha256, text_sha256?, time, turn}]，最後一筆是現行；text_sha256 只有 OOXML 算得出來才有，D-096；
+純文字檔只差換行時也有：放這份內容第一次的 sha256，D-631）、
+read（ok｜placeholder｜credential｜too_large｜error｜elsewhere：別台登記、這台從沒看過，只記本機，D-631）、status（active｜missing｜excluded｜turn_reverted｜deleted｜superseded）、
 first_seen、created_turn、missing_since。選填欄 skip_kind、agenda_fp、redo、redo_why 由各自的 set_ 寫，scan／apply／reconcile 原樣保留；
 收件匣（issue #10）的選填欄 intake（kb intake 收的才有：received、from、name、original_name、pasted、copy）由 register_intake 寫，同樣保留；
 produce 第 4 點的三個選填欄同樣保留：kind（只有 "link"：Claude artifact，位置是網址，不算指紋、不走訪、不算不見）、
@@ -60,6 +61,7 @@ SF_DATALESS = 0x40000000  # Mac st_flags：內容只在雲端
 LIVE = ("active", "turn_reverted")  # 位置索引收這兩種；turn_reverted 的成品檔還在 AI 產出
 DORMANT = ("missing", "excluded")  # 位置全沒了：保留最後的位置清單
 READ_PROBLEMS = ("placeholder", "credential", "too_large", "error")
+ELSEWHERE = "elsewhere"  # 別台登記、這台從沒看過的檔（B-932）：不算不見
 EXAMPLES_MAX = 3
 HASH_CHUNK = 1 << 20  # 算位元組指紋一次讀 1 MB，每塊之間可以喊停
 
@@ -247,6 +249,27 @@ def _set_read(entry, read, error=None):
         entry["error"] = error or ""
     else:
         entry.pop("error", None)
+
+
+def has_local(loc):
+    """這台看過這個位置嗎：大小與時間只記在本機（streams._split），別台登記、這台沒有過的位置沒有這兩欄（B-932）。"""
+    return loc.get("size") is not None
+
+
+def never_here(entry):
+    """整筆的檔這台都沒看過（link 的網址不算）。"""
+    locs = [loc for loc in entry.get("locations") or [] if is_file_uri(loc.get("uri", ""))]
+    return bool(locs) and not any(has_local(loc) for loc in locs)
+
+
+def same_content(entry, front):
+    """卡上記的那份內容就是清冊現行的那份：指紋一樣，或內容指紋一樣（OOXML 另存、純文字只差換行，D-096、D-631）。"""
+    fps = entry.get("fingerprints") or [{}]
+    text, mine = fps[-1].get("text_sha256"), front.get("指紋")
+    if not text:
+        return False
+    return text in (front.get("內容指紋"), mine) or any(
+        fp.get("sha256") == mine and fp.get("text_sha256") == text for fp in fps)
 
 
 # ---------- AI 產出成品登記（D-076） ----------
@@ -950,10 +973,38 @@ def scan(vault, sources, *, quick=False, only_roots=None, now=None, seconds=None
             return None
         return digest  # 算到一半時間到是 None：放棄這個檔，這次 incomplete
 
+    def digest_once(rec):
+        if "digest" not in rec:
+            rec["digest"] = digest_of(rec)
+        return rec["digest"]
+
     def text_of(rec):
         if cloud(rec) or out_of_time():
             return None
         return content_fp.text_fingerprint(rec["path"], should_stop=stopper)
+
+    def newlines_of(rec):
+        """純文字檔兩種換行的指紋（B-937）；同一份只算一次，不是純文字、讀不了回空的。"""
+        if "newlines" not in rec:
+            rec["newlines"] = None if cloud(rec) or out_of_time() else content_fp.newline_shas(rec["path"], should_stop=stopper)
+        return rec["newlines"] or ()
+
+    def adopt(fp, digest):
+        """內容沒變、只差換行：現行那筆換成這次的位元組指紋，原本的留作內容指紋（舊卡靠它對上）。"""
+        fp.setdefault("text_sha256", fp["sha256"])
+        fp["sha256"] = digest
+
+    def heal(fps, rec):
+        """舊版把只差換行的記成一筆新指紋：往前找同一份內容，補上內容指紋。都不是就記自己的，下次不再讀。"""
+        shas = newlines_of(rec)
+        if not shas:
+            return
+        same = [fp for fp in fps[:-1] if fp.get("sha256") in shas or fp.get("text_sha256") in shas]
+        if fps[-1].get("sha256") not in shas:
+            same = []  # 換行混用，或檔剛好又變了
+        text = (same[0].get("text_sha256") or same[0]["sha256"]) if same else fps[-1].get("sha256")
+        for fp in same + [fps[-1]]:
+            fp["text_sha256"] = text
 
     def fingerprint(digest, text):
         fp = {"sha256": digest}
@@ -965,17 +1016,16 @@ def scan(vault, sources, *, quick=False, only_roots=None, now=None, seconds=None
     live = {}
     for e in entries:
         if e.get("status") in LIVE:
-            for i, loc in enumerate(e.get("locations") or []):
-                live.setdefault(uri_key(loc.get("uri", "")), e)
+            for loc in e.get("locations") or []:
+                live.setdefault(uri_key(loc.get("uri", "")), []).append(e)  # 兩台各登記一次的同一份會有兩筆（B-935）
 
     # 2. 已知位置
     seen, unknown, changed = set(), [], {}
-    for rec in found:
-        e = live.get(rec["key"])
-        if e is None:
-            unknown.append(rec)
-            continue
-        seen.add(rec["key"])
+
+    def known(e, rec, newest):
+        """已知位置的一筆對一次；回 "modified"、"unchanged"，讀不了回 None。
+        newest：同路徑的幾筆記的內容不一樣時（舊版只更新其中一筆，B-935）最後更新的那筆指紋；檔就是那份才讓這筆跟上，
+        不是（這台的檔還沒同步到）就不動，免得把別台的新指紋蓋回舊的。"""
         idx = next(i for i, loc in enumerate(e["locations"]) if uri_key(loc.get("uri", "")) == rec["key"])
         old = e["locations"][idx]
         if rec["read"] == "credential" and e.get("id") in readable:
@@ -984,11 +1034,7 @@ def scan(vault, sources, *, quick=False, only_roots=None, now=None, seconds=None
         e["locations"][idx] = rec["loc"]  # 只改大小寫的改名：鍵相同算不動，存新大小寫（審閱裁定 12）
         if rec["read"] != "ok":
             _set_read(e, rec["read"])
-            if same:
-                report["unchanged"] += 1
-            else:
-                report["modified"].append(rec["uri"])
-            continue
+            return "unchanged" if same else "modified"
         fps = e.setdefault("fingerprints", [])
         if same:
             _set_read(e, "ok")
@@ -998,31 +1044,49 @@ def scan(vault, sources, *, quick=False, only_roots=None, now=None, seconds=None
                     fps.append(fingerprint(digest, text_of(rec)))
                 elif rec["read"] == "placeholder":
                     _set_read(e, "placeholder")
-            report["unchanged"] += 1
-            continue
-        digest = digest_of(rec)
+            elif len(fps) > 1 and not quick and not fps[-1].get("text_sha256"):
+                heal(fps, rec)
+            behind = newest and fps and fps[-1].get("sha256") != newest.get("sha256")
+            if not behind or digest_once(rec) != newest.get("sha256"):
+                return "unchanged"
+        digest = digest_once(rec)
         if rec["read"] == "error":
             _set_read(e, "error", rec["error"])
-            continue
+            return None
         if rec["read"] == "placeholder":  # 算之前一刻變成只在雲端：不讀，當修改
             _set_read(e, "placeholder")
-            report["modified"].append(rec["uri"])
-            continue
+            return "modified"
         _set_read(e, "ok")
         if digest is None:  # 讀取預算用完：變了就當修改
-            report["modified"].append(rec["uri"])
-            continue
+            return "modified"
         last = fps[-1] if fps else None
         if last and last.get("sha256") == digest:
-            report["unchanged"] += 1  # 假變動：只更新位置大小時間
-            continue
-        text = text_of(rec)
+            return "unchanged"  # 假變動：只更新位置大小時間
+        if "text" not in rec:
+            rec["text"] = text_of(rec)
+        text = rec["text"]
         if last and text and last.get("text_sha256") == text:
             last["sha256"] = digest  # OOXML 另存內容沒變（D-096）：現行那筆原地換新，不追加、不報
-            report["unchanged"] += 1
-            continue
+            return "unchanged"
+        if last and not text and {last.get("sha256"), last.get("text_sha256")} & set(newlines_of(rec)):
+            adopt(last, digest)  # 純文字只差換行（B-937）
+            return "unchanged"
         changed.setdefault(id(e), (e, []))[1].append((rec, digest, text))
-        report["modified"].append(rec["uri"])
+        return "modified"
+
+    for rec in found:
+        if rec["key"] not in live:
+            unknown.append(rec)
+            continue
+        seen.add(rec["key"])
+        rows = live[rec["key"]]
+        lasts = [e["fingerprints"][-1] for e in rows if e.get("fingerprints")] if len(rows) > 1 and not quick else []
+        newest = max(lasts, key=lambda fp: str(fp.get("time") or ""), default=None)
+        got = [known(e, rec, newest) for e in rows]
+        if "modified" in got:
+            report["modified"].append(rec["uri"])
+        elif "unchanged" in got:
+            report["unchanged"] += 1
 
     # 2b. 內容真的變了：這筆看到的位置全改成同一份 → 追加指紋；只改了其中幾處 → 改了的拆成新條目（審閱裁定 27）
     taken = {e.get("id") for e in entries}
@@ -1047,13 +1111,14 @@ def scan(vault, sources, *, quick=False, only_roots=None, now=None, seconds=None
             entries.append(split)
 
     # 3. 未知位置：搬動、恢復、重複、新增
-    unseen = set()
+    #    這台從沒看過的位置（檔在別台，B-932）另放 away：不算不見，也不當成搬動的來源，免得把別台還在的檔換掉
+    unseen, away = set(), set()
     for e in entries:
         if e.get("status") == "active":
             for loc in e["locations"]:
                 k = uri_key(loc.get("uri", ""))
                 if k not in seen and checked(k):
-                    unseen.add(k)
+                    (unseen if has_local(loc) else away).add(k)
     by_fp, dormant, sizes = {}, {}, set()
     for e in entries:
         status = e.get("status")
@@ -1075,6 +1140,25 @@ def scan(vault, sources, *, quick=False, only_roots=None, now=None, seconds=None
             report["moved"].append([old_uri, rec["uri"]])
         else:
             report["restored"].append(rec["uri"])
+        return old_uri, old_status
+
+    def twins_follow(target, old_uri, rec, status):
+        """同一路徑的另一筆（B-935）跟著搬，不然會留在舊位置被當成不見。"""
+        for e in entries:
+            if e is target or e.get("status") != status:
+                continue
+            for i, loc in enumerate(e.get("locations") or []):
+                if uri_key(loc.get("uri", "")) == uri_key(old_uri):
+                    e["locations"][i] = dict(rec["loc"])
+                    e["status"], e["missing_since"] = "active", None
+                    _set_read(e, rec["read"], rec["error"])
+                    break
+
+    maybe_moved = bool(unseen or dormant)
+
+    def movable(e):
+        return e.get("status") == "missing" or (
+            e.get("status") == "active" and any(uri_key(loc["uri"]) in unseen for loc in e["locations"]))
 
     for rec in unknown:
         digest = text = None
@@ -1092,6 +1176,11 @@ def scan(vault, sources, *, quick=False, only_roots=None, now=None, seconds=None
         target = None
         if digest:
             cands = by_fp.get(digest, [])
+            if not cands and maybe_moved:  # 搬動時換行也變了（B-937）
+                cands = [e for s in newlines_of(rec) for e in by_fp.get(s, []) if movable(e)]
+                for e in cands:
+                    adopt(e["fingerprints"][-1], digest)
+                by_fp.setdefault(digest, []).extend(cands)
             target = next((e for e in cands if e.get("status") == "active"
                            and any(uri_key(l["uri"]) in unseen for l in e["locations"])), None)
             if target is not None:
@@ -1100,10 +1189,12 @@ def scan(vault, sources, *, quick=False, only_roots=None, now=None, seconds=None
                 unseen.discard(uri_key(old_uri))
                 target["locations"][idx] = rec["loc"]
                 report["moved"].append([old_uri, rec["uri"]])
+                twins_follow(target, old_uri, rec, "active")
             else:
                 target = next((e for s in ("missing", "excluded") for e in cands if e.get("status") == s), None)
                 if target is not None:
-                    reactivate(target, rec)
+                    old_uri, old_status = reactivate(target, rec)
+                    twins_follow(target, old_uri, rec, old_status)
                 else:
                     target = next((e for e in cands if e.get("status") in LIVE), None)
                     if target is not None:
@@ -1111,7 +1202,8 @@ def scan(vault, sources, *, quick=False, only_roots=None, now=None, seconds=None
                         report["duplicates"].append([rec["uri"], target["id"]])
         elif rec["key"] in dormant and _same_loc(dormant[rec["key"]], rec):
             target = dormant[rec["key"]][0]  # 沒指紋（憑證、占位、太大）的休眠條目：同位置、同大小時間再出現就恢復（審閱裁定 21）
-            reactivate(target, rec)
+            old_uri, old_status = reactivate(target, rec)
+            twins_follow(target, old_uri, rec, old_status)
         if target is not None:
             if target.get("status") == "active":
                 _set_read(target, rec["read"], rec["error"])
@@ -1142,14 +1234,24 @@ def scan(vault, sources, *, quick=False, only_roots=None, now=None, seconds=None
     for e in entries:
         if e.get("status") != "active" or report["incomplete"]:
             continue
-        lost = [loc for loc in e["locations"] if uri_key(loc.get("uri", "")) in unseen]
+        lost = [loc for loc in e["locations"] if has_local(loc) and uri_key(loc.get("uri", "")) in unseen]
         if not lost:
+            if e["locations"] and all(uri_key(loc.get("uri", "")) in away for loc in e["locations"]):
+                _set_read(e, ELSEWHERE)
             continue
         if len(lost) == len(e["locations"]):
             e["status"], e["missing_since"] = "missing", now
-            report["missing"].append(e["locations"][0]["uri"])
+            if e["locations"][0]["uri"] not in report["missing"]:
+                report["missing"].append(e["locations"][0]["uri"])
         else:
-            e["locations"] = [loc for loc in e["locations"] if uri_key(loc.get("uri", "")) not in unseen]
+            e["locations"] = [loc for loc in e["locations"] if loc not in lost]
+            if never_here(e):
+                _set_read(e, ELSEWHERE)
+    for e in entries:  # 舊版已經把這種檔在這台記成不見：改回來（B-932）
+        if (id(e) in was_missing and e.get("status") == "missing" and not report["incomplete"] and never_here(e)
+                and all(checked(uri_key(loc.get("uri", ""))) for loc in e["locations"])):
+            e["status"], e["missing_since"] = "active", None
+            _set_read(e, ELSEWHERE)
     for e in entries:
         if id(e) in was_missing and e.get("status") == "missing" and e["locations"]:
             if split_uri(uri_key(e["locations"][0]["uri"]))[0] in walked:

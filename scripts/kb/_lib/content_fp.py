@@ -20,13 +20,39 @@ from pathlib import Path
 
 from kb._lib.extract import (  # noqa: F401  抽字的共用部分住 extract（ingest 製卡第 1 點），這裡的指紋不變
     A, CHECK_EVERY, EXCEL_EXTS, S, SLIDE_EXTS, W, WORD_EXTS, _Budget, _cell_value, _events, _joined, _number, _numbered,
-    _paragraphs, _shared_strings, _Stopped,
+    _paragraphs, _shared_strings, _Stopped, TEXT_EXTS,
 )
 from kb._lib import config
 from kb._lib.paths import long_path
 
 _SHEET = re.compile(r"^xl/worksheets/sheet(\d+)\.xml$")
 _SLIDE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
+READ_CHUNK = 1 << 20
+
+
+def newline_shas(path, should_stop=None):
+    """純文字檔只差換行時會有的兩個位元組指紋：{全部 \\n 的 sha256, 全部 \\r\\n 的 sha256}（B-937）。
+    不是純文字檔、讀不了、should_stop 喊停回 None。UTF-16 的換行不是這兩種位元組，照舊當改過。"""
+    if Path(str(path)).suffix.lower() not in TEXT_EXTS:
+        return None
+    lf, crlf, held = hashlib.sha256(), hashlib.sha256(), b""
+
+    def feed(data):
+        data = data.replace(b"\r\n", b"\n")
+        lf.update(data)
+        crlf.update(data.replace(b"\n", b"\r\n"))
+    try:
+        with open(long_path(path), "rb") as f:
+            while chunk := f.read(READ_CHUNK):
+                if should_stop is not None and should_stop():
+                    return None
+                chunk = held + chunk
+                held = b"\r" if chunk.endswith(b"\r") else b""  # \r\n 可能切在兩塊中間
+                feed(chunk[:-1] if held else chunk)
+    except OSError:
+        return None
+    feed(held)
+    return {lf.hexdigest(), crlf.hexdigest()}
 
 
 def text_fingerprint(path, should_stop=None, max_bytes=None, max_chars=None):

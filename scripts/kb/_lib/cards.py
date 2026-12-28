@@ -42,7 +42,7 @@ READ_VALUES = ("完整", "部分")
 TEMPLATE_VERSION = "3"
 OK_VERSIONS = ("2", "3")  # 第二版的卡照舊有效：只少「提到」一欄，全部算主要，不重做（放寬丙 7，設計自定）
 OLD_TEMPLATE_VERSION = "1"  # 第一版的卡只補掛載（D-116），不算檔頭有問題
-SKIPPED_READS = ("credential", "placeholder", "too_large", "error")  # error 也列份數（裁定 29）
+SKIPPED_READS = ("credential", "placeholder", "too_large", "error", "elsewhere")  # error 也列份數（裁定 29）
 REDO_REASON = "客戶說卡讀錯了"
 MISREAD = "D-613"  # 清冊 redo_why 的開頭：0.67.3 以前抽字錯欄、長數字失真；以後再修抽字要用別的編號，不然這批會被當成重做過
 MISREAD_REASON = "程式以前讀錯"
@@ -496,6 +496,7 @@ def problems(vault, rel, front, entries_by_id, sources=None, ent_data=False, pro
     範本第一版（沒有 實體、待補型別 兩欄）只錯在版本 → 代號 v1（todo 收進 unlinked，D-116）；
     第二版多驗 實體 每個名稱要是登記的名稱（entity）、待補型別 不能是型別表已有的（missing_type，todo 收進 unlinked）。
     ent_data 是 entities.load 的結果、prof 是設定檔（都沒給自己讀）。"""
+    from kb._lib import inventory
     from kb._lib import sources as sources_lib
     for key in KEYS:
         if key not in OPTIONAL and key not in front and not (key in V2_KEYS and _is_v1(front)):
@@ -517,9 +518,7 @@ def problems(vault, rel, front, entries_by_id, sources=None, ent_data=False, pro
         sources = sources_lib.load(vault)
     max_chars = config.get(vault, "card_title_max_chars")
     out = []
-    fp = (entry.get("fingerprints") or [{}])[-1]
-    text_fp = front.get("內容指紋")
-    if front["指紋"] != current_fp(entry) and not (text_fp and text_fp == fp.get("text_sha256")):
+    if front["指紋"] != current_fp(entry) and not inventory.same_content(entry, front):
         out.append(("fingerprint", "指紋不是現行的，重跑 kb cards todo 拿新檔頭"))
     want = ORIGIN_TEXT.get(entry.get("origin"), entry.get("origin"))
     if front["出處"] != want:
@@ -963,7 +962,8 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
         if light:
             return {"id": entry["id"]}
         link = entry.get("kind") == "link"
-        path = None if link else inventory.path_of(vault, sources, entry["locations"][0]["uri"])
+        here = next((loc for loc in entry["locations"] if inventory.has_local(loc)), entry["locations"][0])  # 第一個位置可能只在別台（B-932）
+        path = None if link else inventory.path_of(vault, sources, here["uri"])
         extra = {"url": entry["locations"][0]["uri"]} if link else {}  # link 條目沒有檔可轉，內容照網址讀
         return dict({"id": entry["id"], "uri": entry["locations"][0]["uri"], "path": str(path) if path else None,
                      "origin": entry.get("origin"),
@@ -1022,6 +1022,8 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
             out["broken"].append(broken_item(entry, keep, codes[0][1]))
         elif "dir" in names or keep["front"].get("原檔") != _uris(entry):  # 放錯或原檔搬了：照新規則算位置（D-608）
             out["moved"].append({"id": cid, "from": keep["path"], "to": _move_to(entry, keep["path"])})
+        elif entry.get("read") == inventory.ELSEWHERE and ("fingerprint" in names or redo):
+            continue  # 原檔在別台、這台讀不到：留給有檔的那台重做（B-932）
         elif entry.get("archived") and ("fingerprint" in names or redo):
             continue  # 封存的：不重做、不算份數（放寬丙 12，D-332）
         elif "fingerprint" in names and not redo and entry.get("card_mode") == "pointer":  # 指路卡：不重做，交 AI 看差別（放寬丙 11）
@@ -1042,6 +1044,17 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
         elif "link" in names:  # 只有開原檔對不上（來源搬家、連結形式改了）：sync 重寫（裁定 19），卡留原夾（D-608）
             out["moved"].append({"id": cid, "from": keep["path"], "to": keep["path"].rpartition("/")[0]})
     check_time()
+
+    def handled(e):
+        return bool(e.get("id") in carded or e.get("id") in unreadable_skip or e.get("skip_kind") or e.get("archived"))
+
+    def can_read(e):
+        return e.get("read") == "ok" or (e.get("read") == "credential" and e.get("id") in readable)
+    owner = {}  # 同一個路徑兩筆有效編號（兩台各登記一次，B-935）只列一筆：已有卡或處理過的、讀得到的優先，再來是最早登記的
+    for e in sorted((e for e in entries if e.get("status") == "active"),
+                    key=lambda e: (not handled(e), not can_read(e), str(e.get("first_seen") or ""), str(e.get("id")))):
+        for loc in e.get("locations") or []:
+            owner.setdefault(inventory.uri_key(loc.get("uri", "")), e.get("id"))
     for entry in entries:
         status, eid = entry.get("status"), entry.get("id")
         if status == "missing" and entry.get("locations"):
@@ -1054,7 +1067,7 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
             continue
         if status != "active" or not entry.get("locations"):
             continue
-        ok = entry.get("read") == "ok" or (entry.get("read") == "credential" and eid in readable)
+        ok = can_read(entry)
         if entry.get("read") in SKIPPED_READS and not ok:
             out["skipped"][entry["read"]] += 1
             continue
@@ -1068,6 +1081,8 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
             continue
         if is_draft(entry["locations"][0].get("uri", "")):
             continue  # 草稿還在改，定稿才製卡（produce 第 5 點）
+        if any(owner.get(inventory.uri_key(loc.get("uri", ""))) != eid for loc in entry["locations"]):
+            continue  # 同一份檔由另一筆代表（B-935）
         if (ok and eid not in carded and eid not in unreadable_skip and not entry.get("archived")
                 and not not_for_card(vault, sources, entry)):
             out["new"].append(work_item(entry, None))
@@ -1241,9 +1256,7 @@ def card_state(vault, entry, card):
     if entry.get("redo") and inventory.card_sha(vault, card["path"]) == entry["redo"]:
         return "redo"
     front = card["front"]
-    fp = (entry.get("fingerprints") or [{}])[-1]
-    text_fp = front.get("內容指紋")
-    if front.get("指紋") != current_fp(entry) and not (text_fp and text_fp == fp.get("text_sha256")):
+    if front.get("指紋") != current_fp(entry) and not inventory.same_content(entry, front):
         return "changed"
     return None
 

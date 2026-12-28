@@ -35,7 +35,9 @@ from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
 SKIPPED_TEXT = (("credential", "檔名像密碼或金鑰"), ("placeholder", "只在雲端"), ("too_large", "太大"),
-                ("error", "讀不到"), ("skipped", "依設定不整理"))
+                ("error", "讀不到"), ("elsewhere", "檔在別台電腦"), ("skipped", "依設定不整理"))
+NOT_SEEN_HERE = "這台電腦沒有過這份檔，檔可能還在別台，不能拿掉卡"
+UNATTENDED_DROP = "現在沒有人在，不拿掉卡，留到有人在的時候再處理"
 PROFILE_MISSING = "客戶設定檔讀不到，卡型用預設"
 
 
@@ -305,12 +307,18 @@ def _drop(vault, fid, as_json, conversation):
     if ni:  # 裁定 4：拿掉卡也是整理台的事（人在 manage 明說刪原檔那條不走這裡）
         print(ni["say"])
         return 3
+    if batches.unattended():  # 刪卡會同步給每一台；偏好寫了「直接拿掉」也一樣擋（B-932）
+        print(UNATTENDED_DROP)
+        return 3
     sources = sources_lib.load(vault)
     entry = next((e for e in inventory.load(vault)["entries"] if e.get("id") == fid), None)
     if entry is None:
         print(f"清冊沒有 {fid}")
         return 3
     status = entry.get("status")
+    if status == "missing" and inventory.never_here(entry) or status == "active" and entry.get("read") == inventory.ELSEWHERE:
+        print(NOT_SEEN_HERE)
+        return 3
     if status == "active":
         path = inventory.path_of(vault, sources, entry["locations"][0]["uri"])
         print(f"原檔還在：{path}，不能拿掉卡")

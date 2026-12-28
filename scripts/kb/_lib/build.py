@@ -782,7 +782,7 @@ def env_items(cwd):
 # ---------- 盤點（facts） ----------
 
 PROBE_EXTS = (".pdf",) + extract.WORD_EXTS + extract.EXCEL_EXTS + extract.SLIDE_EXTS + extract.LEGACY_EXTS
-READ_TEXT = {"placeholder": "只在雲端", "credential": "檔名像密碼", "too_large": "太大", "error": "讀不到"}
+READ_TEXT = {"placeholder": "只在雲端", "credential": "檔名像密碼", "too_large": "太大", "error": "讀不到", "elsewhere": "檔在別台電腦"}
 
 
 def _why_unreadable(vault, srcs, entry, open_reasons):

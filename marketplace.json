@@ -6,11 +6,11 @@
   "plugins": [
     {
       "name": "wiki-with-willy",
-      "version": "0.67.5",
+      "version": "0.67.6",
       "source": {
         "source": "archive",
-        "url": "https://github.com/jielle2453/wiki-with-willy/releases/download/v0.67.5/wiki-with-willy-0.67.5.zip",
-        "sha256": "6144e6069a5b91964ad5e5cb9472ff7b352cdcd9c4885b12bdb04656f13c4167"
+        "url": "https://github.com/jielle2453/wiki-with-willy/releases/download/v0.67.6/wiki-with-willy-0.67.6.zip",
+        "sha256": "f130143ab0835c0b008d351f72f712107cb45a6901c2f310e982de7abb4a636c"
       }
     }
   ]

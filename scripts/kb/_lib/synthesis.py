@@ -23,7 +23,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from kb._lib import config, entities, profile
-from kb._lib.io import write_text_atomic
+from kb._lib.io import NotSaved, write_text_atomic
 
 TEMPLATE_VERSION = "2"  # D-523：紀事放最後
 OLD_VERSIONS = ("1",)  # 遷移前的舊版面照舊算有效（遷移見 migrate_layout）
@@ -829,7 +829,7 @@ def _hers_file_section(vault, rel, text, section):
     if span is None:
         return None
     now = text[span[0]:span[1]]
-    data = renders.load(vault)
+    data = renders.read(vault)
     key = _file_key(rel)
     want = data["files"].get(key)
     sha = renders.fingerprint(now)
@@ -881,7 +881,11 @@ def render_cache(vault, entity_names, turn_id):
         new = replace_front(text, {"檔案卡": card_lines(mounts.get(e["name"], [])),
                                    "相關實體": related(data, mounts, e)})
         section = file_section(all_mounts.get(e["name"], []), rel)
-        hers = _hers_file_section(vault, rel, new, section)
+        try:
+            hers = _hers_file_section(vault, rel, new, section)
+        except NotSaved as err:  # 不知道她改過沒有：這次不動那段（B-896）
+            ledger.log_error(vault, f"{rel} 的檔案清單這次不重寫：{err}", source="synthesis")
+            hers = section = None
         if hers is not None:  # 她手改了這段：先留她那份再重寫（D-223）；留不下來這次就不動這段
             try:
                 renders.keep(vault, rel, hers)

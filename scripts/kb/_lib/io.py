@@ -4,12 +4,15 @@ FileLock：建鎖檔實作的簡單檔案鎖，給同時寫同一份狀態檔的
 """
 import json
 import os
+import re
+import secrets
 import time
 from datetime import datetime
 from pathlib import Path
 
 REPLACE_RETRIES = 20
 REPLACE_WAIT = 0.1
+READ_TRIES = 10  # edit_json 讀不到、讀到半份時重讀幾次（每次隔 REPLACE_WAIT，合計約 1 秒）
 LOCK_TIMEOUT = 3  # hook timeout 10 秒，鎖等不到就要讓 before_write 回 backup_failed（第一輪 M1）
 STALE_LOCK_SECONDS = 30
 OWNER_CHECK_SECONDS = 0.5  # 等鎖時多久讀一次鎖檔看持有者還在不在（G 槽讀一次不便宜）
@@ -79,12 +82,23 @@ def read_json(path, default=None):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
-        return default
+        return default if v is None else _old_place(*v, default)
     except ValueError:
         got = _recover_for(path)
         if got is None:
             raise
         return got
+
+
+def _old_place(vault, kind, default):
+    """流水檔種類的狀態檔：沒流水檔、這台的夾也沒有、整個庫都還沒搬過時，讀舊位置那份（B-866）。只讀不搬；壞了照丟 ValueError。
+    不讀的話呼叫端以為是空的，整份寫回時 streams 會把舊的轉進流水檔、又當成她刪掉的。登記表除外：只有守門讀（sources.load）。"""
+    from kb._lib import machine, streams
+    old = Path(vault) / streams.legacy_rel(kind)
+    if kind == "sources" or not old.is_file() or not machine.never_relocated(vault):
+        return default
+    with open(old, encoding="utf-8") as f:
+        return json.load(f)
 
 
 BROKEN_REL = ".system/broken"
@@ -116,7 +130,7 @@ def _readable(raw):
 
 
 def _candidates(vault, rel):
-    """由新到舊找這個檔的備份：[(來源說明, 位元組)]（用到才讀）：回合備份 versions/*/files/<rel> → 快照 → 最近的 kb backup zip。"""
+    """由新到舊找這個檔的備份：[(來源說明, 位元組, 備份檔的修改時間)]（用到才讀）：回合備份 versions/*/files/<rel> → 快照 → 最近的 kb backup zip。"""
     import zipfile
     from kb._lib import backup, turn
     from kb._lib import machine
@@ -127,7 +141,7 @@ def _candidates(vault, rel):
             f = next((p for p in (turn.backup_file(d, k) for k in keys) if p.is_file()), None)  # 短代號的也認（D-607）
             if f is not None:
                 try:
-                    yield "回合備份", f.read_bytes()
+                    yield "回合備份", f.read_bytes(), f.stat().st_mtime
                 except OSError:
                     pass
     zips = [("快照", p) for p in backup.snapshots(vault)]
@@ -141,7 +155,7 @@ def _candidates(vault, rel):
                 names = set(zf.namelist())
                 k = next((k for k in keys if k in names), None)
                 if k is not None:
-                    yield label, zf.read(k)
+                    yield label, zf.read(k), z.stat().st_mtime
         except (OSError, KeyError, ValueError, zipfile.BadZipFile, RuntimeError):
             continue
 
@@ -205,7 +219,7 @@ def recover_json(vault, rel):
         target = machine.at(vault, rel)
         data = source = None
         try:
-            for label, raw in _candidates(vault, rel):
+            for label, raw, _at in _candidates(vault, rel):
                 if _readable(raw):
                     data, source = raw.decode("utf-8"), label
                     break
@@ -243,9 +257,105 @@ def _log(vault, rel, source, broken):
         pass
 
 
-def write_text_atomic(path, text):
+class NotSaved(OSError):
+    """狀態檔這次沒存成（讀不到、寫不進、等不到鎖）；檔沒動。"""
+
+
+NOT_SAVED = "這次沒存成（檔正被別的程式用著），等一下再試"
+
+
+def _load_file(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def settled(path, good, tries=None):
+    """讀到穩定的內容，回 (內容, 壞了嗎)；沒有檔是 (None, False)。被佔住、讀到別人寫到一半的先重讀；一直讀不到丟 OSError。"""
+    error = None
+    for i in range(tries or READ_TRIES):
+        if i:
+            time.sleep(REPLACE_WAIT)
+        try:
+            data = _load_file(path)
+            if good(data):
+                return data, False
+            error = None
+        except FileNotFoundError:
+            return None, False
+        except ValueError:
+            error = None
+        except OSError as e:
+            error = e
+    if error is not None:
+        raise error
+    return None, True
+
+
+def _from_backup(path, good):
+    """(最近一份形狀對的備份, 哪一天的)；沒有回 (None, None)。不寫檔：由拿著鎖的 edit_json 寫。"""
+    from kb._lib import machine
+    vault = machine.vault_of(path)
+    if vault is None:  # 整台電腦的檔沒有備份
+        return None, None
+    try:
+        for _label, raw, at in _candidates(vault, f".system/{path.name}"):
+            data = json.loads(raw.decode("utf-8")) if _readable(raw) else None
+            if data is not None and good(data):
+                return data, f"{datetime.fromtimestamp(at):%Y-%m-%d}"
+    except (OSError, ValueError):
+        pass
+    return None, None
+
+
+def edit_json(path, change, good, broken, lock=None, restore=None):
+    """狀態檔的「鎖裡讀、改、寫回」（B-896）：change(舊內容，沒有檔是 None) 回要寫的。回 (寫進去的, 壞掉那份的副本或 None, 換回哪天的備份或 None)。
+    讀不到就不寫、丟 NotSaved：當成空的寫回去，原本的會全沒了。good(內容) 看形狀對不對；重讀仍壞才把壞的那份抄到 broken()，
+    有備份換回備份（restore 給了就只留它回的）、沒有就從空的重建。lock：鎖哪個檔，沒給就是 path。"""
     path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(lock or path):
+            data, bad = settled(path, good)
+            kept = day = None
+            if bad:
+                kept = Path(broken())
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                kept.write_bytes(path.read_bytes())
+                data, day = _from_backup(path, good)
+                if data is not None and restore:
+                    data = restore(data)
+            new = change(data)
+            write_json_atomic(path, new)
+            return new, kept, day
+    except OSError as e:
+        raise NotSaved(f"{path.name} 沒寫成：{type(e).__name__}: {e}") from e
+
+
+_LEFT_TMP = re.compile(r"\.\d+\.[0-9a-f]{8}\.tmp$")
+
+
+def sweep_tmp(folder, deep=True, older=86400):
+    """刪掉 write_text_atomic 寫到一半當掉留下的暫存檔（名字每次不同，不會被下一次蓋掉）；放超過 older 秒的才算。回刪了幾個。"""
+    from kb._lib.inventory import _is_link  # junction：舊版 Python 的 os.walk 會跟出去
+    n = 0
+    for d, dirs, names in os.walk(str(folder)):
+        dirs[:] = [x for x in dirs if x != "versions" and not _is_link(os.path.join(d, x))] if deep else []
+        for name in names:
+            if _LEFT_TMP.search(name):
+                try:
+                    if time.time() - os.path.getmtime(os.path.join(d, name)) > older:
+                        os.remove(os.path.join(d, name))
+                        n += 1
+                except OSError:
+                    pass
+    return n
+
+
+def write_text_atomic(path, text):
+    from kb._lib.paths import long_path
+    path = Path(path)
+    # 每次各寫各的暫存檔：沒拿鎖的兩個程式同時寫同一個檔，不會搶到對方寫到一半的（B-896）；名字變長，套長路徑
+    tmp = long_path(path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"))
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)

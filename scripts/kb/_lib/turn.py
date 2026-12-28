@@ -17,12 +17,14 @@ import json
 import os
 import re
 import shutil
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from kb._lib import config, credentials, ledger, unlock
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
 from kb._lib import machine
+from kb._lib.paths import bare, reach
 
 TURNS_REL = Path(".system") / "turns"
 VERSIONS_REL = Path(".system") / "versions"
@@ -555,13 +557,14 @@ def touched(data):
 def _realcase(p):
     """存在的部分以 realpath 為準（磁碟上的大小寫、junction），不存在的尾段原樣接回。"""
     cur, tail = p, []
-    while not os.path.exists(cur):
+    while not os.path.exists(reach(cur)):  # 深的路徑不加前綴會當成不存在（D-620 審查 2）
         head, name = os.path.split(cur)
         if not name or head == cur:
             return p
         tail.insert(0, name)
         cur = head
-    return os.path.join(os.path.realpath(cur), *tail) if tail else os.path.realpath(cur)
+    real = bare(os.path.realpath(reach(cur)))
+    return os.path.join(real, *tail) if tail else real
 
 
 def rel_path(vault, target, cwd):
@@ -655,7 +658,7 @@ def _store_at(vdir, rel):
 
 def _is_file(p):
     try:
-        return os.path.isfile(p)
+        return os.path.isfile(reach(p))
     except (OSError, ValueError):
         return False
 
@@ -664,9 +667,9 @@ def backup_file(vdir, rel):
     """回合夾 vdir 裡 rel 那份舊版的實際位置（D-607）：舊位置有就用、沒有看短代號；兩邊都沒有回舊位置（呼叫端照舊 is_file 判斷）。"""
     plain = Path(vdir) / "files" / rel
     if _is_file(plain):
-        return plain
+        return reach(plain)
     keyed = Path(vdir) / "files" / KEY_DIR / backup_key(rel)
-    return keyed if _is_file(keyed) else plain
+    return reach(keyed if _is_file(keyed) else plain)
 
 
 def backup_file_of(vault, turn_id, rel):
@@ -677,17 +680,17 @@ def backup_file_of(vault, turn_id, rel):
 def backup_shown(vault, turn_id, rel):
     """給人看的備份位置（.system/versions/<回合>/files/…，短代號的照實寫 _k/<key>）。"""
     vdir = machine.at(vault, VERSIONS_REL) / turn_id
-    tail = backup_file(vdir, rel).relative_to(vdir / "files").as_posix()
+    tail = os.path.relpath(bare(backup_file(vdir, rel)), vdir / "files").replace("\\", "/")
     return f"{VERSIONS_REL.as_posix()}/{turn_id}/files/{tail}"
 
 
-def backup(vault, rel, turn_id, action=None, by=None, link_from=None):
+def backup(vault, rel, turn_id, action=None, by=None, link_from=None, existing=False):
     """寫入前把舊版複製到 versions/<turn_id>/files/<rel>，manifest 追加一行。同回合同路徑只做第一次；第二次以後只在
     writes.jsonl 記這次寫的時間（#20 裁定 4，manifest 不動）。
     action 預設存在 modify、不存在 create；呼叫端刪檔前傳 delete。
     by 只收 "program"：程式自己改的（綜合卡檔頭快取重渲染、改名、合併），寫進那行，大改動門檻不數（實體與綜合卡第 9 點）。
     查重、複製、記帳在同一把鎖裡（第一輪 M1／L3）；複製失敗或鎖逾時丟 OSError（TimeoutError 也是）。
-    link_from：見 _keep_old（D-529）。
+    link_from：見 _keep_old（D-529）；existing：見 backup_source。
     """
     if by not in (None, "program"):
         raise ValueError(f"backup 的 by 只收 program：{by!r}")
@@ -713,11 +716,14 @@ def backup(vault, rel, turn_id, action=None, by=None, link_from=None):
                 row["by"] = by
             _append_line(manifest, row)
             return
-        exists = target.is_file()
+        here = reach(target)  # 深的路徑不加前綴會當成檔不在、不留舊版，卡刪了就退不回來（D-614）
+        exists = here.is_file()
+        if existing and not exists:
+            raise FileNotFoundError(f"要先留舊版的檔看不到：{here}")
         action = action or ("modify" if exists else "create")
         row = {"path": rel, "action": action, "time": _now().strftime("%Y-%m-%dT%H:%M:%S")}
         if exists:
-            _keep_backup(vdir, rel, target, link_from, row)
+            _keep_backup(vdir, rel, here, link_from, row)
         if by:
             row["by"] = by
         _append_line(manifest, row)
@@ -753,13 +759,44 @@ def _keep_old(src, dst, link_from, row):
             row.pop("sha256", None)
             if os.path.lexists(dst):  # 連上了才失敗：先拆掉，免得下面的複製寫進版本檔本身
                 os.unlink(dst)
-    shutil.copy2(src, dst)
+    _copy(src, dst)
 
 
-def backup_source(vault, target, cwd, turn_id, sources=None, link_from=None):
+COPY_UNTIL = None  # before_shell 進行中是截止時間（time.monotonic）；平常不限
+
+
+class TooSlow(OSError):
+    """留舊版的時間用完了。"""
+
+
+def _copy(src, dst):
+    """複製舊版；有截止時間就分塊複製、每塊看一次，時間到了丟 TooSlow。先寫暫存檔、成功才換上，
+    失敗只刪暫存檔，不碰 dst 原有的。"""
+    if COPY_UNTIL is None:
+        shutil.copy2(src, dst)
+        return
+    part = os.path.join(os.path.dirname(dst), f".{os.urandom(6).hex()}.part")  # 亂數：不能撞到「報告.docx.part」自己的備份
+    try:
+        with open(src, "rb") as r, open(part, "wb") as w:
+            while True:
+                if time.monotonic() > COPY_UNTIL:
+                    raise TooSlow(f"留舊版超過時間：{src}")
+                block = r.read(4 * 1024 * 1024)
+                if not block:
+                    break
+                w.write(block)
+        shutil.copystat(src, part)
+        os.replace(part, dst)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(part)
+        raise
+
+
+def backup_source(vault, target, cwd, turn_id, sources=None, link_from=None, existing=False):
     """登記的來源（Z9，知識庫外）寫入前備份（放寬甲 D-306）：舊版複製到 versions/<回合>/files/_src/<別名>/<相對路徑>，
     manifest 那行多 uri（file://<別名>/<相對路徑>）；退回時 versions 照 uri 經 inventory.path_of 放回。同回合同路徑只做第一次。
-    link_from：見 _keep_old（D-529）。
+    link_from：見 _keep_old（D-529）。existing：呼叫端知道這份在，看不到就丟 FileNotFoundError，不記成新建（D-620）。
     target 不在任何登記的來源裡丟 ValueError；複製失敗丟 OSError。回 uri。"""
     from kb._lib import sources as sources_lib
     from kb._lib.paths import _text_forms, inside, normalize
@@ -784,9 +821,12 @@ def backup_source(vault, target, cwd, turn_id, sources=None, link_from=None):
         if any(e.get("path") == key for e in entries(vault, turn_id)):
             _note_write(vault, vdir, turn_id, key)
             return uri
-        src_file = Path(real)
+        src_file = reach(real)
         exists = src_file.is_file()
+        if existing and not exists:
+            raise FileNotFoundError(f"要先留舊版的檔看不到：{real}")
         row = {"path": key, "uri": uri, "action": "modify" if exists else "create", "time": _now().strftime("%Y-%m-%dT%H:%M:%S")}
+        row["long_ok"] = True  # 有沒有這份是走長路徑看的；沒有這個記號的舊列，長路徑的 create 不能信（B-898）
         if exists:
             _keep_backup(vdir, key, src_file, link_from, row)
         _append_line(manifest, row)
@@ -985,14 +1025,38 @@ def modified_synthesis_count(vault, turn_id):
     return len(data.get("ai_synthesis") or [])
 
 
-def before_write(vault, target, cwd, zone, session_id, turn_id=None):
+def before_shell(vault, files, session_id, turn_id=None, end=None):
+    """守門放行殼指令後、真的跑之前：會動到的既有檔 [(路徑, 區)] 逐檔照 before_write 留一份（D-620）。
+    end：截止時間（time.monotonic，跟守門的走訪共用）。回 (ok, code, reason)；時間不夠回 (False, "slow", "")，已經留的那幾份照留。"""
+    global COPY_UNTIL
+    from kb._lib import sources as sources_lib
+    if not files:
+        return True, "", ""
+    sources = sources_lib.load(vault)
+    turn_id = turn_id or current(vault, session_id)["turn"]
+    COPY_UNTIL = end
+    try:
+        for path, zone in files:
+            if end is not None and time.monotonic() > end:
+                return False, "slow", ""
+            got = before_write(vault, path, None, zone, session_id, turn_id, sources, existing=True)
+            if not got[0]:
+                return got
+    finally:
+        COPY_UNTIL = None
+    return True, "", ""
+
+
+def before_write(vault, target, cwd, zone, session_id, turn_id=None, sources=None, existing=False):
     """守門放行後、真的寫之前：記 ai_synthesis（只記張數、不擋，放寬丙 5）、回合備份。回 (ok, code, reason)。
     Z1 既有檔放行時把路徑記進回合檔的 ai_synthesis（去重）；同一張再改不重複算。
     turn_id（子代理的寫入，D-195）給了就算那個回合；那個回合不在了照 session 的目前回合。"""
     t = (turn_data(vault, turn_id) if turn_id else None) or current(vault, session_id)
     if zone == "Z9":  # 登記的來源在知識庫外：備份記 uri（放寬甲）
         try:
-            backup_source(vault, target, cwd, t["turn"])
+            backup_source(vault, target, cwd, t["turn"], sources, existing=existing)
+        except TooSlow:
+            return False, "slow", ""
         except (OSError, ValueError) as e:
             ledger.log_error(vault, f"backup_failed {target}: {type(e).__name__}: {e}")
             return False, "backup_failed", BACKUP_FAILED_REASON
@@ -1011,7 +1075,9 @@ def before_write(vault, target, cwd, zone, session_id, turn_id=None):
         from kb._lib import cards
         cards.mark_index_pending(vault)
     try:
-        backup(vault, rel, t["turn"], None)
+        backup(vault, rel, t["turn"], None, existing=existing)
+    except TooSlow:
+        return False, "slow", ""
     except OSError as e:  # 鎖等不到說實話（#110 裁定 28；死掉的同台持有者 FileLock 已接手，不重試：再等 3 秒會撞 hook 上限）
         ledger.log_error(vault, f"backup_failed {rel}: {type(e).__name__}: {e}")
         return False, "backup_failed", LOCK_BUSY_REASON if isinstance(e, TimeoutError) else BACKUP_FAILED_REASON

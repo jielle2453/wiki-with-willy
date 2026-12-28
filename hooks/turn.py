@@ -52,7 +52,6 @@ def main():
         if not isinstance(payload, dict):
             raise ValueError(f"payload 不是物件：{type(payload).__name__}")
         from kb._lib.vault_find import find_vault
-        from kb._lib import turn
 
         vault = find_vault(payload.get("cwd") or os.getcwd())
         if vault is None:
@@ -66,7 +65,7 @@ def main():
             prompt = payload.get("user_prompt") or ""
         if str(prompt).lstrip().startswith(NOT_A_PROMPT):
             return
-        from kb._lib import journal
+        from kb._lib import journal, turn  # 真的要開回合才載（B-909）
 
         sid = payload.get("session_id")
         previous = None

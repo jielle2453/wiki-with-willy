@@ -21,6 +21,7 @@ from pathlib import Path
 from kb._lib import git
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
 from kb._lib import machine
+from kb._lib.paths import reach
 
 LOCAL = ".system/local"
 LAST_HEAD = LOCAL + "/last_head"
@@ -847,7 +848,7 @@ COPY_SUFFIX = "退回前的版本"
 
 
 def _file_sha(vault, rel):
-    f = machine.at(vault, rel)
+    f = reach(machine.at(vault, rel))
     try:
         return hashlib.sha256(f.read_bytes()).hexdigest() if f.is_file() else None
     except OSError:

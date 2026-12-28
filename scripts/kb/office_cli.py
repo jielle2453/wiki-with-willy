@@ -14,7 +14,8 @@ import stat
 import zipfile
 from pathlib import Path
 
-from kb import convert, guard
+from kb import convert
+from kb._lib import vault_find
 from kb._lib import inventory, turn
 from kb._lib import io as kio
 from kb._lib import office
@@ -119,7 +120,7 @@ def _setup(as_json):
 # ---------- copy ----------
 
 def _copy(args, as_json):
-    found = guard.find_vault(os.getcwd())  # 只信 cwd 所在的知識庫（同 convert，實作回報裁定 5）
+    found = vault_find.find_vault(os.getcwd())  # 只信 cwd 所在的知識庫（同 convert，實作回報裁定 5）
     if found is None:
         return _fail(as_json, convert.NOT_IN_VAULT)
     vault = Path(os.path.realpath(str(found)))

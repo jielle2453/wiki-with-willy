@@ -32,9 +32,9 @@ def main(event):
             raise ValueError(f"payload 不是物件：{type(payload).__name__}")
         if payload.get("agent_type") != AGENT_TYPE or not payload.get("agent_id"):
             return
-        from kb import guard
+        from kb._lib.vault_find import find_vault
 
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
         if vault is None:
             return
         from kb._lib import batches
@@ -71,11 +71,11 @@ def emit(text):
 
 def _log(e, payload):
     try:
-        from kb import guard
+        from kb._lib.vault_find import find_vault
         from kb._lib import ledger
 
         payload = payload if isinstance(payload, dict) else {}
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
         ledger.log_error(vault, f"{type(e).__name__}: {str(e)[:200]}", source="subagent")
     except BaseException:  # noqa: BLE001
         pass

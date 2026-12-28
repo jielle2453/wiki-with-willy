@@ -69,8 +69,8 @@ def _rename(src, dst):
 
 def target_of(cwd):
     """(知識庫或 None, 目標資料夾)：cwd 在知識庫裡就是那個知識庫，否則 cwd 本身。"""
-    from kb import guard
-    found = guard.find_vault(str(cwd))
+    from kb._lib import vault_find
+    found = vault_find.find_vault(str(cwd))
     if found is not None:
         v = Path(os.path.realpath(str(found)))
         return v, v

@@ -142,7 +142,8 @@ def check(vault):
     """要補什麼（只讀）：{"state","from","to","sources_rewritten","cards_relinked","missing_sources","old_copy","env","passwords_missing","obsidian_reopen"}。"""
     st = state(vault)
     out = dict(st, sources_rewritten=[], cards_relinked=0, missing_sources=[], old_copy=None, env=[], passwords_missing=[],
-               obsidian_reopen=False)
+               obsidian_reopen=False, local_dir=str(machine.local_dir(vault)), vault_dir=str(machine.machine_dir(vault)),
+               local_left=[{"path": rel, "why": "", "conflict": False} for rel in machine.stranded(vault)])
     if st["state"] in ("same", "first"):
         return out
     bases = _old_bases(vault, st)
@@ -161,6 +162,21 @@ def check(vault):
     return out
 
 
+def _leave_local(vault):
+    """抄回本機那份，跟背景的對齊用同一把鎖；拿不到就一份都不動，全部列成留著的。"""
+    if not machine.local_dir(vault).is_dir():
+        return []
+    lock = machine.sync_lock(vault)
+    try:
+        lock.__enter__()
+    except OSError:  # TimeoutError 也是：背景還在對齊，這時刪本機的會連庫裡的一起掉
+        return [{"path": rel, "why": "背景可能還在對齊，這次先不抄", "conflict": False} for rel in machine.stranded(vault)]
+    try:
+        return machine.leave_local(vault)
+    finally:
+        lock.__exit__(None, None, None)
+
+
 def apply(vault, turn_id):
     """補好：回 check 的結果，多 "changed"（給工作日誌的程式段）。same、first 只記位置。"""
     st = state(vault)
@@ -169,11 +185,11 @@ def apply(vault, turn_id):
     except (ValueError, OSError):
         pass
     out = check(vault)
+    if not machine.wanted(vault) or (machine.local_dir(vault) / machine.LEAVING).is_file():  # B-816：搬離 Drive，本機那份抄回庫裡；位置沒變也做，上次沒抄成的才接得上（B-869）
+        out["local_left"] = _leave_local(vault)
     if st["state"] in ("same", "first"):
         env.set_vault_path(vault, st["to"])
         return dict(out, changed=[])
-    if not machine.wanted(vault):  # B-816：搬離 Drive，本機那份抄回庫裡再丟（搬回 Drive 時才不會拿舊的蓋新的）
-        machine.leave_local(vault)
     changed = []
     sources_path = machine.at(vault, sources_lib.SOURCES_REL)
     with kio.FileLock(sources_path):

@@ -15,6 +15,8 @@ import threading
 import time
 from pathlib import Path
 
+from kb._lib.paths import bare, reach
+
 CARDS_DIR = "檔案索引"
 SCHEMA_VERSION = "1"
 BOM = chr(0xFEFF)
@@ -106,10 +108,10 @@ def db_path(vault):
 
 # ---------- 哪幾張變了 ----------
 
-def changed(vault, rows, deadline=None):
+def changed(vault, rows, deadline=None, closed=None):
     """回 (新增或變了的路徑, 不見的路徑, 這次看到的全部 {路徑: (mtime_ns, size)})。rows 是索引現有的 {路徑: (mtime_ns, size, seen_ns)}。
     走 檔案索引/（os.scandir 遞迴；跳過 . 開頭的夾與檔、只收 .md，同 cards._walk_cards）。每走一個夾看一次 deadline，過了丟 TimeoutError。
-    「哪幾張變了」只在這個函式；以後要改問 git 只換它。"""
+    「哪幾張變了」只在這個函式；以後要改問 git 只換它。closed 給清單：開不了的夾（相對路徑, 原因）記進去（D-614）。"""
     seen = {}
     stack = [(Path(vault) / CARDS_DIR, CARDS_DIR)]
     while stack:
@@ -117,8 +119,12 @@ def changed(vault, rows, deadline=None):
             raise TimeoutError("讀卡讀太久")
         folder, rel = stack.pop()
         try:
-            entries = list(os.scandir(folder))
-        except OSError:
+            entries = list(os.scandir(reach(folder)))
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            if closed is not None:
+                closed.append((rel, e.strerror or type(e).__name__))
             continue
         for e in entries:
             if e.name.startswith("."):
@@ -129,7 +135,7 @@ def changed(vault, rows, deadline=None):
                 is_dir = False
             if is_dir:
                 if not e.is_symlink():
-                    stack.append((e.path, f"{rel}/{e.name}"))
+                    stack.append((bare(e.path), f"{rel}/{e.name}"))
             elif e.name.lower().endswith(".md"):
                 try:
                     st = e.stat()
@@ -206,7 +212,7 @@ def _read_card(vault, rel):
     import re
     from kb._lib import cards, entities
     try:
-        text = (Path(vault) / rel).read_text(encoding="utf-8")
+        text = cards._read(vault, rel)
         front = cards.parse_front(text)
     except OSError as e:  # 被鎖、拒讀、OneDrive 還沒下載：檔案本身可能沒問題，不存進索引，這次進 broken、下次再讀
         raise _Unread(f"檔頭解析不了：{e}") from e
@@ -266,7 +272,8 @@ def _run(vault, con, deadline):
     have = {}
     for path, mtime, size, seen_ns, front, error in con.execute("SELECT path, mtime_ns, size, seen_ns, front, error FROM cards"):
         have[path] = (mtime, size, seen_ns, front, error)
-    new, gone, seen = changed(vault, {p: v[:3] for p, v in have.items()}, deadline)
+    closed = []
+    new, gone, seen = changed(vault, {p: v[:3] for p, v in have.items()}, deadline, closed)
     fresh, late, unread = [], None, {}
     for rel in sorted(new):
         if deadline is not None and time.monotonic() > deadline:
@@ -297,7 +304,7 @@ def _run(vault, con, deadline):
     groups, broken = {}, []
     for rel in sorted(seen):
         if rel in unread:
-            broken.append({"path": rel, "reason": unread[rel]})
+            broken.append({"path": rel, "reason": unread[rel], "unread": True})
             continue
         _m, _s, _n, front, error = have[rel]
         if error is not None or front is None:
@@ -309,7 +316,7 @@ def _run(vault, con, deadline):
             broken.append({"path": rel, "reason": "檔頭「編號」的格式不對" if "編號" in front else "檔頭少了「編號」"})
         else:
             groups.setdefault(cid, []).append({"path": rel, "front": front})
-    return groups, broken
+    return groups, broken + cards.closed_dirs(closed)
 
 
 def groups(vault, deadline=None):

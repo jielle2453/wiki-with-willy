@@ -324,6 +324,23 @@ def long_path(p):
     return "\\\\?\\" + s
 
 
+REACH_MAX = 240  # 卡檔 260 字、夾 256 字起一般寫法就開不了（D-614）；留餘地給 .tmp 這類尾巴
+
+
+def reach(p):
+    """要開檔、列夾、刪檔的那一下用（D-614）：完整路徑快到上限才加長路徑前綴，短的原樣。回 Path。
+    比對路徑、算相對路徑不要用這個回的（帶前綴比不起來），先 bare。"""
+    return Path(p) if len(os.path.abspath(str(p))) <= REACH_MAX else Path(long_path(p))
+
+
+def bare(p):
+    r"""拿掉 long_path 加的前綴（\\?\UNC\ 換回 \\）。回字串。"""
+    s = str(p)
+    if s.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + s[8:]
+    return s[4:] if s.startswith("\\\\?\\") else s
+
+
 def resolve_spec(spec, base, keep_case=False):
     """D-021 可攜 spec：~/x、${VAR}/x、相對 base 的 x 或 ../x、絕對 C:/x。展不開的環境變數回 None。"""
     spec = str(spec).strip()

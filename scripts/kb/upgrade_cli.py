@@ -15,7 +15,8 @@ import json
 import os
 from pathlib import Path
 
-from kb import guard, journal_cli
+from kb import journal_cli
+from kb._lib import vault_find
 from kb._lib import backup, batches, ledger, migrate, pending, schedule, skeleton, turn, upgrade
 from kb._lib import io as kio
 
@@ -204,7 +205,7 @@ def run(args):
     modes = [m for m in ("check", "finish", "downgrade", "background") if getattr(args, m)]
     if args.upgrade_command:
         modes.append("skeleton")
-    found = guard.find_vault(os.getcwd())
+    found = vault_find.find_vault(os.getcwd())
     if found is None:
         if args.background:  # 開場子行程在知識庫外起來也不出聲
             return 0

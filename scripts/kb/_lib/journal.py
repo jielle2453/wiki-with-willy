@@ -685,8 +685,7 @@ def render(vault, month):
     if renders.keep_only(vault, rel) == renders.KEEP_FAILED:
         return  # 她那份沒存成就不蓋掉（測試 T-10），下次寫再試
     text = "\n\n".join(parts) + "\n"
-    write_text_atomic(p, text)
-    renders.record(vault, rel, text)
+    renders.write_page(vault, rel, text)
 
 
 PURGED_TEXT = "（已排除）"

@@ -2,7 +2,7 @@
 再加客戶設定檔兩份 .system/profile.json 與 系統/客戶設定檔.md（預設值與渲染，D-111）。
 
 缺的才建，既有檔一律不碰（I-066）；.gitkeep 只為了讓 git 留住空夾，不複製；.system/ 不在骨架裡，由這裡建。
-目標的上層已是知識庫就拒絕（I-054，用 guard.find_vault 找）。CLAUDE.md、.claude/、.system/ 在 Windows 設隱藏屬性，設不成只印一句。
+目標的上層已是知識庫就拒絕（I-054，用 vault_find.find_vault 找）。CLAUDE.md、.claude/、.system/ 在 Windows 設隱藏屬性，設不成只印一句。
 不開回合、不備份、不寫 ledger：init 之前還沒有知識庫。
 有建東西就寫一段工作日誌程式段（D-085），代號用現在時間、不碰 turns/；日誌自己的檔不在骨架計畫裡，不算項數。
 既有知識庫的 profile.json 是 schema 1 或 2（實體與綜合卡第 11 點、note 改規則第 1 點）：md 沒改過就寫遷移後的 schema 3、重渲染 md（補缺的節）；
@@ -16,7 +16,8 @@ import json
 import os
 from pathlib import Path
 
-from kb import guard, journal_cli
+from kb import journal_cli
+from kb._lib import vault_find
 from kb._lib import agenda, obsidian, profile, skeleton, upgrade
 from kb._lib import vault as vault_lib
 from kb._lib import sources as sources_lib
@@ -136,7 +137,7 @@ def _upgrade_profile(p):
 
 def _vault_above(p):
     """p 的上層有沒有知識庫（p 自己有算「補齊」，不算）。回原始大小寫的路徑或 None。"""
-    found = guard.find_vault(str(p.parent))
+    found = vault_find.find_vault(str(p.parent))
     return Path(os.path.realpath(str(found))) if found is not None else None
 
 

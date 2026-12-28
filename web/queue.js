@@ -36,9 +36,13 @@
             if (!names.contains(TABLE)) req.result.createObjectStore(TABLE, { keyPath: "id", autoIncrement: true });
             if (!names.contains(FILES)) req.result.createObjectStore(FILES, { keyPath: "id" });
           };
-          req.onsuccess = function () { resolve(req.result); };
+          req.onsuccess = function () {
+            req.result.onclose = function () { opened = null; };  // 瀏覽器自己關掉的：下次再開
+            resolve(req.result);
+          };
           req.onerror = function () { reject(req.error); };
         });
+        opened.catch(function () { opened = null; });
       }
       return opened;
     }
@@ -57,6 +61,7 @@
     }
 
     return {
+      open: db,
       all: function () {
         return run([TABLE], "readonly", function (t) { return t.objectStore(TABLE).getAll(); }).then(sorted);
       },
@@ -115,22 +120,57 @@
     });
   }
 
-  /** 打得開就用 IndexedDB，不然用記憶體。 */
+  /** 打得開就用 IndexedDB，一開始就打不開才用記憶體（這時 volatile() 是 true，畫面要說關掉就沒了）；
+   *  打開之後某一次寫失敗照樣丟錯，不整個改用記憶體（B-901）。 */
   function open(idb) {
     var source = idb !== undefined ? idb : (typeof indexedDB !== "undefined" ? indexedDB : null);
-    if (!source) return memoryStore();
-    var store = idbStore(source);
-    var fallback = null;
-    function safe(name) {
-      return function (arg) {
-        if (fallback) return fallback[name](arg);
-        return store[name](arg).catch(function () {
-          fallback = fallback || memoryStore();
-          return fallback[name](arg);
-        });
-      };
+    var memory = source ? null : memoryStore();
+    var store = source ? idbStore(source) : null;
+    var picked = null;
+    function pick() {
+      if (memory) return Promise.resolve(memory);
+      if (!picked) picked = store.open().then(function () { return store; }, function () { return (memory = memoryStore()); });
+      return picked;
     }
-    return { all: safe("all"), add: safe("add"), file: safe("file"), remove: safe("remove") };
+    function via(name) {
+      return function (arg) { return pick().then(function (s) { return s[name](arg); }); };
+    }
+    return { all: via("all"), add: via("add"), file: via("file"), remove: via("remove"), volatile: function () { return !!memory; } };
+  }
+
+  /** 離線傳檔：一份一份排，add(f) 回 Promise<排進去了嗎>；超過 max 的不排。回 {ok: 幾份, big: [檔], bad: [檔]}（B-901）。 */
+  function queueAll(files, max, add) {
+    var out = { ok: 0, big: [], bad: [] };
+    return files.reduce(function (chain, f) {
+      return chain.then(function () {
+        if (f.size > max) {
+          out.big.push(f);
+          return null;
+        }
+        return Promise.resolve().then(function () { return add(f); }).then(function (ok) {
+          if (ok) out.ok++;
+          else out.bad.push(f);
+        }, function () { out.bad.push(f); });
+      });
+    }, Promise.resolve()).then(function () { return out; });
+  }
+
+  /** queueAll 的結果怎麼跟她說；saved 是真的有排進去時的那句。 */
+  function queuedSay(got, saved) {
+    var parts = got.big.map(function (f) {
+      return f.name + "：這份太大（" + Math.ceil(f.size / 1048576) + " MB），沒有存，請連上主機再傳";
+    });
+    if (got.bad.length) parts.push(got.bad.map(function (f) { return f.name; }).join("、") + "：沒有存，請連上主機再傳");
+    if (got.ok) parts.push((parts.length ? "其他 " + got.ok + " 份：" : "") + saved);
+    return parts.join("；");
+  }
+
+  /** 隨手記上次沒存成的字（draft：{text, base}）怎麼處理：server 是主機現在的 {text, base}。
+   *  "none"：沒有，或主機上已經是那些字；"put"：主機那份沒變過，放回去；"aside"：主機那份變了，放在旁邊給她複製。 */
+  function draftPlan(draft, server) {
+    if (!draft || typeof draft.text !== "string" || draft.text === server.text) return "none";
+    if (draft.base === server.base) return "put";
+    return draft.text ? "aside" : "none";
   }
 
   /** 一件送出去的結果怎麼算：
@@ -152,9 +192,9 @@
   }
 
   /** 照順序一件一件送：send(item) 回 Promise<{status, data}>，網路錯誤就 reject。
-   *  回 Promise<{sent, failed: [{item, message}], stopped, left}>。 */
+   *  回 Promise<{sent, had: [之前收過的那句], failed: [{item, message}], stopped, left}>。 */
   function flush(store, send) {
-    var result = { sent: 0, failed: [], stopped: false, left: 0 };
+    var result = { sent: 0, had: [], failed: [], stopped: false, left: 0 };
     return store.all().then(function (items) {
       var chain = Promise.resolve();
       items.forEach(function (item) {
@@ -171,7 +211,8 @@
               return null;
             }
             if (how === "ok") {
-              result.sent++;
+              if (res.data.have) result.had.push((item.name ? item.name + "：" : "") + res.data.message);
+              else result.sent++;
             } else {
               var d = (res.data && typeof res.data === "object") ? res.data : {};
               result.failed.push({ item: item, conflict: res.status === 409,
@@ -313,7 +354,7 @@
     return "（手機離線時排的 " + failed.length + " 件" + why + "：\n" + lines.join("\n") + "）要怎麼處理？";
   }
 
-  return { open: open, memoryStore: memoryStore, idbStore: idbStore, flush: flush, judge: judge, failedText: failedText,
+  return { open: open, queueAll: queueAll, queuedSay: queuedSay, draftPlan: draftPlan, memoryStore: memoryStore, idbStore: idbStore, flush: flush, judge: judge, failedText: failedText,
            stamp: stamp, vaultOf: vaultOf, byVault: byVault, retryBusy: retryBusy, limit: limit, debounce: debounce, latest: latest, statusVerdict: statusVerdict, recoverLoop: recoverLoop, sendFirst: sendFirst,
            sorted: sorted, unreachable: unreachable, UNREACHABLE: UNREACHABLE };
 }));

@@ -17,7 +17,6 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from xml.sax.saxutils import escape, unescape
 
 WINDOWS = os.name == "nt"
 NO_SCHEDULE_ENV = "WIKI_WITH_WILLY_NO_SCHEDULE"  # 測試套件一律設（tests/__init__.py）：不碰這台真的排程（裁定 11）
@@ -170,6 +169,7 @@ def web_expected(name=None):
 
 
 def _field(xml, tag):
+    from xml.sax.saxutils import unescape  # 用到才載：它連帶 urllib.request（B-909）
     m = re.search(rf"<{tag}>(.*?)</{tag}>", xml, re.S)
     return unescape(m.group(1), _QUOT).strip() if m else None
 
@@ -182,6 +182,7 @@ def _same(xml, exp):
 
 
 def _xml(exp, enabled=True):
+    from xml.sax.saxutils import escape  # 用到才載：它連帶 urllib.request（B-909）
     user = (os.environ.get("USERDOMAIN", "") + "\\" if os.environ.get("USERDOMAIN") else "") + getpass.getuser()
     return XML.format(description=escape(exp["description"]), limit=exp["limit"], start=datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), interval=exp["interval"],
                       user=escape(user), command=escape(exp["command"]), arguments=escape(exp["arguments"], _QUOT_REV),

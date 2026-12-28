@@ -10,7 +10,8 @@ import json
 import os
 from pathlib import Path
 
-from kb import guard, journal_cli
+from kb import journal_cli
+from kb._lib import vault_find
 from kb._lib import io as kio
 from kb._lib import moved, turn
 
@@ -28,13 +29,31 @@ def _out(as_json, line, payload):
     print(json.dumps(payload, ensure_ascii=False) if as_json else line)
 
 
+def left_lines(got, applied):
+    """本機那份沒抄回庫裡的（B-869）；沒有就不多話。"""
+    left = got.get("local_left") or []
+    if left and not applied:
+        return [f"這台電腦另外有 {len(left)} 份檔還沒抄回庫裡，會抄回去：{got['local_dir']}"]
+    out = []
+    failed = [x for x in left if not x["conflict"]]
+    if failed:
+        out.append(f"本機那份有 {len(failed)} 份沒抄回庫裡，先留在這台：{got['local_dir']}；原因：{failed[0]['why']}。排除後再跑一次 kb moved")
+    newer = [x["path"] for x in left if x["conflict"]]
+    if newer:
+        out.append(f"有 {len(newer)} 份這台跟庫裡的內容不一樣、庫裡的比較新，兩份都留著，請服務人員看要留哪份：{'、'.join(newer)}"
+                   f"（這台的在 {got['local_dir']}，庫裡的在 {got['vault_dir']}）")
+    return out
+
+
 def lines(got, applied):
     """人讀：一行一件。applied 是做完了（--check 用「會」）。"""
     st = got["state"]
     if st == "same":
-        return ["位置沒變，沒有要補的"]
+        left = left_lines(got, applied)
+        return ["位置沒變", *left] if left else ["位置沒變，沒有要補的"]
     if st == "first":
-        return ["第一次看這個知識庫，位置記下了" if applied else "第一次看這個知識庫，位置還沒記（不加 --check 會記下）"]
+        return ["第一次看這個知識庫，位置記下了" if applied else "第一次看這個知識庫，位置還沒記（不加 --check 會記下）",
+                *left_lines(got, applied)]
     out = []
     if st == "moved":
         out.append(f"知識庫換了位置：{got['from']} → {got['to']}")
@@ -56,6 +75,7 @@ def lines(got, applied):
         out.append("這台電腦的憑證管理員沒有這些密碼，要重新記：" + "、".join(got["passwords_missing"]))
     if got.get("obsidian_reopen"):
         out.append("Obsidian 要重新打開：kb obsidian open")  # 新位置 Obsidian 還沒登記（#22）
+    out += left_lines(got, applied)
     if len(out) == 1:
         out.append("沒有要補的")
     return out
@@ -63,7 +83,7 @@ def lines(got, applied):
 
 def run(args):
     as_json = getattr(args, "json", False)
-    found = guard.find_vault(os.getcwd())
+    found = vault_find.find_vault(os.getcwd())
     if found is None:
         _out(as_json, NOT_A_VAULT, {"ok": False, "message": NOT_A_VAULT})
         return 3

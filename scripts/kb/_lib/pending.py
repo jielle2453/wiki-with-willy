@@ -24,7 +24,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from kb._lib import archive, hand, ledger, renders
-from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib.io import FileLock, NotSaved, read_json, write_json_atomic
 from kb._lib import machine
 
 PENDING_POSIX = ".system/pending.json"
@@ -48,8 +48,8 @@ HEADER = ("# 待處理\n"
           "怎麼用：在對話裡直接回答我，處理完會從這裡消失。\n"
           "由程式產生；在這裡打勾或刪掉一行，我下次會照著做。\n")  # D-223：照她打勾、刪行做
 NOTHING = "目前沒有等你決定的事。"
-MISSING_ASK = "是你刪的嗎？是的話我把它的卡一起拿掉；不是的話可以從資源回收筒或雲端找回來。"
-MISSING_ASK_SHARED = "在共用的夾裡，可能是同事移走或刪的；確定不要了我把它的卡一起拿掉，不是的話可以從資源回收筒或雲端找回來。"  # 多人（D-334，#45）
+MISSING_ASK = "是你刪的嗎？是的話我把整理的筆記一起拿掉；不是的話可以從資源回收筒或雲端找回來。"
+MISSING_ASK_SHARED = "在共用的夾裡，可能是同事移走或刪的；確定不要了我把整理的筆記一起拿掉，不是的話可以從資源回收筒或雲端找回來。"  # 多人（D-334，#45）
 # 讀不到的問法，依 reason 開頭挑；都不是就用最後一句
 UNREADABLE_ASKS = (("還沒裝 PDF 元件", "請服務人員在這台電腦跑 pip install pypdfium2。"),  # 裁定 36
                    ("有密碼", "PDF 給我密碼就能打開（要我記住也可以）；Word、Excel 請另存一份沒密碼的，或跟我說先跳過。"),
@@ -170,8 +170,7 @@ def _hand_edit(vault, data, turn_id):
                                     lambda got: _apply_hand(data, got, turn_id), ignore_sections=(ASKS_TITLE,), state=st),
             lambda saved, diff: data["items"].append(_handedit_item(data["items"], MD_POSIX, saved, diff, turn_id)))  # 已在待處理的鎖裡，直接加
     except Exception as e:  # noqa: BLE001  手改偵測不能擋住寫待處理（guarded 以外的出錯，例如讀頁面）
-        ledger.log_error(vault, f"待處理.md 手改比對失敗：{type(e).__name__}: {e}", source="renders")
-        return None
+        return hand.not_kept(vault, MD_POSIX, e)  # 不知道她改了什麼：頁面不重寫，待處理照常存（B-896）
 
 
 def apply_hand(vault, turn_id):
@@ -261,12 +260,17 @@ def _close_by_id(vault, pid, status, how, turn_id):
             raise KeyError(f"沒有這條待處理：{pid}")
         if item.get("status") != "open":
             raise KeyError(f"這條已經處理過了：{pid}")
+        ask_first = (item.get("data") or {}).get("confirm") or {}
+        if status == "done" and ask_first.get("how") == how:  # 做完才關的：先記她答了什麼、那時講的是哪幾份（D-614）
+            item["answer"] = dict(ask_first, at=_now(), turn=turn_id)
+            return item
         _close(item, status, how)
         return item
     return _edit(vault, turn_id, change)
 
 
 def resolve(vault, pid, how, turn_id):
+    """條目的 data.confirm（{"how", …}）跟 how 一字不差：只記進 answer、還開著，等照做的指令做完用 close_ids 關。"""
     return _close_by_id(vault, pid, "done", how, turn_id)
 
 
@@ -453,11 +457,12 @@ def render_text(vault, data, asks=None):
 def render(vault, data=None, asks=None, turn_id=None):
     """寫 系統/待處理.md 並記指紋（_lib/renders；有 turn_id 時 renders.json 先備進回合，退回後兩邊一致）。"""
     data = data if data is not None else load(vault)
-    text = render_text(vault, data, asks)
-    target = machine.at(vault, MD_POSIX)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(target, text)
-    renders.record(vault, MD_POSIX, text, turn_id=turn_id, lines=item_lines(data, vault))
+    try:
+        text = render_text(vault, data, asks)
+    except NotSaved as e:  # 「你加的」讀不到：寫了會少那一段
+        renders.page_failed(vault, MD_POSIX, str(e))
+        return
+    renders.write_page(vault, MD_POSIX, text, turn_id=turn_id, lines=item_lines(data, vault))
 
 
 def refresh(vault, turn_id, asks=None):

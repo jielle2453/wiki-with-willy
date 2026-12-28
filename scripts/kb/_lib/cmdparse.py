@@ -143,6 +143,7 @@ DESTRUCTIVE_CODE = _Destructive()
 # 腳本檔副檔名：直譯器、殼的第一個存在的腳本檔參數，內容當程式碼判（放寬甲 U6）
 SCRIPT_EXTS = (".py", ".js", ".mjs", ".ts", ".rb", ".pl", ".php", ".ps1", ".bat", ".cmd", ".sh", ".vbs")
 SHELL_SCRIPT_EXTS = (".ps1", ".bat", ".cmd", ".sh")  # 內容是指令，照整套判斷（遞迴）
+SCRIPT_RUNS = {".ps1": "powershell", ".bat": "cmd", ".cmd": "cmd", ".sh": "bash"}  # 直接叫腳本檔時是誰在跑
 # 會把引號裡的字串當指令跑的包裝：出現時整句（含引號內）都看
 WRAPPER = re.compile(
     r"(?:^|[\s;&|(])(?:bash|sh|zsh|dash|ksh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?|eval|exec|source|"
@@ -195,11 +196,42 @@ CONTENT_SINKS = {"set-content", "sc", "add-content", "ac", "out-file", "tee-obje
                  "epcsv"}
 CD_ONLY_VERBS = {"cd", "pushd", "popd", "set-location", "sl", "chdir", "push-location", "pop-location", "pwd", "get-location", "gl"}
 # 指令前綴：後面那個字才是動詞
-VERB_PREFIXES = {"sudo", "time", "nohup", "env", "nice", "command", "builtin", "exec", "timeout", "stdbuf", "ionice", "&", "!",
+VERB_PREFIXES = {"sudo", "time", "nohup", "env", "nice", "command", "builtin", "exec", "timeout", "stdbuf", "ionice", "&", "!", "call",
                  "then", "do", "else", "if", "while", "until", "{", "("}
 DATA_MARK = "__KBDATA{}__"
 _DATA_MARK = re.compile(r"__KBDATA(\d+)__")
 _HEREDOC_OP = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][\w.-]*))")
+
+
+# 這些括號裡的 << 是位移、不是內文的開頭（D-620）：$((1<<2))、((x<<1))、$[1<<2]、${a[1<<2]}
+_NO_HEREDOC = (("((", "(", ")"), ("$[", "[", "]"), ("${", "{", "}"))
+
+
+def _shift_end(command, i):
+    """command[i] 起是算術或變數展開：回它收尾之後的位置；不是、或沒收尾回 0。引號裡與跳脫的括號不算。"""
+    for head, opener, close in _NO_HEREDOC:
+        if not command.startswith(head, i):
+            continue
+        depth, quote, j = 0, None, i + len(head) - 1 if head[0] == "$" else i
+        while j < len(command):
+            ch = command[j]
+            if ch == "\\" and quote != "'":
+                j += 2
+                continue
+            if not quote and command.startswith("$'", j):
+                quote = "$'"  # 裡面的 \' 是跳脫
+                j += 2
+                continue
+            if quote:
+                quote = None if ch == quote[-1] else quote
+            elif ch in "\"'":
+                quote = ch
+            else:
+                depth += (ch == opener) - (ch == close)
+                if depth == 0:
+                    return j + 1 if head != "((" or command[j - 1] == ")" else 0
+            j += 1
+    return 0
 
 
 def split_bodies(command, powershell=False):
@@ -209,7 +241,8 @@ def split_bodies(command, powershell=False):
     if powershell:
         return _split_herestrings(command)
     out, bodies, pending = [], Bodies(), []
-    i, n, quote = 0, len(command), None
+    i, n, quote, plain = 0, len(command), None, 0  # plain：算術、變數展開收尾的位置，在它之前 << 是普通字
+    braces = False  # 這個範圍是 ${…}：裡面的 # 也是普通字
     while i < n:
         ch = command[i]
         if quote:
@@ -233,6 +266,12 @@ def split_bodies(command, powershell=False):
             continue
         if ch in "\"'":
             quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if i >= plain:
+            plain, braces = _shift_end(command, i), command.startswith("${", i)
+        if i < plain and (ch == "<" or (ch == "#" and braces)):
             out.append(ch)
             i += 1
             continue
@@ -261,6 +300,7 @@ def split_bodies(command, powershell=False):
             word, end = _shell_word(command, k)
             if word:
                 pending.append((word, strip_tabs, len(bodies)))
+                bodies.heredocs.add(len(bodies))
                 bodies.append("")
                 # <<EOF 的內文會展開 $(…) 與反引號；結束字有引號或反斜線（<<'EOF'、<<"EOF"、<<\EOF）才是純資料
                 bodies.expands.append(not any(c in command[k:end] for c in "'\"\\"))
@@ -312,7 +352,7 @@ def _shell_word(command, k):
 
 
 def _split_herestrings(command):
-    """PowerShell：@' … '@、@" … "@ 的內文換成記號。照引號與註解走（字串裡、# 註解裡的 @' 不是 here-string），
+    """PowerShell：@' … '@、@" … "@ 的內文換成記號。照引號與註解走（字串裡、# 與 <# #> 註解裡的 @' 不是 here-string），
     結束行是開頭就是 '@ 或 "@ 的那一行；沒有結束行就收到最後。"""
     out, bodies, quote, i, n = [], Bodies(), None, 0, len(command)
     while i < n:
@@ -335,6 +375,17 @@ def _split_herestrings(command):
             out.append(command[i:i + 2])  # 引號外的反引號跳脫下一個字（`' 不是引號）
             i += 2
             continue
+        named = ch == "$" and re.match(r"\$\{(?:`.|[^`}])*\}", command[i:], re.S)
+        if named:  # ${<#}：大括號裡是變數名，不是註解
+            out.append(named.group(0))
+            i += named.end()
+            continue
+        if command.startswith("<#", i) and "--%" not in command[:i]:  # 區塊註解（B-898）；--% 後面原樣交給程式，不算
+            j = command.find("#>", i + 2)
+            if j >= 0:  # 沒收尾的留著，後面照判
+                out.append(" ")
+                i = j + 2
+                continue
         if ch == "#" and (i == 0 or command[i - 1] in " \t\n;|&({"):
             j = command.find("\n", i)
             i = n if j < 0 else j  # 註解不跑：整段拿掉（同 bash）
@@ -358,11 +409,13 @@ def _split_herestrings(command):
 
 
 class Bodies(list):
-    """split_bodies 的內文清單；expands[n] 是第 n 段會不會展開 $(…)（bash 沒加引號的 heredoc、PowerShell 的 @" "@）。"""
+    """split_bodies 的內文清單；expands[n] 是第 n 段會不會展開 $(…)（bash 沒加引號的 heredoc、PowerShell 的 @" "@）。
+    heredocs：由 bash 的 << 收進來的那幾段（不含 <<< 與 PowerShell 的）。"""
 
     def __init__(self):
         super().__init__()
         self.expands = []
+        self.heredocs = set()
 
 
 class Unbalanced(ValueError):
@@ -1222,6 +1275,36 @@ def escaped_break(cmd, i):
     return cmd[i] == "\\" and i + 1 < len(cmd) and (cmd[i + 1] in _TOKEN_BREAK or cmd[i + 1] in "\r\n")
 
 
+# D-620：切字認跳脫的引號（echo "5\\" pipe" > 檔）。守門對這種指令新舊兩種切法各判一次、取嚴的（guard._judge_shell），
+# 只有舊切法才認得出的路徑照擋。LEGACY_QUOTES：這次照舊切；escapes_seen：切的時候碰到過（呼叫端先歸零）
+LEGACY_QUOTES = False
+escapes_seen = False
+
+
+def escaped_quote(cmd, i, quote, powershell):
+    """cmd[i]、cmd[i+1] 是跳脫的引號或跳脫的跳脫字元：回要留在字裡的字串；不是回空字串。
+    quote 是現在在哪種引號裡（None、"、'、$'）；單引號裡沒有跳脫。PowerShell 的跳脫字元是反引號。"""
+    global escapes_seen
+    esc = "`" if powershell else "\\"
+    if LEGACY_QUOTES or cmd[i] != esc or quote == "'" or i + 1 >= len(cmd):
+        return ""
+    nxt = cmd[i + 1]
+    if nxt == esc:
+        after = cmd[i + 2:i + 3]
+        if after and (after in "\"'" or after.isspace() or after in _TOKEN_BREAK):
+            escapes_seen = True
+        return esc + esc
+    if nxt == '"' or (nxt == "'" and quote != '"'):
+        escapes_seen = True
+        return nxt
+    return ""
+
+
+def opens_quote(cmd, i, powershell):
+    """cmd[i] 是引號：回這段引號的種類（bash 的 $'…' 裡有跳脫，跟一般單引號分開）。"""
+    return "$'" if not powershell and not LEGACY_QUOTES and cmd[i] == "'" and i > 0 and cmd[i - 1] == "$" else cmd[i]
+
+
 def _tokens(cmd, powershell=False):
     """回 [(字串, 有引號, 緊接在 > 後面, 是不是一段的第一個 token, 第一個引號字元或空字串)]。引號裡的空白與符號保留；引號沒成對就一路到底。"""
     out, buf, quote, quoted, after_redirect, first, qchar = [], [], None, False, False, True, ""
@@ -1234,19 +1317,23 @@ def _tokens(cmd, powershell=False):
             first = False
         buf, quoted, qchar = [], False, ""
 
-    prev, skip = "", 0
+    prev, skip, kept = "", 0, ""
     for i, ch in enumerate(cmd):
         if skip:
             skip -= 1
-            prev = ch
+            prev = ch if not kept else ""
             continue
-        if quote:
-            if ch == quote:
+        kept = escaped_quote(cmd, i, quote, powershell)
+        if kept:
+            buf.append(kept)
+            skip = 1
+        elif quote:
+            if ch == quote[-1]:
                 quote = None
             else:
                 buf.append(ch)
         elif ch in "\"'":
-            quote = ch
+            quote = opens_quote(cmd, i, powershell)
             quoted = True
             qchar = qchar or ch
         elif not powershell and escaped_break(cmd, i):

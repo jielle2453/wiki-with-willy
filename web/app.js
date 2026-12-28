@@ -43,6 +43,9 @@
   var WEEKDAY = "日一二三四五六";
   var NEED_HOST = "主機開了才能用";
   var QUEUED_TEXT = "主機開了才會送出";
+  var VOLATILE_TEXT = "這台瀏覽器存不了，關掉網頁就沒了";
+  var NOTE_DRAFT = "willy.noteDraft.";  // ＋庫代碼：隨手記還沒存成的字 {text, base}（B-901）
+  var NOTE_TOO_LONG = "隨手記太長，存不了";
   var HINT_KEY = "willy.homeHint";
   var HINT_DAYS = 30;
   var VAULT_KEY = "willy.vaultName";
@@ -724,7 +727,9 @@
     state.login = how === "login";
     state.offline = how !== "ok";
     showConn(!state.offline);
-    if (was !== state.offline && state.drawn && !busyTyping() && state.view !== "chat") drawView(parseHash());
+    if (!state.offline && state.note && state.note.unsaved && !state.note.timer) saveNote(state.note);
+    if (was !== state.offline) state.stale = true;  // 她正在填：先不重畫，填完的下一輪再畫
+    if (state.stale && state.drawn && !busyTyping() && state.view !== "chat") drawView(parseHash());
     if (!state.offline) {
       if (stopRecover) {
         stopRecover();
@@ -795,7 +800,7 @@
     return queue.all().then(function (items) {
       state.queue = items || [];
     }).catch(function () {
-      state.queue = [];
+      // 這次讀不到：照上次的清單，不當成沒有排著的
     }).then(showQueue);
   }
 
@@ -805,10 +810,15 @@
     el.textContent = "";
     if (n) {
       el.appendChild(icon("clock"));
-      el.appendChild(h("span", { text: "還有 " + n + " 件沒送出" }));
+      el.appendChild(h("span", { text: "還有 " + n + " 件沒送出" + (queue.volatile() ? "（" + VOLATILE_TEXT + "）" : "") }));
     }
     el.hidden = !n;
     chatCall("showPending", state.queue.filter(function (q) { return q.kind === "chat"; }).map(function (q) { return q.body.text; }));
+  }
+
+  /** 真的排進去之後的那句：存在記憶體時要說關掉就沒了。 */
+  function queuedText(where) {
+    return "主機沒開，" + (queue.volatile() ? VOLATILE_TEXT + "；網頁開著的話" : where + "，") + QUEUED_TEXT;
   }
 
   /** 排進去（離線時她做的事），畫面照排著的先改。 */
@@ -876,10 +886,10 @@
             api("/api/chat/send", { method: "POST", body: { text: window.WillyQueue.failedText(groups[v]) }, v: v }).catch(function () {});
           });
           toast("離線時排的有 " + res.failed.length + " 件沒套上，已在對話裡問 AI 要怎麼處理");
-        } else if (res.sent) {
-          toast("離線時排的 " + res.sent + " 件都送出了");
+        } else if (res.sent || res.had.length) {
+          toast((res.sent ? ["離線時排的 " + res.sent + " 件都送出了"] : []).concat(res.had).join("；"));
         }
-        if (res.sent || res.failed.length) loadHome();
+        if (res.sent || res.had.length || res.failed.length) refreshHome();
       });
     }).catch(function () {}).then(function () {
       state.flushing = false;
@@ -896,13 +906,14 @@
     var what = QUEUE_ACTIONS[body.action];
     if (!what) {
       toast(NEED_HOST);
-      return Promise.resolve();
+      return Promise.resolve({ ok: false, error: NEED_HOST });
     }
     var b = Object.assign({}, body);
     if (it && (body.action === "done" || body.action === "edit")) b.expect = expectOf(it);
     var label = what + "：" + (it ? it.text || "" : body.text || "");
     return enqueue("act", b, label).then(function (ok) {
-      if (ok) toast("主機沒開，先存著，" + QUEUED_TEXT);
+      if (ok) toast(queuedText("先存著"));
+      return ok ? undefined : { ok: false, error: "這台存不了，" + NEED_HOST };
     });
   }
 
@@ -1119,6 +1130,7 @@
   }
 
   function drawView(r) {
+    state.stale = false;
     state.view = r.view;
     state.page = r.view === "page" ? r.path : null;
     state.drawn = true;
@@ -1212,10 +1224,18 @@
     return out;
   }
 
-  /** 她正在首頁打字（改日期、新增、填答案）時不重畫，免得字不見。 */
+  /** 她正在打字、有開著的表單、隨手記有還沒存成的字時不重畫，免得字不見。 */
   function busyTyping() {
+    if (state.view === "note" && state.note && (state.note.unsaved || state.note.timer)) return true;
+    if (Array.prototype.some.call($("main").querySelectorAll(".form-row"), openForm)) return true;
     var a = document.activeElement;
     return !!(a && $("main").contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.type !== "checkbox" && a.type !== "file");
+  }
+
+  /** 開著、填得了的表單；離線隨手記那格一直都在，打了字才算。 */
+  function openForm(row) {
+    var el = row.querySelector("input:not(:disabled), select:not(:disabled), textarea:not(:disabled)");
+    return !!el && (!row.classList.contains("offline-note") || !!el.value);
   }
 
   function refreshHome() {
@@ -1711,6 +1731,10 @@
     var after = function (r) {
       if (r.ok || r.status === 409) redraw(true, { orig: orig, now: draft(), tagAdd: tagAdd, tagDrop: tagDrop, tagTyping: tagIn.value });
     };
+    var afterSay = function (r) {  // 沒送成（409 也是）不重畫：她打的字留在那格
+      if (r.ok) after(r);
+      return r;
+    };
     var subs = arr(it.checklist);
     var subList = h("div", { cls: "detail-list" }, subs.map(function (c, i) {
       var box2 = h("input", { attrs: { type: "checkbox", "aria-label": "勾：" + (c.text || "") } });
@@ -1743,7 +1767,7 @@
             detailSend({ action: "check", id: it.id, op: "uncomment", sub: c.id, mid: m.id }).then(after);
           }, "icon-btn tiny")]);
       }).concat(off ? [] : [sayBox("在這項底下留言", function (t) {
-        return detailSend({ action: "check", id: it.id, op: "comment", sub: c.id, text: t }).then(after);
+        return detailSend({ action: "check", id: it.id, op: "comment", sub: c.id, text: t }).then(afterSay);
       })]));
       var move = function (to) { detailSend({ action: "check", id: it.id, op: "move", sub: c.id, to: to }).then(after); };
       var ctl = off ? [] : [
@@ -1756,14 +1780,14 @@
       return h("div", { cls: "detail-sub" }, [h("label", { cls: "check" }, [box2, icon("check")]), label, talkBtn].concat(ctl).concat([talk]));
     }));
     if (!off) subList.appendChild(sayBox("加一項", function (t) {
-      return detailSend({ action: "check", id: it.id, op: "add", text: t }).then(after);
+      return detailSend({ action: "check", id: it.id, op: "add", text: t }).then(afterSay);
     }));
     box.appendChild(field("子項", [subList]));
 
     // 進度留言：新的在上；自己的能拿掉（單人庫都是自己的）
     var talks = liveComments(it).slice().sort(function (a, b) { return String(b.at || "").localeCompare(String(a.at || "")); });
     var talkList = h("div", { cls: "detail-list" }, (off ? [] : [sayBox("加一則進度", function (t) {
-      return detailSend({ action: "comment", id: it.id, text: t }).then(after);
+      return detailSend({ action: "comment", id: it.id, text: t }).then(afterSay);
     })]).concat(talks.map(function (m) {
       var mine = !got.me || !m.by || m.by === got.me;
       return h("div", { cls: "detail-talk" }, [h("span", { cls: "muted", text: clock(m.at) + (m.by ? " " + who(m) : "") }),
@@ -1779,7 +1803,9 @@
     })));
     var docs = arr(it.docs);
     if (docs.length) box.appendChild(field("附件", docs.map(function (d) {
-      return h("a", { cls: "tag", text: String(d).split("/").pop(), attrs: { href: withV("/api/file?path=" + enc(d), state.v), target: "_blank", rel: "noopener", title: d } });
+      var f = docLink(d, it.doc_files);
+      if (!f.href) return chip(null, f.text);
+      return h("a", { cls: "tag", text: f.text, attrs: { href: withV(f.href, it.v || state.itemV[it.id] || state.v), target: "_blank", rel: "noopener", title: f.text } });
     })));
 
     var save = button("存", function () {
@@ -1819,14 +1845,24 @@
     return Array.isArray(v) ? v.slice().sort() : v;
   }
 
-  /** 一個輸入框＋「加」鈕：Enter 或按鈕送，send 回 Promise。 */
+  /** 一份附件（清冊編號或網址）顯示什麼、連到哪；files 是主機查好的 [{id, name, url, closed}]。說過不讀的沒有連結。 */
+  function docLink(d, files) {
+    var f = arr(files).filter(function (x) { return x && x.id === d; })[0] || {};
+    if (/^https?:\/\//i.test(d)) return { text: String(d).replace(/\/+$/, "").split("/").pop(), href: d };
+    return { text: f.name || String(d), href: f.closed ? null : f.url || "/api/file?id=" + encodeURIComponent(d) };
+  }
+
+  /** 一個輸入框＋「加」鈕：Enter 或按鈕送，send 回 Promise<{ok}>；ok 才清掉她打的字。 */
   function sayBox(label, send) {
     var inp = h("input", { cls: "input grow", attrs: { type: "text", maxlength: 500, placeholder: label, "aria-label": label } });
     var go = function () {
       var t = inp.value.trim();
       if (!t) return;
       inp.disabled = true;
-      send(t).then(function () { inp.disabled = false; inp.value = ""; });
+      send(t).then(function (r) {
+        inp.disabled = false;
+        if (r && r.ok) inp.value = "";
+      }, function () { inp.disabled = false; });
     };
     inp.addEventListener("keydown", function (ev) { if (ev.key === "Enter" && !ev.isComposing) go(); });
     return h("div", { cls: "detail-add" }, [inp, button("加", go, "btn ghost")]);
@@ -2168,19 +2204,13 @@
 
   /** 離線時檔案本身存進 IndexedDB（ArrayBuffer，iPhone 舊版存 Blob 不穩），主機開了照 /api/upload 送。 */
   function queueFiles(files) {
-    var chain = Promise.resolve();
-    files.forEach(function (f) {
-      chain = chain.then(function () {
-        if (f.size > UPLOAD_MAX) {
-          toast(f.name + "：檔太大了（50 MB 以內）");
-          return null;
-        }
-        return f.arrayBuffer().then(function (data) {
-          return enqueue("upload", null, "傳檔：" + f.name, { name: f.name, type: f.type, data: data });
-        });
+    return window.WillyQueue.queueAll(files, UPLOAD_MAX, function (f) {
+      return f.arrayBuffer().then(function (data) {
+        return enqueue("upload", null, "傳檔：" + f.name, { name: f.name, type: f.type, data: data });
       });
+    }).then(function (got) {
+      toast(window.WillyQueue.queuedSay(got, queuedText("檔先存在這台")), null, !!(got.big.length || got.bad.length));
     });
-    return chain.then(function () { toast("主機沒開，檔先存在這台，" + QUEUED_TEXT); });
   }
 
   function uploadFiles(files) {
@@ -2193,6 +2223,7 @@
         });
     }
     var ok = 0;
+    var had = [];
     var last = "";
     var chain = Promise.resolve();
     files.forEach(function (f, i) {
@@ -2204,7 +2235,8 @@
         toast("正在傳 " + (i + 1) + "/" + files.length + "：" + f.name);
         return api("/api/upload?name=" + enc(f.name), { method: "POST", body: f, raw: true }).then(function (r) {
           var d = r.data || {};
-          if (r.status === 200 && d.ok) ok++;
+          if (r.status === 200 && d.ok && d.have) had.push(f.name + "：" + d.message);
+          else if (r.status === 200 && d.ok) ok++;
           else last = f.name + "：" + (d.message || d.error || (r.status === 413 ? "檔太大了（50 MB 以內）" : "沒放進去"));
         }).catch(function () {
           last = f.name + "：連不上主機";
@@ -2212,7 +2244,7 @@
       });
     });
     chain.then(function () {
-      toast(ok ? "已放進暫存區，AI 會接著整理" + (last ? "；" + last : "") : last || "沒放進去");
+      toast((ok ? ["已放進暫存區，AI 會接著整理"] : []).concat(had, last ? [last] : []).join("；") || "沒放進去");
     });
   }
 
@@ -3465,6 +3497,7 @@
   function renderOfflineNote() {
     var input = h("input", { cls: "input grow", attrs: { type: "text", placeholder: "離線時先記一句", "aria-label": "離線時先記一句" } });
     var list = h("div", { cls: "queued-notes" });
+    var left = lsJson(NOTE_DRAFT + state.v);  // 上次沒存成的字：主機開了打開隨手記會放回去
     function draw() {
       list.textContent = "";
       state.queue.filter(function (q) { return q.kind === "note"; }).forEach(function (q) {
@@ -3474,15 +3507,17 @@
     var save = function () {
       var v = input.value.trim();
       if (!v) return;
-      input.value = "";
-      enqueue("note", { append: v, at: clock(new Date()) }, "隨手記：" + v).then(draw);
+      enqueue("note", { append: v, at: clock(new Date()) }, "隨手記：" + v).then(function (ok) {
+        if (ok && input.value.trim() === v) input.value = "";
+        draw();
+      });
     };
     input.addEventListener("keydown", function (ev) {
       if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229) save();
     });
     main([h("h1", { cls: "note-title", text: "隨手記" }),
       h("p", { cls: "muted", text: "主機沒開，隨手記要主機開了才看得到。可以先記一句，主機開了會接在最後。" }),
-      h("div", { cls: "form-row" }, [input, button("記下", save, "btn primary")]), list]);
+      h("div", { cls: "form-row offline-note" }, [input, button("記下", save, "btn primary")]), list, left ? lostBox(left.text).box : null]);
     draw();
     return null;
   }
@@ -3491,13 +3526,14 @@
     if (state.offline) return renderOfflineNote();
     var area = h("textarea", { cls: "note", attrs: { "aria-label": "隨手記", placeholder: "隨手記點什麼，停手一下就會存" } });
     var info = h("p", { cls: "note-info", attrs: { "aria-live": "polite" } });
-    var note = { area: area, info: info, base: null, timer: null, saving: false, again: false };
+    var note = { area: area, info: info, base: null, timer: null, saving: false, again: false, unsaved: false, v: state.v };
     state.note = note;
     area.disabled = true;
     main([h("h1", { cls: "note-title", text: "隨手記" }), area, info]);
     area.addEventListener("input", function () {
       if (note.timer) clearTimeout(note.timer);
       info.textContent = "還沒存";
+      putDraft(note);
       note.timer = setTimeout(function () { saveNote(note); }, NOTE_DELAY);
     });
     area.addEventListener("blur", function () { flushNote(); });
@@ -3505,13 +3541,44 @@
   }
 
   function loadNote(note) {
+    var draft = lsJson(NOTE_DRAFT + note.v);
     return api("/api/note").then(function (r) {
       if (r.status !== 200 || !r.data) throw new Error();
-      note.area.value = r.data.text || "";
+      var plan = window.WillyQueue.draftPlan(draft, { text: r.data.text || "", base: r.data.base });
+      note.area.value = plan === "put" ? draft.text : r.data.text || "";
       note.base = r.data.base;
       note.area.disabled = false;
       note.info.textContent = "停止打字 1.5 秒自動存";
-    }).catch(function () { note.info.textContent = "連不上主機，隨手記讀不到"; });
+      if (plan === "none") return lsSet(NOTE_DRAFT + note.v, "");
+      toast("上次沒存成的字放回來了");
+      if (plan === "aside") return keepUnsaved(note, draft.text, r.data.text || "");
+      note.unsaved = true;
+      return saveNote(note);
+    }).catch(function () {
+      note.info.textContent = "連不上主機，隨手記讀不到";
+      if (draft) keepUnsaved(note, draft.text, null);
+    });
+  }
+
+  /** 還沒存成的字先放這台（關掉分頁也在），存成了才拿掉。 */
+  function putDraft(note) {
+    lsSet(NOTE_DRAFT + note.v, JSON.stringify({ text: note.area.value, base: note.base }));
+  }
+
+  function noteSaved(note, text) {
+    if (note.area.value !== text) {  // 存的時候她又打了：計時器會再存，草稿的 base 先跟上
+      putDraft(note);
+      return;
+    }
+    note.unsaved = false;
+    note.info.textContent = "已存";
+    var draft = lsJson(NOTE_DRAFT + note.v);
+    if (draft && draft.text === text) lsSet(NOTE_DRAFT + note.v, "");
+  }
+
+  function noteFailed(note, why) {
+    note.unsaved = true;
+    note.info.textContent = why;
   }
 
   function saveNote(note) {
@@ -3520,17 +3587,23 @@
       note.timer = null;
     }
     if (note.base === null) return Promise.resolve();
+    if (note.area.value === note.tooLong) {  // 太長存不了的，字沒變就不再送
+      noteFailed(note, NOTE_TOO_LONG);
+      return Promise.resolve();
+    }
     if (note.saving) {
       note.again = true;
       return Promise.resolve();
     }
     note.saving = true;
     var text = note.area.value;
-    return api("/api/note", { method: "POST", body: { text: text, base: note.base } }).then(function (r) {
-      if (r.status === 200 && r.data) {
+    return api("/api/note", { method: "POST", body: { text: text, base: note.base }, v: note.v }).then(function (r) {
+      if ((r.status === 200 && r.data) || (r.status === 409 && r.data && r.data.text === text)) {
         note.base = r.data.base;
-        if (note.area.value === text) note.info.textContent = "已存";
+        noteSaved(note, text);
       } else if (r.status === 409 && r.data) {
+        note.unsaved = false;
+        if (!note.area.isConnected) return;  // 已經離開這頁：字在草稿裡，下次打開放在旁邊
         toast("別的地方剛改過，已重新載入");
         keepUnsaved(note, note.area.value, r.data.text || "");
         note.area.value = r.data.text || "";
@@ -3538,12 +3611,13 @@
         note.again = false;
         note.info.textContent = "已重新載入";
       } else if (r.status === 413) {
-        note.info.textContent = "隨手記太長，存不了";
+        note.tooLong = text;
+        noteFailed(note, NOTE_TOO_LONG);
       } else {
-        note.info.textContent = "沒存成";
+        noteFailed(note, "還沒存成，等一下會再試；字先留在這台");
       }
     }).catch(function () {
-      note.info.textContent = "連不上主機，沒存成";
+      noteFailed(note, "連不上主機，還沒存；連上會再存一次，字先留在這台");
     }).then(function () {
       note.saving = false;
       if (note.again) {
@@ -3558,16 +3632,23 @@
   function keepUnsaved(note, text, server) {
     if (!text || text === server) return;
     if (!note.lost) {
-      note.lost = h("textarea", { cls: "note", attrs: { readonly: true, "aria-label": "你剛打的（沒存到）" } });
-      note.area.parentNode.appendChild(h("details", { attrs: { open: true } }, [h("summary", { text: "你剛打的（沒存到，要的話複製回去）" }), note.lost]));
+      var made = lostBox("");
+      note.lost = made.area;
+      note.area.parentNode.appendChild(made.box);
     }
     note.lost.value = text;
+  }
+
+  function lostBox(text) {
+    var area = h("textarea", { cls: "note", attrs: { readonly: true, "aria-label": "你剛打的（沒存到）" } });
+    area.value = text;
+    return { area: area, box: h("details", { attrs: { open: true } }, [h("summary", { text: "你剛打的（沒存到，要的話複製回去）" }), area]) };
   }
 
   /** 離開隨手記或游標離開時：還沒存的馬上存。 */
   function flushNote() {
     var note = state.note;
-    if (note && note.timer) saveNote(note);
+    if (note && (note.timer || note.unsaved)) saveNote(note);
     if (note && !$("main").contains(note.area)) state.note = null;
   }
 

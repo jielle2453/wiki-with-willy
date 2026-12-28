@@ -36,7 +36,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from kb import guard
+from kb._lib import vault_find
 from kb._lib import batches, config, credentials, entities, extract, inventory, office, pending, profile, turn
 from kb._lib import sources as sources_lib
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
@@ -93,7 +93,7 @@ SET_HELPER = {"on": "記好了：這次建置派製卡助手", "off": "記好了
 HELPER_VALUES = tuple(SET_HELPER)
 BAD_HELPER = "helper 只能是 on 或 off"
 NO_HELPER = "還沒問這次建置要不要派製卡助手"
-GIVEN_UP = {True: "- 沒整理成 {n} 份：{names}", False: "- 製卡助手沒做成 {n} 份：{names}"}
+GIVEN_UP = {True: "- 沒整理成 {n} 份：{names}", False: "- 在背景沒整理成 {n} 份：{names}"}
 TERMINAL = "終端機"  # 沒有守門插的 --session：終端機跑的
 ENV_KEYS = ("python", "kb", "trust", "memory", "sac", "pdf", "office", "disk", "old_wiki")  # 九項
 
@@ -161,7 +161,7 @@ def _turn_id(vault):
 
 def _above(p):
     """p 在別的知識庫裡面（上層有 .system/sources.json）就回那個知識庫。"""
-    return guard.find_vault(str(p.parent))
+    return vault_find.find_vault(str(p.parent))
 
 
 IGNORED_NAMES = {"desktop.ini", "thumbs.db"}

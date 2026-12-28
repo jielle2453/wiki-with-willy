@@ -384,7 +384,7 @@ def _alias(vault, args, as_json, conversation, turn_id):
     if got["merge_with"] is not None:
         other = got["merge_with"]["name"]
         refused = f"「{other}」已經登記成一個實體了，是同一個就合併"
-        payload = {"refused": refused, "question": f"「{other}」已經登記成一個實體，跟{name}是同一個嗎？",
+        payload = {"refused": refused, "question": f"「{other}」已經記過了，跟{name}是同一個嗎？",
                    "results": plan._number([{"results": [
                        plan._result("是同一個，合併", [plan.cmd("entity", "merge", other, "--into", name)]),
                        plan._result("不是，先不加")]}])[0]["results"]}

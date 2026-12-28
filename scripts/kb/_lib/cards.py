@@ -12,7 +12,6 @@ mount 是 kb cards mount 的本體（重設一張卡掛的實體）。
 import os
 import re
 import urllib.parse
-import urllib.request
 from datetime import date
 from pathlib import Path
 
@@ -20,6 +19,7 @@ from kb._lib import config, profile
 from kb._lib.areas import HOLD_DIR
 from kb._lib.io import FileLock, write_text_atomic
 from kb._lib import machine
+from kb._lib.paths import long_path, reach
 
 CARDS_DIR = "檔案索引"
 INDEX_POSIX = "總目錄.md"
@@ -243,6 +243,7 @@ def open_link(path):
 
 def _open_link(path):
     """主位置絕對路徑 → file: 加 pathname2url。存在的先 realpath 取磁碟大小寫（實作疑義裁定 5），不存在照原樣。"""
+    import urllib.request  # 用到才載：連帶 http、ssl、email（B-909）
     p = str(path)
     if os.path.exists(p):
         p = os.path.realpath(p)
@@ -259,6 +260,7 @@ def old_link_same_place(vault, sources, entry, link):
 
     if entry.get("kind") == "link" or not str(link).startswith("file:") or not entry.get("locations"):
         return False
+    import urllib.request  # 用到才載：連帶 http、ssl、email（B-909）
     try:
         old = urllib.request.url2pathname(str(link)[len("file:"):])
         now = inventory.path_of(vault, sources, entry["locations"][0].get("uri", ""))
@@ -399,22 +401,35 @@ def read_right(front):
 
 # ---------- 對帳 ----------
 
-def _walk_cards(vault):
-    """檔案索引/ 底下全部 .md（跳過 . 開頭的夾與檔），回相對總資料夾的路徑（正斜線），照路徑排。"""
-    root = Path(vault) / CARDS_DIR
+def _walk_cards(vault, closed=None):
+    """檔案索引/ 底下全部 .md（跳過 . 開頭的夾與檔），回相對總資料夾的路徑（正斜線、不帶長路徑前綴），照路徑排。
+    closed 給清單：開不了的夾（相對路徑, 原因）記進去（D-614）。"""
+    root = long_path(Path(vault) / CARDS_DIR)  # 整棵走長路徑：起點短、底下也可能深到看不到
     out = []
-    if not root.is_dir():
+    if not os.path.isdir(root):
         return out
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def rel_of(p):
+        return CARDS_DIR + p[len(root):].replace("\\", "/")
+
+    def on_error(e):
+        if closed is not None and not isinstance(e, FileNotFoundError):
+            closed.append((rel_of(e.filename), e.strerror or type(e).__name__))
+    for dirpath, dirnames, filenames in os.walk(root, onerror=on_error):
         dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
         for name in sorted(filenames):
             if name.lower().endswith(".md") and not name.startswith("."):
-                out.append(Path(dirpath, name).relative_to(vault).as_posix())
+                out.append(f"{rel_of(dirpath)}/{name}")
     return sorted(out)
 
 
+def closed_dirs(closed):
+    """開不了的夾也進 broken：底下有沒有卡不知道，不能當成沒有（D-614）。"""
+    return [{"path": rel, "reason": f"夾打不開：{why}", "unread": True, "dir": True} for rel, why in sorted(closed)]
+
+
 def _read(vault, rel):
-    return (Path(vault) / rel).read_text(encoding="utf-8")
+    return reach(Path(vault) / rel).read_text(encoding="utf-8")
 
 
 def _scan_groups(vault, deadline=None):
@@ -435,15 +450,19 @@ def _scan_groups(vault, deadline=None):
 
 def _scan_groups_files(vault, deadline=None):
     """回 (groups, broken)：groups {編號: [{"path", "front"}, …]}（照路徑排）；解析不了、沒有編號的進 broken。
+    檔讀不了、夾開不了的那筆帶 unread（不是檔頭寫壞，D-614）；夾的另帶 dir。
     deadline（time.monotonic 的時刻）給開場 hook：讀每張卡之前看一次，過了丟 TimeoutError（answer 裁定 17）。"""
     import time
-    groups, broken = {}, []
-    for rel in _walk_cards(vault):
+    groups, broken, closed = {}, [], []
+    for rel in _walk_cards(vault, closed):
         if deadline is not None and time.monotonic() > deadline:
             raise TimeoutError("讀卡讀太久")
         try:
             front = parse_front(_read(vault, rel))
-        except (ValueError, OSError, UnicodeDecodeError) as e:
+        except OSError as e:
+            broken.append({"path": rel, "reason": f"檔頭解析不了：{e}", "unread": True})
+            continue
+        except (ValueError, UnicodeDecodeError) as e:
             broken.append({"path": rel, "reason": f"檔頭解析不了：{e}"})
             continue
         cid = front.get("編號")
@@ -451,7 +470,7 @@ def _scan_groups_files(vault, deadline=None):
             broken.append({"path": rel, "reason": "檔頭「編號」的格式不對" if "編號" in front else "檔頭少了「編號」"})
         else:
             groups.setdefault(cid, []).append({"path": rel, "front": front})
-    return groups, broken
+    return groups, broken + closed_dirs(closed)
 
 
 def scan_cards(vault):
@@ -643,7 +662,7 @@ def _restore_pdf(vault):
 
 def _mtime(vault, rel):
     try:
-        return (Path(vault) / rel).stat().st_mtime
+        return reach(Path(vault) / rel).stat().st_mtime
     except OSError:
         return 0
 
@@ -840,7 +859,7 @@ def sync_fronts(vault, turn_id, ids=None, undo=None, groups=None):
         if undo is not None:
             undo.file(card["path"])
         turn.backup(vault, card["path"], turn_id, by="program")
-        write_text_atomic(Path(vault) / card["path"], new)
+        write_text_atomic(reach(Path(vault) / card["path"]), new)
         shas[cid] = (before, inventory.card_sha(vault, card["path"]))
         changed.append({"path": card["path"], "action": "modify"})
     if inventory.follow_redo(vault, shas, turn_id, undo):
@@ -889,7 +908,7 @@ def seen(vault, sources, fid, turn_id):
     if new != text:
         before = inventory.card_sha(vault, card["path"])
         turn.backup(vault, card["path"], turn_id, by="program")
-        write_text_atomic(Path(vault) / card["path"], new)
+        write_text_atomic(reach(Path(vault) / card["path"]), new)
         changed.append({"path": card["path"], "action": "modify"})
         if inventory.follow_redo(vault, {fid: (before, inventory.card_sha(vault, card["path"]))}, turn_id):
             changed.append({"path": inventory.INVENTORY_POSIX, "action": "modify"})
@@ -1449,7 +1468,7 @@ def mount(vault, fid, names, turn_id):
         if updated != text:
             before = inventory.card_sha(vault, card["path"])
             turn.backup(vault, card["path"], turn_id, by="program")
-            write_text_atomic(Path(vault) / card["path"], updated)
+            write_text_atomic(reach(Path(vault) / card["path"]), updated)
             inventory.follow_redo(vault, {fid: (before, inventory.card_sha(vault, card["path"]))}, turn_id)
     return {"id": fid, "title": _title(card), "path": card["path"], "entities": new, "was": was,
             "changed": updated != text}
@@ -1464,7 +1483,7 @@ def prune_dirs(vault, rel):
     """刪卡後父夾空就移除，最多到 檔案索引/ 底下第一層（檔案索引本身不刪）。"""
     parts = rel.split("/")
     for depth in range(len(parts) - 1, 1, -1):
-        d = Path(vault).joinpath(*parts[:depth])
+        d = reach(Path(vault).joinpath(*parts[:depth]))
         try:
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
@@ -1478,7 +1497,7 @@ def remove_card(vault, rel, turn_id):
     """卡備成 delete 後刪、收空夾。"""
     from kb._lib import turn
     turn.backup(vault, rel, turn_id, action="delete")
-    os.remove(Path(vault) / rel)
+    os.remove(reach(Path(vault) / rel))
     from kb._lib import card_base
     card_base.forget(vault, rel)
     prune_dirs(vault, rel)
@@ -1579,8 +1598,9 @@ def _sync_all(vault, sources, turn_id, undo=None):
     def write(rel, text):
         if undo is not None:
             undo.file(rel)
-        (Path(vault) / rel).parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(Path(vault) / rel, text)
+        here = reach(Path(vault) / rel)
+        here.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(here, text)
     for dup in data["duplicates"]:  # 同編號多張：留正本，其餘備進回合後刪（測試後修正裁定 20）
         for rel in dup["drop"]:
             drop(rel)
@@ -1598,7 +1618,7 @@ def _sync_all(vault, sources, turn_id, undo=None):
             updated.append(old)
             changed.append({"path": old, "action": "modify"})
             continue
-        if (Path(vault) / new).exists():
+        if reach(Path(vault) / new).exists():
             try:
                 same = parse_front(_read(vault, new)).get("編號") == item["id"]
             except (ValueError, OSError, UnicodeDecodeError):
@@ -1614,7 +1634,7 @@ def _sync_all(vault, sources, turn_id, undo=None):
         shas[item["id"]] = (before, inventory.card_sha(vault, new))
         if undo is not None:
             undo.file(old)
-        os.remove(Path(vault) / old)
+        os.remove(reach(Path(vault) / old))
         prune_dirs(vault, old)
         from kb._lib import card_base
         card_base.rekey(vault, old, new, synced=False)  # 搬的只換檔頭，內文位元組不動：紀錄原樣換鍵
@@ -1646,7 +1666,7 @@ def follow_outside(vault, sources, ids, turn_id, undo=None):
             if undo is not None:
                 undo.file(rel)
             turn.backup(vault, rel, turn_id)
-            write_text_atomic(Path(vault) / rel, text)
+            write_text_atomic(reach(Path(vault) / rel), text)
             changed.append(rel)
     return changed
 
@@ -1888,7 +1908,8 @@ def _render_index(vault, turn_id):
         for c in group:
             shown[c["path"]] = c["front"]
     for b in broken:
-        shown[b["path"]] = _broken_front(vault, b)
+        if not b.get("dir"):
+            shown[b["path"]] = _broken_front(vault, b)
     for rel in sorted(shown):
         parts = rel.split("/")[1:]
         node = tree
@@ -1932,8 +1953,7 @@ def _render_index(vault, turn_id):
     if turn_id:
         from kb._lib import turn
         turn.backup(vault, INDEX_POSIX, turn_id)
-    write_text_atomic(machine.at(vault, INDEX_POSIX), text)
-    renders.record(vault, INDEX_POSIX, text)
+    renders.write_page(vault, INDEX_POSIX, text)
     return count
 
 

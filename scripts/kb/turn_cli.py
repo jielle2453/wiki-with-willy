@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 
-from kb import guard
+from kb._lib import vault_find
 from kb.cli import NO_SUCH_TURN
 from kb._lib import credentials, journal, turn
 from kb._lib import io as kio
@@ -104,7 +104,7 @@ def mask_saved_value(vault, value):
 
 
 def run(args):
-    vault = guard.find_vault(os.getcwd())
+    vault = vault_find.find_vault(os.getcwd())
     if vault is None:
         print(NOT_IN_VAULT)
         return 2

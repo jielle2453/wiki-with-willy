@@ -25,6 +25,7 @@ delete-outputs 的句子）；--json 照留代號。clean：本體在 _lib/clean
 什麼都不動，列出是哪幾份、被哪一句改過（D-508）。
 """
 import argparse
+import filecmp
 import json
 import os
 import re
@@ -32,13 +33,16 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from kb import guard, journal_cli
+from kb import journal_cli
+from kb._lib import vault_find
 from kb._lib import card_base, credentials, inventory, items, ledger, turn
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb._lib.areas import HOLD_DIR
 from kb._lib.io import read_json, write_json_atomic, write_text_atomic
+from kb._lib.paths import long_path
 from kb._lib import machine
+from kb._lib.paths import reach
 
 ENTRY_LINES_MAX = 15
 CLI_LOCK_TIMEOUT = 30
@@ -69,6 +73,8 @@ MOVE_OPEN = "退不回去：「{name}」裡有檔案正開著，什麼都沒動�
 MOVE_FAILED = "退不回去：{why}，什麼都沒動"
 MOVE_CREDENTIAL = "退不回去：「{name}」裡有檔名像密碼或金鑰的檔，不搬進知識庫；先把那些檔移開再說退回，什麼都沒動"
 PURGED_MARK = "（已排除）"
+LONG_UNSURE = "「{name}」路徑太長，當時記不清是不是新放的，沒有動"  # B-898：舊紀錄
+NOT_BACK = "「{name}」沒退回來：{why}；舊的那份還在 {where}，請服務人員放回去"  # B-898：登記來源的檔
 ADOPT_FAILED = "「{kind}」沒退成：舊的內容沒寫進去；要退回的那一份{where}"
 FILE_OPEN = "退不回去：「{rel}」正開著（檔案總管、Office 或記事本），什麼都沒動；關掉再說一次退回"
 UNEXPECTED = "退不回去：{why}；可能只退了一部分，先別再說退回，請服務人員看一下"
@@ -378,15 +384,16 @@ def _copy_back(vault, src, dst):
     """把備份寫回原位（型別夾編號裁定 10）：Windows 上隱藏的檔（kb init 把 CLAUDE.md 設成隱藏）shutil.copy2 寫不進去
     （來源不是隱藏的時候被拒），先拿掉隱藏、寫完設回去。能不能寫的檢查（_writable）照舊用 r+b 開：隱藏檔開得了，
     唯讀、被 Office 開著的照舊擋；隱藏這件事由這裡保證寫得了。寫完設回隱藏失敗不中斷退回：記一行 hook-errors.log（裁定 13）。"""
-    hidden = os.name == "nt" and dst.is_file() and bool(getattr(os.stat(dst), "st_file_attributes", 0) & FILE_ATTRIBUTE_HIDDEN)
+    here = reach(dst)
+    hidden = os.name == "nt" and here.is_file() and bool(getattr(os.stat(here), "st_file_attributes", 0) & FILE_ATTRIBUTE_HIDDEN)
     if hidden:
-        _set_hidden(dst, False)
+        _set_hidden(here, False)
     try:
-        shutil.copy2(src, dst)
+        shutil.copy2(src, here)
     finally:
         if hidden:
             try:
-                _set_hidden(dst, True)
+                _set_hidden(here, True)
             except OSError as e:
                 from kb._lib import ledger
                 rel = Path(dst).relative_to(Path(vault)).as_posix() if Path(dst).is_relative_to(Path(vault)) else Path(dst).name
@@ -446,7 +453,7 @@ def _locked_file(vault, target, delete_outputs, sources):
     for e in target["entries"]:
         rel = back(e.get("path"))
         now = ahead(rel)
-        p = Path(vault) / now
+        p = reach(Path(vault) / now)
         if not p.is_file():
             continue
         if e.get("action") == "create":
@@ -471,6 +478,27 @@ def _plain(vault, e):
         except (ValueError, OSError):
             pass
     return why
+
+
+def _unsure_create(row, ext):
+    """舊版看不到超過 260 字的檔，她原本就有的也記成 create（B-898）：這種列不能拿來刪檔。"""
+    return len(os.path.abspath(ext)) >= 260 and not row.get("long_ok")
+
+
+def _put_back(vault, sources, acting, ext, backup, shown):
+    """登記來源的檔放回原位，再跟備份比一次內容（B-898）：退好了回 None，沒回來回要跟她說的那句。acting：退回這一句的回合。"""
+    real = Path(long_path(ext))
+    try:
+        turn.backup_source(vault, ext, None, acting, sources)
+        real.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(long_path(backup), real)
+        if filecmp.cmp(long_path(backup), real, shallow=False):
+            return None
+        why = "放回去的內容跟舊的那份不一樣"
+    except OSError as e:
+        why = _plain(vault, e)
+    ledger.log_error(vault, f"來源的檔沒退回來：{why}：{ext}", source="versions")
+    return NOT_BACK.format(name=Path(ext).name, why=why, where=shown)
 
 
 class _AdoptFailed(Exception):
@@ -854,7 +882,7 @@ def _prune_dirs(vault, rel):
     """刪檔後父夾空就移除，只移到型別夾那層（型別夾本身不刪）。"""
     parts = rel.split("/")
     for depth in range(len(parts) - 1, 1, -1):
-        d = Path(vault).joinpath(*parts[:depth])
+        d = reach(Path(vault).joinpath(*parts[:depth]))
         try:
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
@@ -867,7 +895,7 @@ def _prune_dirs(vault, rel):
 def _remove(vault, rel, acting_turn):
     """刪檔前先備進動作回合（action delete），再退一次救得回（D-074、D-011）。"""
     turn.backup(vault, rel, acting_turn, action="delete")
-    os.remove(machine.at(vault, rel))
+    os.remove(reach(machine.at(vault, rel)))
     _prune_dirs(vault, rel)
     _remirror(vault, machine.at(vault, rel))  # #49 審查：那一回合才建的本機那一半被拿掉，副本也要跟著換
 
@@ -1093,7 +1121,7 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
     ai_keys = _output_keys(vault)
 
     restored, removed, lost, touched_z3, kept_msgs, kept_ids = [], [], [], [], [], []
-    changed_backup, changed_srcs, not_adopted = [], [], []
+    changed_backup, changed_srcs, not_adopted, not_back = [], [], [], 0
     purged = False
     sctx = {"vault": vault, "rt": rt["turn"], "restored": [], "render": set()}
     for it in sorted(stream_items, key=lambda i: i["seq"], reverse=True):  # 流水檔：每一項寫一行反向的（多人共用 1）
@@ -1124,15 +1152,20 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
                     changed_backup.append(uri)
                     changed_srcs.append(src)
                     continue
-                turn.backup_source(vault, ext, None, rt["turn"], sources)
-                Path(ext).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, ext)
+                line = _put_back(vault, sources, rt["turn"], ext, src, turn.backup_shown(vault, target["turn"], recorded))
+                if line:
+                    not_back += 1
+                    not_adopted.append(line)
+                    continue
                 restored.append(uri)
-            elif action == "create" and Path(ext).is_file():
-                if _linked_to(ext, changed_srcs):  # 被原地改過的版本檔：照留
+            elif action == "create" and os.path.isfile(long_path(ext)):
+                if _linked_to(long_path(ext), changed_srcs):  # 被原地改過的版本檔：照留
+                    continue
+                if _unsure_create(e, ext):
+                    kept_msgs.append(LONG_UNSURE.format(name=Path(ext).name))
                     continue
                 turn.backup_source(vault, ext, None, rt["turn"], sources)
-                os.remove(ext)
+                os.remove(long_path(ext))
                 removed.append(uri)
             continue
         rel = back(recorded)  # 記在搬過的夾裡的檔，夾改回去之後在舊位置
@@ -1148,7 +1181,7 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
                 changed_srcs.append(src)
                 continue
             turn.backup(vault, rel, rt["turn"])
-            dst.parent.mkdir(parents=True, exist_ok=True)
+            reach(dst).parent.mkdir(parents=True, exist_ok=True)
             try:
                 _copy_back(vault, src, dst)
             except _AdoptFailed as failed:  # 那一種沒退成，別的照常（第二輪裁定 6）
@@ -1157,7 +1190,7 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
             restored.append(rel)
             if is_z3:
                 touched_z3.append(rel)
-        elif action == "create" and dst.is_file() and not _linked_to(dst, changed_srcs):
+        elif action == "create" and reach(dst).is_file() and not _linked_to(reach(dst), changed_srcs):
             # 成品照 D-011：沒明說就留著，之後用 delete-outputs 刪。「退回」本身那回合的 create 是退回時放回去的舊檔
             # （例如收起來的草稿），不是那回合的成品：清冊沒把它記成那回合的成品就照常拿掉（B 段落差 10）
             restored_back = target["reverted_turn"] and inv_error is None and rel not in out_rels
@@ -1199,7 +1232,7 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
             unmarked = _undo_revert_marks(vault, target)
         except ValueError:
             pass  # 標記已撤；清冊讀不到，成品 status 不對帳
-    if not_adopted and not (restored or removed or folders_done):  # 一件都沒退成（疑義 12）：只講沒退成，不算退回過、不寫 journal
+    if not_adopted and not (restored or removed or folders_done or moved_back):  # 一件都沒退成（疑義 12）：只講沒退成，不算退回過、不寫 journal
         _seal(vault, conversation)
         if as_json:
             print(json.dumps({"turn": target["turn"], "prompt_head": target["prompt_head"], "reverted": False,
@@ -1222,7 +1255,7 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
         tail = "成品 0 份"
     # R2-L3：升級前沒遮好的問會被搬進來，_describe 先壓空白再遮再嵌進句子，數字留著（D-086「程式段不遮」的例外）
     converted = _converted_line(vault, target["turn"], all_turns)  # 格式轉換不可退（#45-07）
-    sentence = f"已退回 {_describe(target)}：還原 {len(restored)}、移除 {len(removed)}、{tail}"  # B-074：不唸回合代號
+    sentence = f"已退回 {_describe(target)}：還原 {len(restored)}、移除 {len(removed)}、{f'沒退回來 {not_back}、' if not_back else ''}{tail}"  # B-074：不唸回合代號
     journal_cli.record_program_or_warn(
         vault, sentence,
         [{"path": rel, "action": "modify"} for rel in restored] + [{"path": rel, "action": "delete"} for rel in removed],
@@ -1855,13 +1888,17 @@ def _undo_file_item(ctx, led, it):
             gone = _drive_gone(vault, sources, [e])
             if gone:
                 return "skipped", "gone", DRIVE_GONE.format(name=gone[0], place=gone[1])
-            turn.backup_source(vault, ext, None, rt, sources)
-            Path(ext).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(backup, ext)
+            line = _put_back(vault, sources, rt, ext, backup, turn.backup_shown(vault, it["turn"], recorded))
+            if line:
+                return "skipped", "failed", line
             ctx["restored"].append(uri)
-        elif action == "create" and Path(ext).is_file():
+        elif action == "create" and os.path.isfile(long_path(ext)):
+            if _unsure_create(e, ext):
+                line = LONG_UNSURE.format(name=Path(ext).name)
+                ctx["kept"].append(line)
+                return "skipped", "kept", line
             turn.backup_source(vault, ext, None, rt, sources)
-            os.remove(ext)
+            os.remove(long_path(ext))
             ctx["removed"].append(uri)
         return "done", None, None
     root = Path(vault).resolve()
@@ -1872,22 +1909,22 @@ def _undo_file_item(ctx, led, it):
     if action in ("modify", "delete"):
         if not backup.is_file():
             return "skipped", "expired", WHY_WORDS["expired"]
-        if dst.is_file() and not _writable(dst):
+        if reach(dst).is_file() and not _writable(reach(dst)):
             return "skipped", "failed", FILE_OPEN.format(rel=recorded)
         turn.backup(vault, recorded, rt)
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        reach(dst).parent.mkdir(parents=True, exist_ok=True)
         _copy_back(vault, backup, dst)
         ctx["restored"].append(recorded)
         if is_z3:
             ctx["touched_z3"].append(recorded)
         return "done", None, None
     if action == "create":
-        if not dst.is_file():
+        if not reach(dst).is_file():
             return "skipped", "gone", ALREADY_GONE.format(rel=recorded)
         if is_z3:
             ctx["kept"].append(OUTPUT_KEPT.format(rel=recorded))
             return "skipped", "kept", OUTPUT_KEPT.format(rel=recorded)
-        if not _writable(dst):
+        if not _writable(reach(dst)):
             return "skipped", "failed", FILE_OPEN.format(rel=recorded)
         _remove(vault, recorded, rt)
         ctx["removed"].append(recorded)
@@ -2161,7 +2198,7 @@ def _overwritten_undo(vault, code, yes, as_json, conversation):
 
 
 def run(args):
-    vault = guard.find_vault(os.getcwd())
+    vault = vault_find.find_vault(os.getcwd())
     if vault is None:
         print(NOT_IN_VAULT)
         return 2

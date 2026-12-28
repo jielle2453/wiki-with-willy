@@ -10,7 +10,8 @@ import json
 import os
 from pathlib import Path
 
-from kb import guard, journal_cli
+from kb import journal_cli
+from kb._lib import vault_find
 from kb._lib import backup, clean, config
 
 LOCK_BUSY = backup.BUSY
@@ -45,7 +46,7 @@ def _check_lines(got):
 
 def run(args):
     as_json = getattr(args, "json", False)
-    found = guard.find_vault(os.getcwd())
+    found = vault_find.find_vault(os.getcwd())
     if found is None:
         _out(as_json, backup.NOT_A_VAULT, {"ok": False, "message": backup.NOT_A_VAULT})
         return 3

@@ -16,6 +16,7 @@ from pathlib import Path
 from kb._lib import cards, inventory
 from kb._lib.io import FileLock, read_json, write_json_atomic
 from kb._lib import machine
+from kb._lib.paths import reach
 
 BASE_POSIX = ".system/card_base.json"
 SCHEMA = 1
@@ -131,7 +132,7 @@ def all_cards(vault, deadline=None):
 def card_kind(vault, rel):
     """這個相對路徑是卡嗎：'file'、'synthesis' 或 None（檔要在）。"""
     parts = rel.split("/")
-    p = Path(vault) / rel
+    p = reach(Path(vault) / rel)
     if parts[0] == cards.CARDS_DIR and rel.lower().endswith(".md") and not any(x.startswith(".") for x in parts):
         return "file" if p.is_file() else None
     if len(parts) == 3 and not _reserved(parts[0]) and not parts[1].startswith(".") and parts[2] == f"{parts[1]}.md":
@@ -143,7 +144,7 @@ def card_kind(vault, rel):
 
 
 def _read_body(vault, rel):
-    return body_of((Path(vault) / rel).read_text(encoding="utf-8"))
+    return body_of(reach(Path(vault) / rel).read_text(encoding="utf-8"))
 
 
 # ---------- 寫的人更新基準 ----------
@@ -251,7 +252,7 @@ def scrub(vault, mention):
             pend = got.get("pending") if isinstance(got.get("pending"), dict) else {}
             texts = [got["body"]] + [v for v in pend.values() if isinstance(v, str)]
             try:
-                if not (Path(vault) / rel).is_file():
+                if not reach(Path(vault) / rel).is_file():
                     recs.pop(rel)
                 elif any(mention(t) for t in texts):
                     recs[rel] = _entry(_read_body(vault, rel))
@@ -306,7 +307,7 @@ def hunks(before, after):
 
 def _item(vault, rel, kind, hunk_list):
     try:
-        front = cards.parse_front((Path(vault) / rel).read_text(encoding="utf-8"))
+        front = cards.parse_front(cards._read(vault, rel))
     except (OSError, UnicodeDecodeError, ValueError):
         front = {}
     if kind == "file":
@@ -324,7 +325,7 @@ def _pulled_same_fn(vault):
     def f(rel):
         try:
             from kb._lib import refresh
-            return refresh.pulled_same(vault, rel, (Path(vault) / rel).read_text(encoding="utf-8"))
+            return refresh.pulled_same(vault, rel, cards._read(vault, rel))
         except Exception:  # noqa: BLE001
             return False
     return f

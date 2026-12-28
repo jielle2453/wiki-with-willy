@@ -8,6 +8,7 @@ update_check 是升級打包加的選填欄（背景查新版的結果）：{"da
 （upgrade.verify 的回傳，null 是沒有）；同一版、同一個 Python 背景不再重抓，換成功或清單換了新版本時清掉。
 tool_dirs 是選填欄（字串陣列，realpath、正斜線、不重複）：這台登記的工具夾，守門在知識庫裡跑那裡的程式時不判程式內容（D-564）。
 daily_done 是選填欄（YYYY-MM-DD）：這台電腦每天第一句要做的那批最近做完的日期（放寬丙 3b，D-327）。舊的 inbox_reminded 欄（D-045）不再用，讀到就略過。
+first_talk 是選填欄（YYYY-MM-DD）：這台第一次有對話的日期（回答先講急的講短）；記這欄之前就用過的（有 daily_done）不補記。
 讀改寫包 FileLock；壞 JSON 或形狀不對當空的重建（這個檔只有提示記號，別讓它拖垮開場，I-046）。
 """
 import json
@@ -299,6 +300,15 @@ def set_daily_done(vault, day):
     _set_text(vault, "daily_done", day)
 
 
+def first_talk(vault):
+    """這台第一次有對話的日期（YYYY-MM-DD）；沒記過回 None。只讀。"""
+    return _text_of(vault, "first_talk")
+
+
+def set_first_talk(vault, day):
+    _set_text(vault, "first_talk", day)
+
+
 def daily_bg(vault):
     """每天第一句背景算的「版本、排程」行（B-816）：算好還沒給的那幾行（list）；算過、沒有要給回 []；從來沒算過回 None。只讀。"""
     machine = _machine(_load(vault))
@@ -400,7 +410,18 @@ def source_paths(vault):
     """這台各來源的實際位置 {來源 id: 路徑}（第 2 份才寫，這份只讀）。"""
     machine = _machine(_load(vault))
     value = machine.get("source_paths") if machine else None
-    return dict(value) if isinstance(value, dict) else {}
+    return {**_old_source_paths(vault), **(value if isinstance(value, dict) else {})}
+
+
+def _old_source_paths(vault):
+    """還沒搬的舊庫，這台在舊位置 .system/env.json 記的來源位置：不讀的話排除夾會算到別的地方、原本不給 AI 看的就讀得到（B-851）。"""
+    from kb._lib import machine
+    try:
+        with open(Path(vault) / machine.SYSTEM / ENV_NAME, encoding="utf-8") as f:  # 搬過的庫沒有這個檔，先試它最省
+            value = json.load(f)["machines"][machine_name()]["source_paths"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    return dict(value) if isinstance(value, dict) and machine.never_relocated(vault) else {}
 
 
 def person(vault):

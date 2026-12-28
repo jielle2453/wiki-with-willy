@@ -3,7 +3,7 @@
 跟 kb asks 一樣會寫 .system/asks_seen.json（同 session 問過的不再問）、關掉到期的題。同一句只有第一次 lookup 帶。
 
 人讀第一行是摘要（實體、型別與狀態、各類份數、還沒整理幾份），之後每類一段；不印內部編號（日程確認後裁定 6），
-要編號取 --json。名稱沒登記：列提到它的卡，都沒有就一句「沒有登記這個名稱，也沒有卡提到它」，有製作中的檔再一行列出來（#37）。
+要編號取 --json。名稱沒登記：列提到它的卡（帶卡與原檔在哪、別信這類標記，D-616）與內文有這個詞的日程，都沒有就一句「沒有登記這個名稱，也沒有卡提到它」，有製作中的檔再一行列出來（#37）。
 """
 import argparse
 import json
@@ -62,6 +62,28 @@ def _card_line(c):
     return f"- {c['date']} {c['title']}" + (f"（{detail}）" if detail else "") + _marks(c)
 
 
+def _mention_lines(rows, total):
+    """照名字找到的卡，一張一行：帶卡與原檔在哪，不用再查一輪（D-616）。"""
+    out = []
+    for m in rows:
+        place = m["open"] or {}
+        out.append("｜".join([_card_line(m), f"{m['where']}有這個詞"] + (["對象：" + "、".join(m["entities"])] if m["entities"] else [])
+                            + [f"卡：{m['path']}", f"原檔：{place.get('path') or place.get('url') or '這台電腦找不到'}"]))
+        out += [f"  {rulings.KIND_TEXT.get(r['kind'], r['kind'])}（她 {r['date']} 說的，以這句為準）：{r['text']}" for r in m.get("rulings") or []]
+        out += [f"  {r['entity']}另有口述為準（不一定是這份）：{r['text']}" for r in m.get("entity_rulings") or []]
+    return out + ([f"……還有 {total - len(rows)} 張"] if total > len(rows) else [])
+
+
+def _agenda_lines(rows):
+    out = []
+    for i in rows:
+        when = agenda.with_weekday(i["date"])
+        if i.get("start"):
+            when = f"{agenda.with_weekday(i['start'])}～{when}"
+        out.append(f"- {when}{agenda.clock_text(i) + ' ' if i.get('time') else ''}{i['kind']} {i['text']}")
+    return out
+
+
 def wip_lines(got):
     """lookup、find 找不到時附的製作中檔一行（#37）；沒有回 []。"""
     wip, total = got.get("in_progress") or [], got.get("in_progress_total", 0)
@@ -76,14 +98,18 @@ def _lines(got):
     if got["entity"] is None:
         names = "、".join(x["name"] + (f"（{x['type']}）" if x.get("type") else "") for x in got.get("similar") or [])
         similar = [f"名稱有這個字的：{names}；要哪個用全名再查"] if names else []
-        if not got["mentions"]:
-            return [lookup_lib.NOTHING] + similar + wip_lines(got)
-        out = [f"沒有登記「{got['query']}」；有 {got['mentions_total']} 張卡提到它"] + similar
-        out += [f"- {m['title']}（{m['where']}）" for m in got["mentions"]]
-        if got["mentions_total"] > len(got["mentions"]):
-            out.append(f"……還有 {got['mentions_total'] - len(got['mentions'])} 張")
-        return out
+        if got["mentions"]:
+            out = [f"沒有登記「{got['query']}」；有 {got['mentions_total']} 張卡提到它"] + similar
+            out += _mention_lines(got["mentions"], got["mentions_total"]) + ([got["note"]] if got.get("note") else [])
+        elif got["agenda"]:
+            out = [f"沒有登記「{got['query']}」；沒有卡提到它，有 {len(got['agenda'])} 條日程提到"] + similar
+        else:
+            out = [lookup_lib.NOTHING] + similar
+        if got["agenda"]:
+            out += [f"日程（{lookup_lib.IN_TEXT}）："] + _agenda_lines(got["agenda"])
+        return out + ([got["no_name"]] if got.get("no_name") else []) + wip_lines(got)
     e = got["entity"]
+    apart = any(got.get(k) for k in ("elsewhere", "elsewhere_agenda", "elsewhere_in_progress"))
     out = [f"沒有登記「{got['query']}」，照「{got['partial']}」查："] if got.get("partial") else []
     out.append(_summary(got))
     if e["aliases"]:
@@ -98,9 +124,9 @@ def _lines(got):
         out += ["檔案卡："] + [_card_line(c) for c in got["cards"]]
     elif got.get("unlinked"):  # 情境測試第 21 項
         out.append(f"有 {got['mentions_total']} 張卡提到「{e['name']}」，還沒連到這個名字（照這幾張答）：")
-        out += [f"- {m['title']}（{m['where']}）" for m in got["mentions"]]
-        if got["mentions_total"] > len(got["mentions"]):
-            out.append(f"……還有 {got['mentions_total'] - len(got['mentions'])} 張")
+        out += _mention_lines(got["mentions"], got["mentions_total"])
+        if got.get("note") and not apart:
+            out.append(got["note"])
     if got["statements"]:
         out += ["口述："] + [f"- {s['date']} {s['text']}" + (f"（{s['said']}）" if s.get("said") else "")  # 多人帶誰說的（#43）
                            for s in got["statements"]]
@@ -115,18 +141,24 @@ def _lines(got):
             head = c["redo"] if c["stale"] else f"{c['text']}：{c['how']}"
             out.append(f"- {head}（算於 {c['date']}）")
     if got["agenda"]:
-        out.append("日程：")
-        for i in got["agenda"]:
-            when = agenda.with_weekday(i["date"])
-            if i.get("start"):
-                when = f"{agenda.with_weekday(i['start'])}～{when}"
-            out.append(f"- {when}{agenda.clock_text(i) + ' ' if i.get('time') else ''}{i['kind']} {i['text']}")
+        out += ["日程："] + _agenda_lines(got["agenda"])
     if got.get("no_name"):
         out.append(got["no_name"])
     if "in_progress_total" in got:  # 沒卡也沒卡提到：可能還在整理（情境測試第 5 項，同沒登記那條）
         out += wip_lines(got)
     elif got.get("in_progress"):  # 製作中（D-525）：還沒整理，問到讀原檔
         out.append("製作中：" + "、".join(cards.wip_label(r) for r in got["in_progress"]))
+    if apart:  # 可能是另一個對象的：放最後，上面的口述、裁示、日程才不會被當成它的（D-616）
+        where = f"提到「{got['query']}」、不在「{e['name']}」底下"
+        if got.get("elsewhere"):
+            out += [f"另有 {got['elsewhere_total']} 張{where}："] + _mention_lines(got["elsewhere"], got["elsewhere_total"])
+        if got.get("elsewhere_agenda"):
+            out += [f"另有 {len(got['elsewhere_agenda'])} 條日程{where}："] + _agenda_lines(got["elsewhere_agenda"])
+        if got.get("elsewhere_in_progress"):
+            rows = got["elsewhere_in_progress"]
+            out.append(f"另有 {len(rows)} 份還沒整理的檔{where}（像的讀原檔答，標「還沒整理，照原檔」）：" + "、".join(cards.wip_label(r) for r in rows))
+        if got.get("note"):
+            out.append(got["note"])
     return out
 
 

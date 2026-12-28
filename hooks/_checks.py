@@ -43,6 +43,8 @@ MISSING_SOURCES_SHOWN = 3
 MISSING_SOURCE_TEAM = "這台找不到來源「{alias}」（預設在 {spec}），請問她這台的「{alias}」在哪，答了跑 kb folders locate {alias} <路徑>。"  # 多人共用 2 第 3 點
 LEARNING_LINE = "這台第一次用，還在認檔案，好了再報變動；先不整理、不跟客戶提變動。"  # D-300
 WHO_LINE = "這台第一次用，請先問她這台電腦是誰在用（預設 {name}），答了跑 kb who set <名字>。"  # D-286
+FIRST_DAYS = 7
+FIRST_LINE = "她問能做什麼：一句講能問資料、記事、做文件，不列例句；她那句提到擔心什麼才答那件，沒有就停。4 行內。"
 ME_LINE = ("現在跟你講話的是{name}：「我」「我的事」就是{name}；問她的事先列負責人是{name}的、再列沒寫負責人的，"
            "別人的不列（她問全部才列）；記她自己的事負責人寫{name}，不反問。")  # 情境測試第 4、18 項
 CARD_EDITS_LINE = "客戶在 Obsidian 改了 {n} 張卡（kb cards edits）：先照 note skill 處理完再回答；那是客戶的意思，照做、不跟客戶提指令名。"  # D-270
@@ -451,8 +453,10 @@ def line_missing_sources(vault):
 def line_profile(vault):
     """客戶設定檔與型別第 7 點：profile.status 只讀、不寫 JSON 也不寫 md。有改（有內容差異，或調了型別順序）或讀不懂各一句；
     第一層有不在型別表的夾接在同一行後面，沒有前半時自己成一行；型別夾改名（D-247）認得出來就在同一行講。"""
-    from kb._lib import profile
+    from kb._lib import batches, profile
 
+    if batches.unattended():  # 定時自動整理：這裡每一句都叫 AI 跑 kb profile apply，那時一律拒絕（B-933）
+        return None
     st = profile.status(vault)
     head = None
     if st["state"] == "changed" and profile.has_change(st):
@@ -531,6 +535,24 @@ def daily_pending(vault):
     except Exception as e:  # noqa: BLE001
         log_vault(vault, e)
         return True
+
+
+def line_first(vault):
+    """這台第一次有對話起 7 天內回一行（第一次打招呼怎麼答）；以前就用過的（有 daily_done、沒有 first_talk）不記不印。
+    要在 daily_lines 記 daily_done 之前叫。"""
+    from datetime import date
+
+    from kb._lib import env
+
+    first = env.first_talk(vault)
+    if first is None:
+        from kb._lib import batches
+
+        if env.daily_done(vault) or batches.unattended():
+            return None
+        first = _today()
+        env.set_first_talk(vault, first)
+    return FIRST_LINE if 0 <= (date.today() - date.fromisoformat(first)).days < FIRST_DAYS else None
 
 
 def line_wip(vault):
@@ -669,6 +691,12 @@ CARRIED_LINE = ("她在{page}寫了：『{text}』（id {cid}）。照意思記�
                 "處理完跑 kb renders drop {cid}")
 
 
+def saved_notes(vault):
+    from kb._lib import ledger
+
+    return ledger.take_notes(vault)
+
+
 def carried_lines(vault):
     """renders.json 的 carried 還沒交給 AI 的，每筆一行、記 handed（只交一次）。"""
     from kb._lib import hand, renders
@@ -779,6 +807,8 @@ def turn_lines(vault, session_id):
     if daily_pending(vault):
         for line in guarded(daily_lines, vault) or []:
             tell(line)
+    for line in guarded(saved_notes, vault) or []:  # 狀態檔壞了重建過、她改的還沒存進去（B-896）
+        tell(line)
     for line in guarded(take_daily_bg, vault) or []:  # 背景算好的版本、排程行（B-816）
         tell(line)
     tell(guarded(line_who, vault), once=True)  # 多人而這台沒記是誰：同一個對話只講一次（D-286）

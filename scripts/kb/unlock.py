@@ -11,7 +11,8 @@ import json
 import os
 import sys
 
-from kb import guard, journal_cli, turn_cli
+from kb import journal_cli, turn_cli
+from kb._lib import vault_find
 from kb._lib import io as kio
 from kb._lib import turn, unlock
 
@@ -126,7 +127,7 @@ HANDLERS = {"save": _save, "get": _get, "forget": _forget, "list": _list, "autho
 
 def run(args):
     as_json = getattr(args, "json", False)
-    found = guard.find_vault(os.getcwd())  # 只信 cwd 所在的知識庫
+    found = vault_find.find_vault(os.getcwd())  # 只信 cwd 所在的知識庫
     if found is None:
         print(NOT_IN_VAULT)
         return 3

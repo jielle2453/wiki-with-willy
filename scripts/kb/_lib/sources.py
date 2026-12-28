@@ -104,8 +104,19 @@ class Sources:
         return None
 
 
-def load(vault):
-    return Sources(vault, load_raw(vault))
+def load(vault, old_place=False):
+    """old_place 只有守門帶（B-851）：整個庫都還沒搬過、這台的夾沒有登記表時，讀舊位置那份（只讀、不搬）；
+    其他呼叫端照舊丟 FileNotFoundError，不會在 kb upgrade --finish 搬完前往下寫。"""
+    try:
+        raw = load_raw(vault)
+    except FileNotFoundError:
+        from kb._lib import machine
+        from kb._lib.io import read_json
+        raw = read_json(Path(vault) / SOURCES_REL) if old_place and machine.never_relocated(vault) else None
+        if raw is None:
+            raise
+        _check_raw(raw)
+    return Sources(vault, raw)
 
 
 def hold_root(vault):
@@ -136,6 +147,10 @@ def load_raw(vault):
         data = {"schema_version": 1, "sources": []}  # 別台建的庫、來源還一筆都沒有（流水檔沒有行）：這台當空的（#110）
     if data is None:
         raise FileNotFoundError(SOURCES_REL)
+    return _check_raw(data)
+
+
+def _check_raw(data):
     if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
         raise ValueError(f"{SOURCES_REL} 格式不對：要有 sources 清單")
     for i, s in enumerate(data["sources"], 1):

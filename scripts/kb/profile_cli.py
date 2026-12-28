@@ -46,6 +46,14 @@ PENDING_TYPE = ("型別「{type}」還有 {n} 個實體要換型別：{names}；
                 "--type <新型別>（看不出來才問），換完這個型別自動拿掉。")
 PENDING_SHOWN = 8
 APPLY_ERROR = "設定檔讀不懂：{error}；照錯誤用 Edit 改好再跑 kb profile apply，改不好就 kb versions 退回上一版。"
+HELD_HEAD = "設定頁有幾處跟同事後來改的對不上，那幾處我沒照頁面改："
+HELD = HELD_HEAD + "{items}。要改或要拿掉，直接跟我說。"  # B-933，照念
+HELD_PAGE = "你原本那張另外存在 {path}"
+KEEP_FAILED = "你改的那張設定頁另存不成：{error}；這次沒有套用，頁沒動"
+HELD_MARK = "（同事後來改過，不會照頁面改）"
+UNATTENDED_APPLY = "定時整理不套用設定頁，等有人在的對話再處理"
+UNATTENDED_ADD = "現在沒有人在，設定頁有還沒套用的改動，這次不改設定；卡照做，待補型別留著。"
+UNATTENDED_SKIP = "現在沒有人在，設定頁有還沒套用的改動，這次不改設定；這份先跳過、不要做卡，用 --failed 記原因。"
 CHANGED = [{"path": profile.PROFILE_POSIX, "action": "modify"}, {"path": profile.MD_POSIX, "action": "modify"}]
 
 
@@ -154,8 +162,8 @@ def _public(st):
             "renames": [{"from": a, "to": b} for a, b in st.get("moves") or []]}
 
 
-def check_lines(st):
-    """回 (行, exit code)。"""
+def check_lines(st, kept=None):
+    """回 (行, exit code)。kept：profile.hold_others 換好的那份，它沒有的行是不會照頁面改的，後面標出來（B-933）。"""
     if st["state"] == "missing":
         return [MISSING], 0
     if st["state"] == "error":
@@ -166,7 +174,12 @@ def check_lines(st):
     if not profile.has_change(st):
         return [renamed or NO_CONTENT_DIFF], 0
     summary = profile.summary_full(st["diff"]) or ORDER_SUMMARY
-    return [f"客戶設定檔有改：{summary}"] + _detail_lines(st) + _move_lines(st), 0
+    kept = kept or st
+    if summary == ORDER_SUMMARY and not profile.has_change(kept):
+        summary += HELD_MARK
+    held = set(_detail_lines(dict(st, diff=kept.get("asked") or st["diff"]))) - set(_detail_lines(kept))
+    return ([f"客戶設定檔有改：{summary}"] + [ln + HELD_MARK if ln in held else ln for ln in _detail_lines(st)]
+            + _move_lines(kept)), 0
 
 
 ORDER_SUMMARY = "型別順序"
@@ -182,9 +195,11 @@ def _move_lines(st):
 
 def _check(vault, as_json):
     st = profile.status(vault)
-    lines, code = check_lines(st)
+    kept, held = profile.hold_others(vault, st)
+    lines, code = check_lines(st, kept if held else st)
     if as_json:
-        print(json.dumps(_public(st), ensure_ascii=False))
+        extra = {"held": [ln for ln in lines if ln.endswith(HELD_MARK)]} if held else {}
+        print(json.dumps(dict(_public(st), **extra), ensure_ascii=False))
     else:
         print("\n".join(lines))
     return code
@@ -223,8 +238,71 @@ def _with_dirs(summary, removed, kept):
     return f"{head}（{'；'.join(notes)}）{sep}{rest}"
 
 
-def _apply_locked(vault, as_json, conversation, drop_tags=False, rename_tags=()):
+def _unattended():
+    from kb._lib import batches
+    return batches.unattended()
+
+
+def _refuse_unattended(as_json):
+    print(json.dumps({"applied": False, "message": UNATTENDED_APPLY}, ensure_ascii=False) if as_json else UNATTENDED_APPLY)
+    return 3
+
+
+def _keep_page(vault, st, held, as_json):
+    """有幾處沒照頁面改：重畫前先把她那張頁照磁碟上的備進回合（write_locked 備的是舊設定畫出來的，B-933）；同回合早就備過
+    （只留第一份）、跟現在這張不同，就另存一份。回 {"held": 那句, "held_page": 另存的路徑（有才帶）}，沒有被擋的回空的；
+    存不成印拒絕句、回 None，呼叫端不寫。"""
+    if not held:
+        return {}
+    out = {"held": HELD.format(items="；".join(held))}
+    turn_id = turn.current(vault)["turn"]
+    turn.backup(vault, profile.MD_POSIX, turn_id)
+    page, kept = machine.at(vault, profile.MD_POSIX).read_bytes(), turn.backup_file_of(vault, turn_id, profile.MD_POSIX)
+    if kept.is_file() and kept.read_bytes() == page:
+        return out
+    from kb._lib import renders
+    try:
+        out["held_page"] = renders.keep(vault, profile.MD_POSIX, page.decode("utf-8"))
+    except OSError as e:  # 含 NotSaved
+        _refuse(as_json, st, KEEP_FAILED.format(error=e))
+        return None
+    out["held"] += HELD_PAGE.format(path=out["held_page"])
+    return out
+
+
+def _redraw_only(vault, st, held, as_json):
+    """頁上的差異全是別台後來寫的（B-933）：設定不動，只把設定頁重畫成現在的設定。"""
+    note = _keep_page(vault, st, held, as_json)
+    if note is None:
+        return 3
+    profile.write_locked(vault, st["data"], turn.current(vault)["turn"])
+    if as_json:
+        print(json.dumps(dict(_public(st), applied=False, created_dirs=[], unskipped=0, message=note["held"], **note),
+                         ensure_ascii=False))
+    else:
+        print(note["held"])
+    return 0
+
+
+def _recheck(vault, data):
+    """換過的設定合起來畫出來再解析一次（B-933），例如兩台各加一條偏好就超過上限；不過回錯誤句，過了回 None。"""
+    try:
+        profile.parse_md(profile.render_text(data, profile.card_titles(vault, data)), config.get(vault, "card_title_max_chars"),
+                         known_types=[t["name"] for t in data["types"]], **profile.preference_limits(vault),
+                         resolve=profile.template_resolver(vault, data), uses=profile.known_uses(vault, data))
+    except profile.ProfileError as e:
+        return e.message
+    return None
+
+
+def _apply_locked(vault, as_json, conversation, drop_tags=False, rename_tags=(), whole=False):
+    """whole：apply --from，整份照那個檔，不看是哪一台寫的。"""
+    if _unattended():  # 定時自動整理沒有人在：什麼都不寫（B-933）
+        return _refuse_unattended(as_json)
     st = profile.status(vault)
+    held = []
+    if not whole:  # 後面的標籤對帳、建夾、刪空夾、摘要都用換過的
+        st, held = profile.hold_others(vault, st)
     if st["state"] == "missing":
         _refuse(as_json, st, MISSING)
         return 3
@@ -245,6 +323,10 @@ def _apply_locked(vault, as_json, conversation, drop_tags=False, rename_tags=())
         return 3
     if st["state"] == "ok" and (st["renamed"] or st["moves"] or st["to_create"]):
         return _apply_dirs_only(vault, st, as_json, conversation)
+    if held and not profile.has_change(st):
+        if st["renamed"] or st["to_create"]:
+            return _apply_dirs_only(vault, st, as_json, conversation, held)
+        return _redraw_only(vault, st, held, as_json)
     if st["state"] == "ok":  # 沒有內容差異也補跑不整理種類與關於你（冪等；上次寫完設定檔才失敗的會補上，測試後修正裁定 12、19）
         turn_id = turn.current(vault)["turn"]
         unskipped = inventory.unskip_kinds(vault, _stale_skip_kinds(vault, st["data"]), turn_id)
@@ -264,18 +346,25 @@ def _apply_locked(vault, as_json, conversation, drop_tags=False, rename_tags=())
     if blocked:
         _refuse(as_json, st, f"「{blocked[0]}」已經有同名的檔，不能建成型別夾；先改名或搬走")
         return 3
-    created = _create_dirs(vault, st, as_json)
-    if created is None:
-        return 3
     old, new = st["data"], st["new"]
-    turn_id = turn.current(vault)["turn"]
-    for name in created:  # 建的夾記進回合（D-142）：退回時空的就拿掉
-        turn.record_folder(vault, turn_id, "make", name)
     merged = profile.merge(old, new, first=old.get("applied") is None)
     merged["types"] = _with_plan_dirs(merged["types"], st["plan_types"])
     pend = st["pending_types"]
     merged["types"] = profile.with_pending(merged["types"], old["types"], [p["type"] for p in pend])
     data = dict(old, **merged, applied=profile.now())
+    problem = _recheck(vault, data) if held else None
+    if problem:
+        _refuse(as_json, st, APPLY_ERROR.format(error=problem))
+        return 3
+    note = _keep_page(vault, st, held, as_json)
+    if note is None:
+        return 3
+    created = _create_dirs(vault, st, as_json)
+    if created is None:
+        return 3
+    turn_id = turn.current(vault)["turn"]
+    for name in created:  # 建的夾記進回合（D-142）：退回時空的就拿掉
+        turn.record_folder(vault, turn_id, "make", name)
     try:
         retagged, dir_changed, touched = _write_with_tag_plan(vault, data, tag_plan, turn_id, st["moves"],
                                                               _renamed_pairs(st))
@@ -326,10 +415,11 @@ def _apply_locked(vault, as_json, conversation, drop_tags=False, rename_tags=())
     journal_cli.record_program_or_warn(vault, sentence[1:], changed, "profile apply", conversation)
     if as_json:
         print(json.dumps(dict(_public(st), applied=True, created_dirs=created, removed_dirs=removed_dirs,
-                              unskipped=len(unskipped), about=about, pending_types=pend), ensure_ascii=False))
+                              unskipped=len(unskipped), about=about, pending_types=pend, **note),
+                         ensure_ascii=False))
         return 0
     print(sentence)
-    for line in about_lines + pending_lines:
+    for line in about_lines + pending_lines + ([note["held"]] if note else []):
         print(line)
     return 0
 
@@ -395,11 +485,14 @@ def _dir_work(vault, undo, turn_id, moves, renamed):
     return changed + more, touched
 
 
-def _apply_dirs_only(vault, st, as_json, conversation):
+def _apply_dirs_only(vault, st, as_json, conversation, held=()):
     """設定檔內容沒改、只有型別夾要跟上（她改了夾名、預設的夾不在、編號對不上）：照 folder_check 記 dir、建夾、改名。"""
     blocked = [n for n in st["to_create"] if (vault / n).exists()]
     if blocked:
         _refuse(as_json, st, f"「{blocked[0]}」已經有同名的檔，不能建成型別夾；先改名或搬走")
+        return 3
+    note = _keep_page(vault, st, held, as_json)
+    if note is None:
         return 3
     created = _create_dirs(vault, st, as_json)
     if created is None:
@@ -408,7 +501,7 @@ def _apply_dirs_only(vault, st, as_json, conversation):
     turn_id = turn.current(vault)["turn"]
     for name in created:
         turn.record_folder(vault, turn_id, "make", name)
-    data = dict(old, types=st["plan_types"])
+    data = dict(old, types=profile.with_pending(st["plan_types"], old["types"], st["removed_empty"]))  # 待移除的先留著，不留下沒有型別的段落與標籤（B-933）
 
     def act(undo):
         changed = _write_profile(vault, data, turn_id, undo)
@@ -427,9 +520,9 @@ def _apply_dirs_only(vault, st, as_json, conversation):
     journal_cli.record_program_or_warn(vault, "；".join(lines), changed, "profile apply", conversation)
     if as_json:
         print(json.dumps(dict(_public(st), applied=True, created_dirs=created, removed_dirs=[], unskipped=0,
-                              message=lines[0] if lines else ""), ensure_ascii=False))
+                              message=lines[0] if lines else "", **note), ensure_ascii=False))
     else:
-        print("\n".join(lines))
+        print("\n".join(lines + ([note["held"]] if note else [])))
     return 0
 
 
@@ -461,6 +554,8 @@ FROM_UNREADABLE = "讀不到填好的設定檔：{}"
 def _apply_from(vault, from_md, as_json, conversation):
     """--from：先用 apply 同一支解析驗那份（讀不懂回節與列、不寫），過了才備份、換掉 系統/客戶設定檔.md、照 apply 做；
     apply 拒絕就把原本的 md 寫回去。"""
+    if _unattended():  # 在換掉 md 之前就擋：設定頁的位元組不變（B-933）
+        return _refuse_unattended(as_json)
     st = profile.status(vault)
     if st["state"] == "missing":
         _refuse(as_json, st, MISSING)
@@ -489,7 +584,7 @@ def _apply_from(vault, from_md, as_json, conversation):
     old = md.read_text(encoding="utf-8") if md.is_file() else None
     turn.backup(vault, profile.MD_POSIX, turn.current(vault)["turn"])
     kio.write_text_atomic(md, text)
-    code = _apply_locked(vault, as_json, conversation)
+    code = _apply_locked(vault, as_json, conversation, whole=True)
     if code != 0 and old is not None:
         kio.write_text_atomic(md, old)
     return code
@@ -498,7 +593,7 @@ def _apply_from(vault, from_md, as_json, conversation):
 # ---------- note 改設定檔：show／add／remove（D-144） ----------
 
 PENDING = "設定檔有你改過還沒套用的地方（{summary}），先套用再改"
-PENDING_ASK = "設定檔有你改過還沒套用的地方（{summary}），要先套用嗎？"
+PENDING_ASK = "你改過的設定還沒生效（{summary}），要先套用嗎？"
 PENDING_ERROR = "設定檔有你改過但讀不懂：{error}，改好之前我記不了"
 BAD_FIELD = "「{arg}」要寫成 欄=值"
 WRITTEN_BUT = "設定檔已改好，但後面沒做完（{why}）；跑 kb profile apply 會補上"
@@ -602,13 +697,19 @@ def _make_dirs(vault, names, turn_id):
 
 
 def _first_payload(first):
-    return {"applied_first": True, "applied_first_summary": first["summary"]} if first else {}
+    if not first:
+        return {}
+    if first["held"]:  # 有幾處沒照頁面改：摘要是整張頁的，不能照講；帶那一句（B-933）
+        return {"applied_first": first["lines"] != [first["held"]], "held": first["held"]}
+    return {"applied_first": True, "applied_first_summary": first["summary"]}
 
 
 def _apply_first(vault, pend, conversation):
     """profile add 遇手改（D-307(4)）：先照 apply 套用手改（同一回合、同一把鎖）；apply 失敗才回錯誤。回 {"summary", "lines"}。"""
     import contextlib
     import io
+    if _unattended():
+        raise Refused(UNATTENDED_ADD)
     if pend["error"]:
         raise Refused(APPLY_ERROR.format(error=pend["error"]))
     buf = io.StringIO()
@@ -616,7 +717,8 @@ def _apply_first(vault, pend, conversation):
         code = _apply_locked(vault, False, conversation)
     if code != 0:
         raise Refused(buf.getvalue().strip())
-    return {"summary": pend["summary"], "lines": buf.getvalue().strip().splitlines()}
+    lines = buf.getvalue().strip().splitlines()
+    return {"summary": pend["summary"], "lines": lines, "held": next((ln for ln in lines if ln.startswith(HELD_HEAD)), None)}
 
 
 FIELDS_GONE = "數字欄這一節拿掉了，不用記；她講到的數字照一般口述記（kb statement add）"
@@ -1290,7 +1392,7 @@ def settle_pending(vault, turn_id, old_type):
 
 
 PENDING_CATEGORY = "「{old}」只在 {n} 張檔案卡的待補型別裡、型別表沒有；「{new}」要加成新型別，先說它是哪一大類"
-PENDING_QUESTION = "「{new}」是哪一大類？（「{old}」只在 {n} 張檔案卡的待補型別裡，改名後這幾張會換成「{new}」、之後整理掛上實體）"
+PENDING_QUESTION = "「{new}」是哪一大類？（有 {n} 份還沒分類、先標著「{old}」，改名後會一起換成「{new}」）"
 PENDING_DONE = "已把 {n} 張檔案卡的待補型別「{old}」換成「{new}」{added}；下次整理會把這些卡掛上「{new}」的實體，不對可以說退回"
 
 
@@ -1311,7 +1413,7 @@ def _pending_rename(vault, data, old, new, category, checking, as_json, conversa
     added = "" if row_new is not None else f"，「{new}」加進型別表（{category}）"
     if checking:
         do = ["profile", "type", "rename", old, "--to", new] + (["--category", category] if row_new is None else [])
-        question = f"要把 {len(pend)} 張檔案卡待補型別的「{old}」換成「{new}」嗎？" + (added.lstrip("，") + "。" if added else "")
+        question = f"有 {len(pend)} 份還沒分類、先標著「{old}」，要一起換成「{new}」嗎？" + (added.lstrip("，") + "。" if added else "")
         return _check_out(as_json, "rename", old, new, imp, question, [_result(1, f"改名叫{new}", [cmd(*do)]),
                                                                         _result(2, "先不要")])
     turn_id = turn.current(vault)["turn"]
@@ -1364,11 +1466,11 @@ FIELD_TAKEN = "「{type}」已經有「{to}」這個標籤欄"
 SAME_WORD = "「{word}」跟「{to}」是同一個"
 SAME_NAME = "「{word}」本來就叫這個名字"
 LAST_WORD = "「{field}」只剩「{word}」這個詞；要拿掉整欄用 {cmd}"
-HAND_DROP = "第八節拿掉了「{type}／{field}」的「{word}」，有 {n} 個{type}用到"
-HAND_DROP_FIELD = "第八節拿掉了「{type}／{field}」這一欄，有 {n} 個{type}用到"
+HAND_DROP = "標籤拿掉了「{type}／{field}」的「{word}」，有 {n} 個{type}用到"
+HAND_DROP_FIELD = "標籤拿掉了「{type}／{field}」這一欄，有 {n} 個{type}用到"
 HAND_NOT_APPLIED = "沒有套用"
-HAND_QUESTION = "{line}：是改名、要從卡上拿掉，還是要併到別的詞？"
-HAND_QUESTION_MANY = "第八節拿掉了 {n} 個有用到的詞或欄：是改名、要從卡上拿掉，還是要併到別的詞？"
+HAND_QUESTION = "{line}：是改名、要從筆記上拿掉，還是要併到別的詞？"
+HAND_QUESTION_MANY = "標籤拿掉了 {n} 個有用到的詞或欄：是改名、要從筆記上拿掉，還是要併到別的詞？"
 HAND_SINGLE = "{type}／{field} 有 {n} 個標了兩個以上的詞；要改成單選得先拿掉多的"
 HAND_REVERT_NOTE = "用 Edit 改設定檔第 8 節（拿掉的詞或欄那一格改回原樣），再跑 kb profile apply；然後照使用者的話跑 kb profile tag merge 或 rename。"
 DROP_NONE = "第八節沒有拿掉卡上用到的詞或欄，不用 --drop-tags"
@@ -1751,17 +1853,17 @@ def _hand_refusal(left, pairs):
         question = HAND_QUESTION_MANY.format(n=len(left))
         drop_label = ("卡上的這幾個詞一起拿掉，照你改的套用" if all(r["word"] for r in left)
                       else "卡上的這幾個詞與欄一起拿掉，照你改的套用")
-        revert_label = "其實是要併到別的詞：先把第八節那幾格改回去，再跟我說要併到哪個"
+        revert_label = "其實是要併到別的詞：先把標籤那幾格改回去，再跟我說要併到哪個"
     elif first["word"] is None:
         line = f"{_drop_line(first)}；{HAND_NOT_APPLIED}"
         question = HAND_QUESTION.format(line=_drop_line(first))
         drop_label = f"卡上的「{first['field']}」這一行一起拿掉，照你改的套用"
-        revert_label = f"其實是改名：先把第八節那格改回去，再跟我說「{first['field']}」改叫什麼"
+        revert_label = f"其實是改名：先把標籤那格改回去，再跟我說「{first['field']}」改叫什麼"
     else:
         line = f"{_drop_line(first)}；{HAND_NOT_APPLIED}"
         question = HAND_QUESTION.format(line=_drop_line(first))
         drop_label = f"卡上的{first['word']}一起拿掉，照你改的套用"
-        revert_label = f"其實是要併到別的詞：先把第八節那格改回去，再跟我說{first['word']}併到哪個"
+        revert_label = f"其實是要併到別的詞：先把標籤那格改回去，再跟我說{first['word']}併到哪個"
     results = []
     keyed = [pairs.get((_k(r["type"]), _k(r["field"]))) for r in left]
     if all(r["word"] is not None for r in left) and all(keyed):

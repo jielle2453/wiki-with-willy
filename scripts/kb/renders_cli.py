@@ -10,6 +10,7 @@ import json
 
 from kb import journal_cli
 from kb._lib import agenda, hand, pending, renders, rulings, turn
+from kb._lib.io import NOT_SAVED, NotSaved
 from kb._lib import io as kio
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
 
@@ -107,6 +108,9 @@ def _drop(vault, args, as_json, conversation):
     if page is None:
         print(NO_SUCH)
         return 3
+    if item is None:
+        print(NOT_SAVED)
+        return 3
     _refresh(vault, page, turn_id)
     text = renders.carried_line(item)
     journal_cli.record_program_or_warn(vault, f"{hand.page_name(page)}「你加的」不用了：{text}",
@@ -139,6 +143,9 @@ def run(args):
         return 3
     except ValueError as e:
         print(f"狀態檔讀不到：{e}")
+        return 3
+    except NotSaved:
+        print(NOT_SAVED)
         return 3
     except TimeoutError:
         print("等不到鎖（別的指令正在改），沒有寫入；請稍後再試")

@@ -9,7 +9,7 @@ import json
 import os
 import sys
 
-from kb import guard
+from kb._lib import vault_find
 from kb._lib import journal, turn
 from kb._lib import io as kio
 
@@ -100,7 +100,7 @@ def _recent(vault, args, as_json):
 
 
 def run(args):
-    vault = guard.find_vault(os.getcwd())
+    vault = vault_find.find_vault(os.getcwd())
     if vault is None:
         print(NOT_IN_VAULT)
         return 2

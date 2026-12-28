@@ -120,8 +120,9 @@ def _list(vault, args, as_json):
     from kb._lib import people
     multi = people.multi(vault)  # 多人帶誰說的（#43）；單人照舊
     for s in items:
-        who = f"，{statements.said_by(s, True)}" if multi else ""
-        print(f"- {s.get('date')} {s.get('text')}（{'、'.join(s.get('entities') or [])}{who}）{STATUS_SUFFIX.get(s.get('status'), '')}")
+        names = "、".join(s.get("entities") or [])
+        about = "，".join(x for x in (names, statements.said_by(s, True) if multi else "") if x)
+        print(f"- {s.get('date')} {s.get('text')}{f'（{about}）' if about else ''}{STATUS_SUFFIX.get(s.get('status'), '')}")
     return 0
 
 

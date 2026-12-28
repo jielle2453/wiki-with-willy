@@ -5,10 +5,10 @@ WIKI_WITH_WILLY_HOME_DIR 有值就用那個夾（測試套件、自我檢查指�
 #103（D-586）：排程補的標 "from":"schedule"、不帶 seen，是「候選」：others、網頁都只收有 seen 的（開場登記過）；
 沒有 from 的舊格式有 seen 就當登記過。seed 時拿掉路徑不在、而且 90 天沒開過（或沒開過）的。"""
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from kb._lib.io import FileLock, read_json, write_json_atomic
+from kb._lib.io import edit_json, settled
 
 SCHEMA = 1
 HOME_ENV = "WIKI_WITH_WILLY_HOME_DIR"
@@ -38,25 +38,20 @@ def load():
 def _load():
     """回 (清單, 要不要從排程補)：沒有檔、壞檔、還沒補過（沒有 seeded）都要補。"""
     p = path()
-    if not p.exists():
-        return [], True
     try:
-        data = read_json(p)
-        items = data.get("vaults") if isinstance(data, dict) else None
-        if not isinstance(items, list):
+        data, bad = settled(p, lambda d: isinstance(d, dict) and isinstance(d.get("vaults"), list))  # 撞上別的程式換檔會重讀（B-901）
+        if bad:
             raise ValueError("格式不對")
-        good = [v for v in items if isinstance(v, dict) and isinstance(v.get("path"), str) and v["path"]]
-        return good, data.get("seeded") is not True
+        if data is None:
+            return [], True
+        return _good(data["vaults"]), data.get("seeded") is not True
     except (OSError, ValueError) as e:
         _log(f"知識庫清單 {p} 讀不懂，當成空的：{type(e).__name__}: {e}")
         return [], True
 
 
-def _write(items, seeded):
-    data = {"schema": SCHEMA, "vaults": items}
-    if seeded:
-        data["seeded"] = True
-    write_json_atomic(path(), data)
+def _good(items):
+    return [v for v in items if isinstance(v, dict) and isinstance(v.get("path"), str) and v["path"]]
 
 
 def _merge(items, vault, seen):
@@ -109,12 +104,25 @@ def seed_from_schedule():
 
 
 def _update(fn, seeding=False):
-    p = path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(p.with_name(p.name + ".lock")):
-        items, need = _load()
+    """鎖裡讀改寫；讀不到、寫不進、等不到鎖丟 io.NotSaved，清單沒動（B-896）。"""
+    def change(data):
+        items, need = _good((data or {}).get("vaults") or []), (data or {}).get("seeded") is not True
         fn(items, need)
-        _write(items, seeding or not need)
+        return dict({"schema": SCHEMA, "vaults": items}, **({"seeded": True} if seeding or not need else {}))
+    _new, kept, day = edit_json(path(), change, lambda d: isinstance(d, dict) and isinstance(d.get("vaults"), list),
+                           lambda: broken_copy(path()), lock_of(path()))
+    if kept:
+        from kb._lib import ledger
+        ledger.rebuilt(None, "這台電腦的知識庫清單", "vaults.json", kept, day, "vaults")
+
+
+def lock_of(p):
+    """鎖檔因此叫 <檔>.lock.lock（FileLock 自己還會加一次）：改掉的話，新舊版同時在跑時會各拿各的鎖。"""
+    return p.with_name(p.name + ".lock")
+
+
+def broken_copy(p):
+    return p.with_name(f"{p.name}.broken-{datetime.now():%Y%m%d-%H%M%S}")
 
 
 def touch(vault):

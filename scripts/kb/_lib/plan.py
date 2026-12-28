@@ -53,7 +53,7 @@ NAMES_DO = "到門檻的新名字：有把握的 kb entity accept，有疑慮的
 # 非整理台不讀外掛檔（情境修整 40）：carding.md 第十一節的判斷縮成一句
 NAMES_DO_NI = ("照掛的卡判斷：看得清楚的 kb entity accept；可能跟已登記的同一個（先 kb entity list 比）、分不清人或公司或案子、"
                "只出現一次像打錯或縮寫的不動，留給 asks")
-JUDGED_TELL = "名字有把握的我直接登記了 {n} 個（{names}）；要看名單或有不對的跟我說"
+JUDGED_TELL = "名字有把握的我先記下了 {n} 個（{names}）；要看名單或有不對的跟我說"
 JUDGED_SHOWN = 5
 TAGGED_TELL = "{name}標了：{what}"  # 標籤字典第五節（D-238）：這一回合標籤正本多了的詞（D-505，沒有綜合卡的也講）
 TAGGED_MORE = "另外 {n} 個也照字典標了"
@@ -63,7 +63,7 @@ ANNOUNCE = {True: "有 {n} 份要整理，大約{how_long}，我做完再回答�
             False: "有 {n} 份要整理，大約{how_long}；要停的話跟我說一聲"}
 # 份數多那題（D-199：只講時間，用量一句話）：鍵是 card_helper 的模式；ask 兩種時間都講、讓她選誰做（#85，不寫「比較省」）
 BATCH_QUESTION = {"ask": "有 {n} 份要整理，份數多，會用掉比平常多的額度。要我自己做（大約{alone}，做完前要等我）"
-                         "還是派製卡助手在背景做（大約{helper}，這期間照常問我）？",
+                         "還是放在背景做（大約{helper}，這期間照常問我）？",
                   "always": "有 {n} 份要整理，大約{helper}；份數多，會用掉比平常多的額度。現在做嗎？",
                   "never": "有 {n} 份要整理，大約{alone}；份數多，會用掉比平常多的額度。現在做嗎？"}
 UNREADABLE_LISTED = 5
@@ -375,7 +375,7 @@ def _batch(waiting, full_plan, vault, config):
     if mode != "ask":
         return _ask("batch", "batch", question, [_result("現在做", note=BATCH_NOW_NOTE, then=full_plan), later])
     return _ask("batch", "batch", question, [
-        _result("現在做，派製卡助手在背景做（之後也派）", [cmd("config", "set", "card_helper", "always")],
+        _result("現在做，放在背景做（之後也這樣）", [cmd("config", "set", "card_helper", "always")],
                 note=BATCH_NOW_NOTE, then=full_plan),
         _result("現在做，我自己做（之後也是）", [cmd("config", "set", "card_helper", "never")],
                 note=BATCH_NOW_NOTE, then=full_plan),
@@ -732,7 +732,7 @@ def _draft_asks(vault):
 
 # ---------- 收件匣的檔要放哪（收件匣第 5 點，D-244、D-178） ----------
 
-INBOX_QUESTION = "{title}（暫存區）要放到哪裡？"
+INBOX_QUESTION = "「{title}」先放在「暫存區」資料夾，要放到哪裡？"
 INBOX_PLACES = 3
 INBOX_LATER = "先放著"
 NOT_DESTINATIONS = (inventory.HOLD.casefold(),)
@@ -1168,7 +1168,7 @@ def _opened_tell(vault):
             for o in opened if o.get("label")]
 
 
-UNBACKED_TELL = "暫存區有 {n} 份沒經程式放進來，這幾份退回拿不掉"  # produce 第 5 點：只數這次待製卡裡的
+UNBACKED_TELL = "「暫存區」資料夾裡有 {n} 份不是我放的，這幾份退回拿不掉"  # produce 第 5 點：只數這次待製卡裡的
 
 
 def _unreadable_line(name, reason):

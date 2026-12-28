@@ -39,7 +39,7 @@ from kb._lib import config, content_fp, credentials
 from kb._lib import sources as sources_lib
 from kb._lib.areas import HOLD_DIR, OLD_INBOX, OLD_OUTPUT
 from kb._lib.io import FileLock, read_json, write_json_atomic
-from kb._lib.paths import inside, long_path, normalize
+from kb._lib.paths import inside, long_path, normalize, reach
 from kb._lib import machine
 
 INVENTORY_REL = Path(".system") / "inventory.json"
@@ -184,7 +184,7 @@ def _write(vault, entries):
 def card_sha(vault, rel):
     """檔案卡檔的 sha256 前 12 碼（redo 記號比對用）；讀不了回 None。"""
     try:
-        return hashlib.sha256((Path(vault) / rel).read_bytes()).hexdigest()[:12]
+        return hashlib.sha256(reach(Path(vault) / rel).read_bytes()).hexdigest()[:12]
     except OSError:
         return None
 

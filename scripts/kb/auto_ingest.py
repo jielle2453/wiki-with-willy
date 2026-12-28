@@ -191,16 +191,16 @@ NOT_INGEST_HERE = "不是整理台"
 NOT_INGEST_ON = "這台不是整理台（整理交給「{name}」那台），自動整理只在那台開；要換整理台說「這台當整理台」"
 
 
-def _scan_excel(vault):
-    """以前抽字讀錯的 Excel 卡還沒掃完（D-613）：背景開健檢去掃、不等它。沒有新檔的伺服器不會叫 claude，等不到開場那次。
-    掃完就不再叫：平常的健檢照舊只由開場開。"""
+def _once(vault):
+    """升級後做一次的項目還沒做完（runner.ONCE）：背景開健檢去做、不等它。沒有新檔的伺服器不會叫 claude，等不到開場那次。
+    做完就不再叫：平常的健檢照舊只由開場開。"""
     try:
         from kb.lint import runner, state
         from kb.lint.checks import excel_misread
         excel_misread.refresh(vault)
-        if runner.excel_waiting(vault, state.load(vault)):
+        if runner.once_waiting(vault, state.load(vault)):
             runner.opening(vault)
-    except Exception as e:  # noqa: BLE001  掃不了不擋整理
+    except Exception as e:  # noqa: BLE001  做不了不擋整理
         ledger.log_error(vault, f"自動整理開不了健檢：{type(e).__name__}: {str(e)[:200]}", source="auto-ingest")
 
 
@@ -211,7 +211,7 @@ def run_once(vault):
     if not config.ingest_here(vault):  # D-603：整理台關著時別台不代整理；同樣的 skip 已記過就不再記
         last = _rows(vault)[-1:]
         return None if last and last[0].get("why") == NOT_INGEST_HERE else {"result": "skip", "why": NOT_INGEST_HERE}
-    _scan_excel(vault)
+    _once(vault)
     where = machine.at(vault, LOCK_POSIX)
     where.parent.mkdir(parents=True, exist_ok=True)
     lock = FileLock(where, timeout=0, stale=RUN_LIMIT + 600)

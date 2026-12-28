@@ -15,6 +15,7 @@ from pathlib import Path
 from kb._lib import inventory, turn
 from kb._lib.io import read_json
 from kb._lib import machine
+from kb._lib.paths import reach
 
 RECORD_FILES = {  # .system/ 的 JSON → 條目清單的鍵（每筆有 id）
     ".system/agenda.json": "items",
@@ -108,7 +109,7 @@ class Ledger:
         for t in self._backup_index().get(path, []):
             if t > tid:
                 return self.backup_file(t, path)
-        now = machine.at(self.vault, path)
+        now = reach(machine.at(self.vault, path))
         return now if now.is_file() else None
 
     # ---------- 項目 ----------

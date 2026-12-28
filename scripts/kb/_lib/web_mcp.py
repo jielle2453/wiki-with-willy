@@ -18,6 +18,7 @@ from pathlib import Path
 from kb._lib import web_machine, web_pages
 from kb._lib.io import FileLock, read_json, write_json_atomic
 from kb._lib import machine
+from kb._lib.paths import reach
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26")
 BODY_MAX = 64 * 1024
@@ -272,7 +273,7 @@ def _card(key, vault, rel):
         raise ToolError(NOT_FOUND_CARD)
     target, rel = got
     try:
-        with open(target, "rb") as f:
+        with open(reach(target), "rb") as f:
             text = f.read(web_pages.PAGE_MAX).decode("utf-8-sig", "replace").replace("\r\n", "\n")
     except OSError:
         raise ToolError(NOT_FOUND_CARD) from None

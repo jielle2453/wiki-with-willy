@@ -123,8 +123,11 @@ def _todo_lines(vault, data, limit):
     if new or stale or moved or unreadable or missing or broken or dups or extra:
         first = (f"待製卡 {new + stale} 份（新 {new}、重做 {stale}）；搬動 {moved}；"
                  f"讀不到 {unreadable}、原檔不見 {missing}（見 {machine.pages_rel(vault, '待處理.md')}）")
-        if broken:
-            first += f"；檔頭有問題 {broken} 張"
+        unread = sum(1 for b in data["broken"] if b.get("unread"))  # 不是寫壞，是現在打不開（D-614）
+        if broken > unread:
+            first += f"；檔頭有問題 {broken - unread} 張"
+        if unread:
+            first += f"；打不開 {unread} 張"
         if dups:
             first += f"；同編號多張 {dups} 組（跑 kb cards sync）"
         lines.append(first + "".join(f"；{x}" for x in extra))
@@ -383,7 +386,8 @@ def _index(vault, as_json, conversation):
 # ---------- skip ----------
 
 def _add_skip_kind(vault, kind, conversation):
-    """--kind 不在設定檔第三節：先 profile add 不整理與敏感（同一回合）。已經在就不動。回 True 表示加了。"""
+    """--kind 不在設定檔第三節：先 profile add 不整理與敏感（同一回合）。已經在就不動。
+    回 (加了沒, 先套用設定頁時有幾處沒照頁面改的那句或 None)。"""
     import argparse
     import contextlib
     import io
@@ -391,24 +395,25 @@ def _add_skip_kind(vault, kind, conversation):
     from kb._lib import profile as profile_lib
     data = profile_lib.load(vault)
     if data is None or kind in profile_lib.no_card_kinds(data):
-        return False
+        return False, None
     ns = argparse.Namespace(section="不整理與敏感", fields=[f"種類={kind}", "處理=不整理"])
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
             code = profile_cli._locked(vault, profile_cli._edit_locked, "add", ns, False, conversation)
     except profile_cli.Refused as e:
-        raise cards.SkipRefused(e.line) from e
+        line = profile_cli.UNATTENDED_SKIP if e.line == profile_cli.UNATTENDED_ADD else e.line  # 不能叫 AI 照做卡（B-933）
+        raise cards.SkipRefused(line) from e
     if code != 0:
         raise cards.SkipRefused(buf.getvalue().strip())
-    return True
+    return True, next((ln for ln in buf.getvalue().splitlines() if ln.startswith(profile_cli.HELD_HEAD)), None)
 
 
 def _skip(vault, fid, kind, as_json, conversation):
-    kind_added = False
+    kind_added, held = False, None
     try:
         if kind:
-            kind_added = _add_skip_kind(vault, kind, conversation)
+            kind_added, held = _add_skip_kind(vault, kind, conversation)
         got = cards.skip(vault, sources_lib.load(vault), fid, kind, turn.current(vault)["turn"])
     except cards.SkipRefused as e:
         print(str(e))
@@ -426,10 +431,14 @@ def _skip(vault, fid, kind, as_json, conversation):
         out = {"id": fid, "kind": kind, "card": got["card"]}
         if kind_added:
             out["kind_added"] = True
+        if held:
+            out["held"] = held
         print(json.dumps(out, ensure_ascii=False))
     else:
         extra = f"（「{kind}」加進了設定檔第三節）" if kind_added else ""
         print(f"已記成不整理（{kind}）：{got['uri']}；有卡的已拿掉，說「退回上一版」救得回來{extra}")
+        if held:
+            print(held)
     return 0
 
 
@@ -783,6 +792,8 @@ def _status(vault, args, as_json):
         left = sum(got["left"].values())
         print(f"正在整理：還在做 {got['in_progress']} 份（{len(got['running'])} 批），做好 {got['done']} 份"
               + (f"；還沒輪到的 {left} 份" if left else ""))
+    if got["unread"] and not as_json:
+        print(f"有 {len(got['unread'])} 張卡現在打不開，可能被別的程式開著，稍後再試：{'、'.join(got['unread'])}")
     return 0
 
 

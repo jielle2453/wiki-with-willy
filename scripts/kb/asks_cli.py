@@ -74,7 +74,7 @@ def _scope(vault, names):
                 ents.add(by_card[rel.casefold()])
             elif rel.startswith(cards.CARDS_DIR + "/") and rel.endswith(".md"):
                 try:
-                    fid = cards.parse_front((Path(vault) / rel).read_text(encoding="utf-8")).get("編號")
+                    fid = cards.parse_front(cards._read(vault, rel)).get("編號")
                 except (OSError, UnicodeDecodeError, ValueError):
                     fid = None
                 if isinstance(fid, str):

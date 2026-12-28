@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 
-from kb import guard
+from kb._lib import vault_find
 from kb._lib import io as kio
 from kb._lib import refresh
 
@@ -36,7 +36,7 @@ def lines(got):
 
 def run(args):
     as_json = getattr(args, "json", False)
-    found = guard.find_vault(os.getcwd())
+    found = vault_find.find_vault(os.getcwd())
     if found is None:
         print(json.dumps({"ok": False, "message": NOT_A_VAULT}, ensure_ascii=False) if as_json else NOT_A_VAULT)
         return 3

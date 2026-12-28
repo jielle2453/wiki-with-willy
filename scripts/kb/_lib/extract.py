@@ -669,9 +669,9 @@ def _scrub(text, password):
 
 
 def _log_child(text):
-    from kb import guard
+    from kb._lib import vault_find
     from kb._lib import ledger
-    ledger.log_error(guard.find_vault(os.getcwd()), text, source="extract")
+    ledger.log_error(vault_find.find_vault(os.getcwd()), text, source="extract")
 
 
 def _child(lib, op, args, kw):

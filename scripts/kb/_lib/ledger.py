@@ -67,6 +67,65 @@ def log_error(vault, text, source="guard"):
         pass
 
 
+# ---------- 下一句對話要跟她說一次的話（B-896） ----------
+# 一句一個檔、不拿鎖：說的正是「某個狀態檔存不進去」，不能再靠狀態檔記；也常在別的狀態檔的鎖裡叫到
+
+NOTES_REL = ".system/notes"
+
+
+def _notes_dir(vault):
+    if vault:
+        return machine.at(vault, NOTES_REL)
+    from kb._lib import vaults
+    return vaults.path().with_name("notes")  # 整台電腦的檔（知識庫清單、網頁設定）：哪個庫先開口就在哪裡說
+
+
+def _note_file(vault, key):
+    import hashlib
+    return _notes_dir(vault) / f"{hashlib.sha1(key.encode('utf-8')).hexdigest()[:12]}.txt"
+
+
+def say_later(vault, key, text):
+    """同一個 key 只留最後一句。記不了不擋呼叫端。"""
+    try:
+        p = _note_file(vault, key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def unsay(vault, key):
+    """後來好了、還沒說的那句拿掉。"""
+    try:
+        _note_file(vault, key).unlink()
+    except OSError:
+        pass
+
+
+def take_notes(vault):
+    """拿出還沒說的（這個庫的與整台電腦的），拿了就刪。"""
+    out = []
+    for folder in (_notes_dir(vault), _notes_dir(None)):
+        for p in sorted(folder.glob("*.txt")) if folder.is_dir() else []:
+            try:
+                text = p.read_text(encoding="utf-8").strip()
+                p.unlink()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if text:
+                out.append(text)
+    return out
+
+
+def rebuilt(vault, what, name, kept, day, source, more=""):
+    """狀態檔壞了、已換回 day 那天的備份或從空的重建（io.edit_json 回了副本）：記一行（路徑在前，一行只留 200 字），下一句對話跟她說。"""
+    where = str(kept).replace("\\", "/")
+    log_error(vault, f"{where} 是壞掉的 {name}，已{f'換回 {day} 的備份' if day else '重建'}", source=source)
+    did = f"已經換回先前留的那份（{day} 的），那天之後記的可能少一些" if day else "沒有備份，已經重新做一份空的，之前記的要重來"
+    say_later(vault, f"rebuilt:{name}", f"{what}壞了，{did}；壞的那份留在 {where}。{more}跟她說一句。")
+
+
 def _masked(head):
     """指令開頭先遮值再截（密碼與守門第 8 點：擋下的指令可能帶著密碼）；遮值出錯整欄不記。"""
     try:

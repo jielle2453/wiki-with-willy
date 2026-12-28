@@ -30,7 +30,7 @@ close_ids_job（done sample 收掉抽樣的 ids job，S3）；dispatch 帶 --ids
 各多一個 <鍵>_abs 絕對路徑；製卡助手不用自己猜總資料夾在哪（之前它從原檔路徑猜，把卡寫到知識庫外面）。
 誰做（#85，D-561）：helper_mode 是唯一判斷（建置沒做完照 build.json 的 helper，其他照 card_helper）；ask、never 新開的 job
 記 self（做卡、日程、綜合卡、讀舊 wiki 都主對話照批次材料做，做完 cards batch --done [--failed]）；always 照 0.46（做卡份數在
-card_self_max 內 self，其他派製卡助手）。job 有沒有 self 一律看 _is_self；沒做成的原因照誰做的分說法（FAIL_TEXT、TWICE_TEXT）。
+card_self_max 內 self，其他派製卡助手）。job 有沒有 self 一律看 _is_self。
 桌面版確認 A 段修：接手之後前一個對話（視窗關了、背景還在跑）收到子代理的通知照樣 dispatch，又開新 job 跟接手的對話搶同一批
 日程與綜合卡（份數一直變、日程派 4 份 batch 只剩 2、綜合卡被兩個子代理先後整張寫）。release_session 把它記進 revoked，
 那個對話之後的 dispatch／dispatch_adopt 一律不派、say 說交給另一個對話了（TAKEN_OVER），原對話接手回來才解開。
@@ -58,9 +58,9 @@ ADOPT_POSIX = ".system/temp/adopt"
 ADOPT_BATCH_CHUNKS = 4  # 一批讀幾段（每段最多 adopt_chunk_chars 字）：一個子代理讀四段約五萬字，不會被摺疊
 NO_IDS = "這幾份不在要整理的清單裡：{}"
 NO_CHUNKS = "還沒切段，先跑 kb build adopt <舊 wiki 的路徑> --extract"
-SAY_ADOPT_FIRST = "交給製卡助手在背景讀舊的 wiki，好了跟你說；這期間照常問我"
+SAY_ADOPT_FIRST = "我在背景讀你以前的筆記，好了跟你說；這期間照常問我"
 SAY_ADOPT_PROGRESS = "讀好 {done} 段了{failed}；還在讀 {running} 批"
-SAY_ADOPT_DONE = "舊的 wiki 讀完了{failed}"
+SAY_ADOPT_DONE = "你以前的筆記讀完了{failed}"
 SAY_ADOPT_FAILED = "，{n} 段沒讀成"
 TAKEN_OVER = "整理已經交給另一個對話接手，這個對話不再整理"
 OTHER_SESSION = "另一個對話正在整理其中 {n} 份，這邊先不做，等那邊做完再說「整理」"
@@ -79,21 +79,21 @@ LOCKED_HEAD = "有密碼"
 STOPPED = "這批已經停了或做完了"
 NOT_SELF = "這批是交給製卡助手的，不用標做完"
 NO_SOURCE = "沒有登記這個來源：{}"
-APPROVAL_QUESTION = "這次要更新 {n} 張綜合卡，比平常多；要繼續嗎？"
+APPROVAL_QUESTION = "這次要更新 {n} 份整理好的筆記，比平常多；要繼續嗎？"
 PROMPT = "批次 {batch}：{what}。第一步跑 {prefix} cards batch {batch} --json，照它做，做完照你的說明回報。"
 # Codex（Codex版 spec 裁定 8；#56 起只給 Codex 的對話）：Codex 沒有子代理定義檔，prompt 自己指到 card-maker.md 並交代收尾（甲乙共用 --done）
 PROMPT_CODEX = ("批次 {batch}：{what}。你是製卡者：先讀 {maker}，照它做；第一步跑 {prefix} cards batch {batch} --json。"
           "做完跑 {prefix} cards batch {batch} --done（沒做成的每份加一個 --failed \"<編號>：<原因一句>\"），"
           "最後一則照 card-maker.md 的回報格式。")
 DESCRIPTION = "整理第 {n} 批（{what}）"  # 給 Agent 工具的 description：繁中，主對話轉述也不會冒英文（S6）
-SAY_FIRST = "交給製卡助手在背景整理，好了跟你說；這期間照常問我"
+SAY_FIRST = "我在背景整理，好了跟你說；這期間照常問我"
 SAY_PROGRESS = "做好 {done} 份了{failed}；還在做 {running} 批"
 SAY_RUNNING = "還在做 {running} 批"
 SAY_DONE = "整理完了：做好 {done} 份{failed}"
 SAY_DONE_NONE = "整理完了：{n} 份沒做成"
 SAY_FAILED = "，{n} 份沒做成"
-FAIL_TEXT = {True: "這份沒整理成", False: "製卡助手沒做成"}  # 沒做成的預設原因：鍵是 job 是不是主對話做的（_is_self）
-TWICE_TEXT = {True: "這份兩次沒整理成：{}", False: "製卡助手兩次沒做成：{}"}
+FAIL_TEXT = "這份沒整理成"  # 沒做成的預設原因
+TWICE_TEXT = "這份兩次沒整理成：{}"
 REF = "skills/ingest/references/"
 # 先讀的規則（相對 plugin 的路徑），每份整份讀（D-521：規則拆成模組，每種批次只讀用得到的）
 READ = {"cards": [REF + "batch.md", REF + "carding.md", REF + "agenda-scan.md"],
@@ -506,6 +506,11 @@ def key_of(bucket, item):
     return item["id"]
 
 
+def _todo_items(out, buckets):
+    """[(桶, 項目)]；讀不了、檔頭壞到沒有編號的卡（broken 沒有 id）認不出是哪一份，不算進度也不派（D-614）。"""
+    return [(b, i) for b in buckets for i in out.get(b) or [] if b != "broken" or i.get("id")]
+
+
 def _entry_of_item(bucket, item, by_id):
     """項目對到的清冊條目（看來源、看是不是 link）：卡的 id；agenda_recheck 是出處卡；綜合卡沒有。"""
     if bucket == "agenda_recheck":
@@ -825,7 +830,7 @@ def _record_failures(vault, data, job, parts_all, now):
             waiting_still = (b["kind"], key) in pending_now
             if key in failed or not (waiting_still or told):  # 回報沒做成、又已不在待做（記成有密碼等）也算沒做成（B-821）
                 continue
-            reason = told or FAIL_TEXT[_is_self(job)]
+            reason = told or FAIL_TEXT
             failed[key] = {"kind": b["kind"], "reason": reason}
             changed = True
             if b["kind"] == "cards" and waiting_still:
@@ -846,7 +851,7 @@ def _cross_job(vault, data, job, key, reason, entry):
     data["failures"][key] = rec
     if len(rec["jobs"]) >= 2 and entry is not None:
         label = pending.file_label(entry["locations"][0]["uri"]) if entry.get("locations") else f"「{key}」"
-        pending.add(vault, "unreadable", [key], f"{label}讀不到", TWICE_TEXT[_is_self(job)].format(reason), job["turn"])
+        pending.add(vault, "unreadable", [key], f"{label}讀不到", TWICE_TEXT.format(reason), job["turn"])
 
 
 # ---------- dispatch ----------
@@ -1018,7 +1023,7 @@ def dispatch(vault, session_id, turn_id, source=None, ids=None):
     first = fresh and bool(made)
     say = None if (fresh and not made) else _say(first, done, approval, made, run, _done_count(data, job, out), len(failed))
     if _is_self(job) and not done:
-        say = None  # 自己當句做完，不說「交給製卡助手在背景」
+        say = None  # 自己當句做完，不說「我在背景整理」
     if not made and not run and others and approval is None:
         say = OTHER_SESSION.format(n=others)  # 別的對話認領著：不說整理完了
     n0 = sum(1 for b in data["batches"] if b.get("job") == job["job"]) - len(made)
@@ -1062,7 +1067,7 @@ def _shown(made, n0, is_self, vault, session_id, pend=None):
 
 
 def _say(first, done, approval, made, run, done_n, failed_n):
-    """給客戶的那一句（繁中，第二輪修 R2）：第一次派出去說交給製卡助手；之後每次（收通知再派）說進度；做完說收尾；
+    """給客戶的那一句（繁中，第二輪修 R2）：第一次派出去說在背景整理；之後每次（收通知再派）說進度；做完說收尾；
     要問大改動、或什麼都沒做的不說（approval 有自己的問句）。"""
     tail = SAY_FAILED.format(n=failed_n) if failed_n else ""
     if first:
@@ -1171,7 +1176,7 @@ def dispatch_adopt(vault, session_id, turn_id):
     tail = SAY_ADOPT_FAILED.format(n=len(failed)) if failed else ""
     if done and not fresh:
         say = SAY_ADOPT_DONE.format(failed=tail)
-    elif fresh and not made or _is_self(job):  # 主對話自己讀：當句讀完，不說交給製卡助手
+    elif fresh and not made or _is_self(job):  # 主對話自己讀：當句讀完，不說在背景整理
         say = None
     elif fresh:
         say = SAY_ADOPT_FIRST
@@ -1223,16 +1228,15 @@ def batch_view(vault, batch_id, agent_id=None):
     buckets = {"cards": CARD_BUCKETS, "agenda": AGENDA_BUCKETS, "synthesis": SYNTHESIS_BUCKETS}[b["kind"]]
     found = {}
     ctx = None
-    for bucket in buckets:
-        for item in out.get(bucket) or []:
-            k = key_of(bucket, item)
-            if k in want and k not in found:
-                if bucket == "synthesis_broken":
-                    ctx = ctx or _SynthesisContext(vault)
-                    item = ctx.material(item) or item
-                found[k] = dict(item, bucket=bucket)
-                if bucket == "synthesis_new" and (base / item.get("path", "")).is_file() and item.get("path"):
-                    found[k]["existing_card"] = item["path"]  # 目標已經有檔（別的批次剛寫過）：先 Read、紀事只增（A 段修）
+    for bucket, item in _todo_items(out, buckets):
+        k = key_of(bucket, item)
+        if k in want and k not in found:
+            if bucket == "synthesis_broken":
+                ctx = ctx or _SynthesisContext(vault)
+                item = ctx.material(item) or item
+            found[k] = dict(item, bucket=bucket)
+            if bucket == "synthesis_new" and (base / item.get("path", "")).is_file() and item.get("path"):
+                found[k]["existing_card"] = item["path"]  # 目標已經有檔（別的批次剛寫過）：先 Read、紀事只增（A 段修）
     return {"batch": batch_id, "kind": b["kind"], "prefix": prefix(), "vault": base.as_posix(),
             "read": read_list(b["kind"], [found[k]["bucket"] for k in want if k in found]),
             "items": [_with_abs(base, found[k]) for k in want if k in found], "profile": out.get("profile"),
@@ -1262,7 +1266,7 @@ def _done_count(data, job, out):
     """這次做好幾份：這個 job 的 cards 批次裡、現在已不在待做的卡。"""
     if job is None:
         return 0
-    pending_keys = {key_of(b, i) for b in CARD_BUCKETS for i in out.get(b) or []}
+    pending_keys = {key_of(b, i) for b, i in _todo_items(out, CARD_BUCKETS)}
     mine = [b for b in data["batches"] if b.get("job") == job["job"] and b.get("kind") == "cards"]
     items = {k for b in mine for k in b["items"]}
     told = {k for b in mine for k in b.get("failed") or {}} | set(job.get("failed") or {})  # 回報沒做成的不算做好（B-821）
@@ -1271,7 +1275,7 @@ def _done_count(data, job, out):
 
 def status(vault, session_id):
     """只讀：{"job","running":[{"batch","kind","items"}],"in_progress"（還在做的份數）,"done","left":{kind: n}（還沒派的）,
-    "waiting","waiting_parts","failed","last"（沒有 open 的 job 時：這個對話最後一次整理 {"job","done","stopped"}）,
+    "waiting","waiting_parts","failed","unread"（現在打不開的卡，路徑）,"last"（沒有 open 的 job 時：這個對話最後一次整理 {"job","done","stopped"}）,
     "jobs"（這個對話的整理紀錄，舊到新：{"job","turn","created","closed","status","cards"（寫好了的卡）}；整批重做照這個標），
     "other_jobs"（別的對話的，同樣的欄位）}。"""
     st = _settings(vault)
@@ -1289,7 +1293,7 @@ def status(vault, session_id):
     if job is None and mine:
         last = {"job": mine[-1]["job"], "done": _done_count(data, mine[-1], out), "stopped": bool(mine[-1].get("stopped_turn")),
                 "paused": bool(mine[-1].get("paused"))}
-    pending_keys = {key_of(b, i) for b in CARD_BUCKETS for i in out.get(b) or []}
+    pending_keys = {key_of(b, i) for b, i in _todo_items(out, CARD_BUCKETS)}
     have = set(cards_lib_ids(vault))
 
     def row(j):
@@ -1302,6 +1306,7 @@ def status(vault, session_id):
             "in_progress": sum(1 for b in run for k in b.get("items") or [] if (b["kind"], k) in pend),
             "done": _done_count(data, job, out), "left": left, "waiting": waiting(vault, out, parts),
             "waiting_parts": waiting_parts(vault, out, parts), "failed": len(failed), "last": last,
+            "unread": [i["path"] for i in out.get("broken") or [] if i.get("unread")],
             "jobs": [row(j) for j in every if j.get("session_id") == session_id],
             "other_jobs": [row(j) for j in every if j.get("session_id") != session_id]}
 

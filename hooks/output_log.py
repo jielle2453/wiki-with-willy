@@ -81,15 +81,17 @@ def _one(payload):
     target = ti.get("notebook_path") if tool == "NotebookEdit" else ti.get("file_path")
     if not target:
         return
-    from kb import guard
+    from kb._lib.vault_find import find_vault
+
+    cwd = payload.get("cwd") or os.getcwd()
+    vault = find_vault(cwd)
+    if vault is None:
+        return
+    from kb import guard  # 在知識庫裡、要分區才載整支守門（B-909）
     from kb._lib import inventory, turn
     from kb._lib import sources as sources_lib
     from kb._lib.paths import normalize
 
-    cwd = payload.get("cwd") or os.getcwd()
-    vault = guard.find_vault(cwd)
-    if vault is None:
-        return
     sources = sources_lib.load(vault)
     zone, _alias = guard.classify(normalize(str(target), cwd), normalize(str(vault), None), sources)
     if zone not in (OUTPUT_ZONE, CARDS_ZONE, SYNTHESIS_ZONE):
@@ -258,11 +260,11 @@ def _lost_events(vault, rel, turn_id):
 
 def _log(e, payload):
     try:
-        from kb import guard
+        from kb._lib.vault_find import find_vault
         from kb._lib import ledger
 
         payload = payload if isinstance(payload, dict) else {}
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
+        vault = find_vault(payload.get("cwd") or os.getcwd())
         ledger.log_error(vault, f"{type(e).__name__}: {str(e)[:200]}", source="output_log")
     except BaseException:  # noqa: BLE001
         pass

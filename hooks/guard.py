@@ -1,8 +1,10 @@
-"""PreToolUse 守門入口。讀 stdin 的 payload，交給 kb.guard.decide，印 allow／deny／ask 的 JSON 或不印，永遠 exit 0。
+"""PreToolUse 守門入口。讀 stdin 的 payload，交給 kb.guard.decide，印 allow／deny／ask 的 JSON 或不印，exit 0；只有要擋卻印不出來時 exit 2。
 
 守門內部出錯：寫 .system/hook-errors.log 一行；知識庫裡一律印 deny（fail closed，D-034、I-101；Bash／PowerShell 也擋，
-密碼與守門 D-186 第 4 點），知識庫外不表態。hook 本身起不來或逾時由 hooks.json 的 onFailure: block 擋。
+密碼與守門 D-186 第 4 點），知識庫外不表態。
+判斷一出錯就不再信 kb.guard（B-858；整支載不進來、只剩前半、要用的東西缺了都一樣）：用這支自己的 _climb 往上找，在知識庫裡、確認不了、或叫這個外掛的 kb.py 都 deny。hook 本身起不來或逾時由 hooks.json 的 onFailure: block 擋。
 事務層：檔案工具寫 Z1／Z4／Z5（與 BACKUP_ZONES 其他區；Z13 skill 夾 willy 不管、不備份，D-538）放行後先 kb._lib.turn.before_write 備份；大改動（big_change）或備份失敗（backup_failed）改印 deny。
+殼指令放行的也一樣（D-620）：guard 列出會蓋到、換掉、刪掉的既有檔（d.touch），先 turn.before_shell 逐檔留一份；無人執行時要問她的那幾種擋改成跳過、留一件待處理。
 子代理（card-maker，D-195）：payload 帶 agent_id、batches.json 的 agents 有它 → 檔案工具寫入的備份與大改動計數算它記的回合；
 放行的單一 kb 呼叫回 allow 加 updatedInput（整個 tool_input 照抄、只換 command：kb.py 路徑後面插 --turn <回合> --agent <id>）。
 主對話、沒記過的子代理照舊；kb.guard 的判斷不改，插的值照 shellarg.shell_arg 加引號，給不出就不改寫。
@@ -17,12 +19,14 @@ build 桌面版確認修：記過的子代理用 Write／Edit／MultiEdit／Note
 不是「單一 kb 呼叫而且在白名單裡」的一律 deny（&&、管線、環境變數前綴、cd 再接、python -c 都算），客戶按過一律允許 python 也繞不過。
 資安二：Monitor 的指令照 Bash 判；要客戶按允許的檔案工具寫（根的 .gitignore）也先回合備份；主對話子命令後面帶 --turn 的，
 只有 turn note／approve 記到這個對話自己的回合、versions items 照放，其他照自帶旗標擋。
-永不以非 0 結束，永不丟例外到 Claude Code。
+要擋卻印不出來以外，永不以非 0 結束；永不丟例外到 Claude Code。
 hook 不是從 scripts/ 跑的，所以這裡動 sys.path；hooks/*.py 是唯一准動 sys.path 的地方（CLAUDE.md 三）。
 """
 import json
 import os
+import re
 import sys
+import time
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -63,6 +67,21 @@ def _marked(d):
     return os.path.isdir(s) and any(n.endswith(".jsonl") for n in os.listdir(s))
 
 
+def _climb(cwd):
+    """從 cwd 往上找知識庫的標記：在就回那個夾、False 不在、None 不確定（有一層列不出來，其他層也沒找到）。"""
+    seen, unsure = set(), False
+    for d in (os.path.abspath(cwd), os.path.realpath(cwd)):  # 整套走 realpath（junction、8.3）；兩種都看，多看不放寬
+        while d not in seen:
+            seen.add(d)
+            try:
+                if _marked(d):
+                    return d
+            except OSError:
+                unsure = True
+            d = os.path.dirname(d)
+    return None if unsure else False
+
+
 def related(payload):
     """這次跟知識庫有沒有關係：沒關係（不在知識庫裡、殼指令沒有 kb.py）時整套判斷的結果一定是不表態，就不必載整套。
     Codex、cwd 不是存在的絕對路徑、讀不到、任何例外都當成有關係（寧可慢，不放過）。"""
@@ -79,15 +98,7 @@ def related(payload):
         cwd = payload.get("cwd") or os.getcwd()
         if not isinstance(cwd, str) or not os.path.isabs(cwd) or cwd.startswith(("/", "\\")) or not os.path.isdir(cwd):
             return True  # Git Bash 的 /c/…、磁碟相對、不存在：交給整套的 normalize
-        seen = set()
-        for start in (os.path.abspath(cwd), os.path.realpath(cwd)):  # 整套走 realpath（junction、8.3）；兩種都看，多看不放寬
-            d = start
-            while d not in seen:
-                seen.add(d)
-                if _marked(d):
-                    return True
-                d = os.path.dirname(d)
-        return False
+        return _climb(cwd) is not False
     except BaseException:  # noqa: BLE001
         return True
 
@@ -95,7 +106,12 @@ FILE_TOOLS = ("Read", "Glob", "Grep", "Edit", "Write", "MultiEdit", "NotebookEdi
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 SHELL_TOOLS = ("Bash", "PowerShell")
 BACKUP_ZONES = ("Z1", "Z2", "Z4", "Z5", "Z6", "Z8", "Z9")  # 放行的檔案工具寫前都先回合備份（D-046 補；放寬甲 D-306：使用者的區與客戶設定檔也備；D-538：skill 夾不備）
-ERROR_REASON = "守門出錯，這次沒放行，已記在 hook-errors.log：改跑 kb selftest 看原因，修不好照核心規則請服務人員。"
+ERROR_REASON = "保護程式出錯，這次沒放行。不要重試，也不要換別的做法；直接告訴使用者：「保護程式出錯，我先停手，請找服務人員。」"  # 常數字串：selftest 用 AST 讀
+_STOP = "不要重試，也不要換到別的資料夾或換別的做法繼續做；直接告訴使用者："
+_REOPEN = "請關掉 Claude Code 重開；還是一樣，把這句話傳給服務人員。」"
+# 守門的程式自己壞了（B-858）；開頭同 ERROR_REASON，selftest 靠它認（GUARD_ERROR_HEAD）
+BROKEN_REASON = f"保護程式出錯，這次沒放行。{_STOP}「知識庫的保護程式壞了，我先停手。{_REOPEN}"
+UNSURE_REASON = f"保護程式出錯，這次沒放行；確認不了這裡是不是知識庫。{_STOP}「保護程式壞了，確認不了這裡是不是知識庫，我先停手。{_REOPEN}"
 AGENT_DENY = "製卡助手不能做這件事"
 SELF_FLAGS = "kb 指令不能自己帶 --turn、--agent、--session 或 --via"
 GLOBAL_VALUE_FLAGS = ("--turn", "--agent", "--session", "--via")  # --via 只有 Obsidian 外掛自己帶（#22，D-255），模型帶的照 SELF_FLAGS 擋
@@ -111,6 +127,9 @@ TAG_DENY = ("--said", "--from-card")  # 代表她的意思（她親口說的、�
 QUOTES = "\"'"
 
 
+_STARTED = time.monotonic()  # 這次判斷的起點，main 一開始重設
+
+
 def emit(decision, reason, updated=None):
     out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                   "permissionDecisionReason": reason}}
@@ -121,8 +140,10 @@ def emit(decision, reason, updated=None):
 
 
 def main():
+    global _STARTED
+    _STARTED = time.monotonic()
     payload = {}
-    tool = ""
+    tool = decision = ""
     try:
         payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         tool = str(payload.get("tool_name", "") or "") if isinstance(payload, dict) else ""
@@ -140,7 +161,7 @@ def main():
         if decision in ("allow", "deny", "ask"):  # ask：開新口子的密碼動作，Claude Code 跳允許詢問（D-212）；Codex 不會走到 ask
             emit(decision, reason, updated if decision in ("allow", "ask") else None)
     except BaseException as e:  # noqa: BLE001  任何例外都要吞掉
-        _on_error(e, payload, tool)
+        _on_error(e, payload, tool, stop=decision in ("deny", "ask"))
 
 
 def _codex_main(payload, tool):
@@ -177,7 +198,11 @@ def _judge(payload, tool):
     from kb import guard
     from kb._lib import ledger
 
-    d = guard.decide(payload)
+    end = guard.DEADLINE = _STARTED + guard.SHELL_BACKUP_SECONDS  # 走訪與留舊版共用（D-620）
+    try:
+        d = guard.decide(payload)
+    finally:
+        guard.DEADLINE = None
     rows = list(d.ledger_rows)
     decision, reason = d.decision, d.reason
     updated = None
@@ -213,6 +238,21 @@ def _judge(payload, tool):
         if not ok:
             decision, reason = "deny", why
             rows.append({"tool": tool, "decision": "deny", "zone": d.zone, "reason_code": code, "head": str(target)})
+    if decision != "deny" and tool in SHELL_TOOLS and d.touch:
+        # 殼指令也一樣：會蓋到、換掉、刪掉的既有檔先留一份，留不了就不放行（D-620）
+        from kb._lib import turn
+
+        ok, code, why = turn.before_shell(d.vault, d.touch, payload.get("session_id"), agent_turn, end)
+        if not ok:
+            if code == "slow":
+                code = guard.BACKUP_LIMIT
+                command = (payload.get("tool_input") or {}).get("command")
+                why = guard.touch_reason("slow", guard._display_name(command, os.path.dirname(d.touch[0][0])), len(d.touch), _size(d.touch))
+            decision, reason, updated = "deny", why, None
+            rows.append({"tool": tool, "decision": "deny", "zone": "", "reason_code": code,
+                         "head": str((payload.get("tool_input") or {}).get("command") or "")})
+    if decision == "deny" and d.vault is not None and tool in SHELL_TOOLS and rows:
+        reason = _unattended(d.vault, payload, rows[-1].get("reason_code"), reason)
     if decision == "ask" and d.vault is not None and tool in SHELL_TOOLS and not agent_turn:
         tokens = kb_args((payload.get("tool_input") or {}).get("command"), tool)
         if tokens is not None and _self_flags(payload, tokens, d.vault):
@@ -231,6 +271,35 @@ def _judge(payload, tool):
         except BaseException as e:  # noqa: BLE001  留痕失敗不改決定
             ledger.log_error(d.vault, f"{type(e).__name__}: {str(e)[:200]}")
     return decision, reason, updated, d.vault
+
+
+def _size(files):
+    total = 0
+    for path, _zone in files:
+        try:
+            total += os.path.getsize(path)
+        except OSError:
+            pass
+    return total
+
+
+def _unattended(vault, payload, code, reason):
+    """無人執行（定時自動整理）時，要問她才做的那幾種擋：理由換成跳過這一步，留一件待處理（D-620 之二）；其他原樣回。"""
+    from kb import guard
+    from kb._lib import batches, ledger
+    fact = guard.unattended_fact(code, reason) if batches.unattended() else None
+    if fact is None:
+        return reason
+    try:
+        from datetime import date
+
+        from kb._lib import pending, turn
+        tid = turn.current(vault, payload.get("session_id"))["turn"]
+        pending.add_lint(vault, f"unattended:{date.today().isoformat()}:{fact}", f"自動整理時有一步沒做：{fact}", {"code": code}, tid,
+                         check="unattended")
+    except Exception as e:  # noqa: BLE001  待處理沒記到不改決定：照擋
+        ledger.log_error(vault, f"自動整理沒做的那步沒記到待處理：{type(e).__name__}: {str(e)[:200]}")
+    return fact + guard.UNATTENDED_TAIL
 
 
 def kb_args(command, tool):
@@ -490,29 +559,129 @@ def with_turn(tool_input, turn_id, agent_id, tool=None):
     return with_flags(tool_input, ("--turn", turn_id), ("--agent", agent_id), tool=tool)
 
 
-def _on_error(e, payload, tool):
-    vault = None
+def _log_place(vault):
+    """紀錄檔的實際位置（這台的夾底下），接在 ERROR_REASON 後面給服務人員；算不出來就不接。"""
     try:
-        from kb import guard
-        from kb._lib import ledger
+        from kb._lib import ledger, machine
+        return f"給服務人員的紀錄檔：{machine.at(vault, ledger.ERROR_LOG_REL)}"
+    except BaseException:  # noqa: BLE001
+        return ""
 
-        payload = payload if isinstance(payload, dict) else {}
-        vault = guard.find_vault(payload.get("cwd") or os.getcwd())
-        ledger.log_error(vault, f"{type(e).__name__}: {str(e)[:200]}")
-        if vault is not None:
-            head = ""
-            ti = payload.get("tool_input") or {}
-            if isinstance(ti, dict):
-                head = ti.get("command") or ti.get("file_path") or ti.get("notebook_path") or ti.get("path") or ""
-            ledger.append(vault, {"tool": tool, "decision": "deny", "zone": "", "reason_code": "guard_error", "head": head})
-    except BaseException:  # noqa: BLE001
-        pass
-    if vault is None:
-        return  # 不在知識庫裡：任何錯誤一律不表態，只留 %TEMP% 的錯誤檔（P2）
+
+def _fix():
+    """修法（給服務人員，同 README 疑難排解）：她自己在終端機打的不過 hook，AI 跑的會被擋。"""
+    script = os.path.abspath(os.path.join(HERE, "..", "scripts", KB_NAME))
+    return (f'給服務人員的修法：外掛的守門程式檔壞了，重裝外掛。要確認就自己在終端機跑 python "{script}" selftest'
+            '（沒過時講的檔不一定就是壞的那個）；不要叫 AI 跑，會被擋。')
+
+
+def _win_path(p):
+    """Git Bash 的 /c/… 轉成 c:/…（同 paths._GIT_BASH）；別的寫法（~、file://）不轉，hook 收到的 cwd 是一般的絕對路徑。"""
+    q = p.replace("\\", "/")
+    if os.name == "nt" and q[:1] == "/" and q[1:2].isascii() and q[1:2].isalpha() and q[2:3] in ("", "/"):
+        return f"{q[1]}:/{q[3:]}"
+    return p
+
+
+def _plain(text):
+    """路徑的各種寫法收成同一種（只給 _own_kb 比對用，守門正常時的判斷不經過這裡）：還原「\\空白」、去引號與反引號、家目錄的寫法換成實際路徑、收掉 /./、/../、連續斜線。"""
+    text = text.replace("\\ ", " ").replace("\\", "/").casefold()
+    for c in "\"'`":
+        text = text.replace(c, "")
+    home = os.path.expanduser("~").replace("\\", "/").casefold()
+    for name in ("${home}", "$home", "%userprofile%", "${env:userprofile}", "$env:userprofile", "${userprofile}", "$userprofile"):
+        text = text.replace(name, home)
+    text = re.sub(r"/(?:\.?/)+", "/", text.replace("~/", home + "/"))
+    old = None
+    while old != text:
+        old, text = text, re.sub(r"/(?!\.\./|kb\.py)[^/]+/\.\./", "/", text)  # 不吃 kb.py：後面另一段指令的 /../ 會連它一起收掉
+    return text
+
+
+def _own_kb(payload, tool):
+    """指令裡叫的是不是這份外掛的 kb.py：完整路徑（C:/、C:\\、/c/、家目錄開頭）或 PLUGIN_ROOT 變數；別的專案自己的 kb.py 不算。
+    外掛夾名是版號（裝在 cache 夾）時，旁邊其他版本的也算：剛換版的對話還用著舊版的路徑。
+    shortcut: 先 cd 進外掛再用相對路徑叫、用別的變數拼的認不出來，要認得就得用 cmdparse（那時它可能就是壞的）。"""
+    if tool not in SHELL_LIKE:
+        return False
+    ti = payload.get("tool_input")
+    command = ti.get("command") if isinstance(ti, dict) else ""
+    text = _plain(" ".join(map(str, command)) if isinstance(command, list) else str(command or ""))
+    if "plugin_root" in text and KB_NAME in text:  # CLAUDE_PLUGIN_ROOT、PLUGIN_ROOT
+        return True
+    script = os.path.join(HERE, "..", "scripts", KB_NAME)
+    for p in (os.path.abspath(script), os.path.realpath(script)):
+        base, version, tail = re.fullmatch(r"(.*/)([^/]+)(/scripts/[^/]+)", _plain(p)).groups()
+        drive = re.escape(base)
+        if base[1:2] == ":":
+            drive = f"(?:{drive}|/{base[0]}{re.escape(base[2:])})"
+        any_version = r"\d+\.\d[^/]*"
+        if re.search(drive + (any_version if re.fullmatch(any_version, version) else re.escape(version)) + re.escape(tail), text):
+            return True
+    return False
+
+
+def _log_broken(e):
+    """守門壞掉時的紀錄：暫存夾那份錯誤檔（同 ledger.FALLBACK_ERROR_LOG），只記例外的類型；遮密碼的程式可能就是壞的，指令與訊息都不記。"""
+    import tempfile
+    import time
+    with open(os.path.join(tempfile.gettempdir(), "wiki-with-willy-hook-errors.log"), "a", encoding="utf-8", newline="\n") as f:
+        f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')}\tguard\t{type(e).__name__}\n")
+
+
+def _log_error(e, payload, tool, vault):
+    from kb._lib import ledger
+    ledger.log_error(vault, f"{type(e).__name__}: {str(e)[:200]}")
+    if vault is not None:
+        ti = payload.get("tool_input") or {}
+        head = ""
+        if isinstance(ti, dict):
+            head = ti.get("command") or ti.get("file_path") or ti.get("notebook_path") or ti.get("path") or ""
+        ledger.append(vault, {"tool": tool, "decision": "deny", "zone": "", "reason_code": "guard_error", "head": head})
+
+
+def _on_error(e, payload, tool, stop=False):
+    """判斷出過錯：不再問 kb.guard 任何一支（它可能只壞一半，B-858），在不在知識庫只看這支自己的 _climb。
+    stop：守門已經判了 deny／ask、只是印不出來，不在知識庫裡也要擋。"""
+    payload = payload if isinstance(payload, dict) else {}
+    program = isinstance(e, (ImportError, SyntaxError, NameError, AttributeError))  # 程式自己壞了；只影響講哪句、記多少，不影響擋不擋
+    here, own = None, False
     try:
-        emit("deny", ERROR_REASON)
-    except BaseException:  # noqa: BLE001
+        own = _own_kb(payload, tool)
+        here = _climb(_win_path(str(payload.get("cwd") or os.getcwd())))
+        here = here and os.path.realpath(here)
+    except BaseException:  # noqa: BLE001  看不出來就是不確定
         pass
+    if here and not program:
+        reason = ERROR_REASON + _log_place(here)
+    elif here or own:
+        reason = BROKEN_REASON + _fix()
+    elif here is None:
+        reason = UNSURE_REASON + _fix()
+    else:
+        reason = ERROR_REASON if stop else ""
+    if "turn_id" in payload:
+        reason = reason.replace("關掉 Claude Code", "關掉 Codex")
+    printed = True
+    if reason:  # 不在知識庫裡：任何錯誤一律不表態，只留 %TEMP% 的錯誤檔（P2）
+        try:
+            emit("deny", reason)  # 先擋再記：寫紀錄卡住也不會變放行（Codex 逾時不擋）
+        except BaseException:  # noqa: BLE001  要擋卻印不出來：結束碼 2 也是擋，理由走 stderr（Claude Code、Codex 都認）
+            printed = False
+            try:
+                sys.stderr.write(reason + "\n")
+                sys.stderr.flush()
+            except BaseException:  # noqa: BLE001
+                pass
+    try:
+        if program:
+            _log_broken(e)
+        else:
+            _log_error(e, payload, tool, here or None)
+    except BaseException:  # noqa: BLE001  記不成不影響擋
+        pass
+    if not printed:
+        os._exit(2)  # 不用 sys.exit：收尾會再沖一次壞掉的 stdout，把結束碼改成 120
 
 
 if __name__ == "__main__":

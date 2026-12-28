@@ -26,12 +26,13 @@ import re
 import sys
 
 from kb._lib import schedule, vaults, web, web_access, web_chat, web_machine
+from kb._lib.io import NOT_SAVED, NotSaved
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
 
 BAD_PORT = "連接埠要是 1～65535 的數字"
 SWITCHED_OFF = "網頁是關著的：先跑 kb web on"
 TASK_TEXT = {"created": "建好了", "updated": "重設好了", "ok": "好的", "off": "已刪掉", "unsupported": "這台不設",
-             "failed": "設不起來（已記進待處理，請服務人員看一下）"}
+             "failed": "設不起來（我記下來了，請服務人員看一下）"}
 NO_CLAUDE_LINE = "Claude：沒找到（照建置步驟「網頁」裝）"
 STATE_TEXT = {"ok": "好的", "missing": "沒有", "stale": "要重設（不是這一版或設定不同，跑 kb web ensure）", "unsupported": "這台不設"}
 _HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
@@ -300,6 +301,16 @@ def _mcp(vault, args, as_json):
 
 
 def run(args):
+    try:
+        return _run(args)
+    except NotSaved as e:
+        from kb._lib import ledger
+        ledger.log_error(None, str(e), source="web")
+        print(NOT_SAVED)
+        return 3
+
+
+def _run(args):
     vault = find_vault(args)
     as_json = getattr(args, "json", False)
     try:

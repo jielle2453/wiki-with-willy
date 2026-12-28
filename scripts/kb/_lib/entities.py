@@ -28,6 +28,7 @@ from pathlib import Path
 from kb._lib import config, profile
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
 from kb._lib import machine
+from kb._lib.paths import reach
 
 ENTITIES_POSIX = ".system/entities.json"
 SCHEMA_VERSION = 3
@@ -438,8 +439,8 @@ def retag_entities(vault, type_name, field, fn, ids, turn_id, undo, new_field=No
     return names
 
 
-TAG_EDIT_PROBLEM = "{name}的卡上「{word}」不在「{field}」的字典裡：要加進字典還是改回 {back}？"
-TAG_EDIT_SINGLE = "{name}的卡上「{field}」寫了 {n} 個詞，這一欄只能選一個：要留哪一個？"
+TAG_EDIT_PROBLEM = "{name}的筆記上「{word}」是「{field}」沒用過的詞：要以後也能用，還是改回 {back}？"
+TAG_EDIT_SINGLE = "{name}的筆記上「{field}」寫了 {n} 個詞，這一欄只能選一個：要留哪一個？"
 
 
 def card_newer(vault, rel, entry):
@@ -1011,7 +1012,8 @@ class _Undo:
                         self.was_empty.add(rel)
                 except (OSError, ValueError):
                     pass
-        self.steps.append(("file", rel, p.read_bytes() if p.is_file() else None))
+        here = reach(p)
+        self.steps.append(("file", rel, here.read_bytes() if here.is_file() else None))
 
     def moved(self, src, dst):
         self.steps.append(("move", src, dst))
@@ -1036,14 +1038,15 @@ class _Undo:
             if kind == "file":
                 from kb._lib import machine
                 p = machine.at(self.v, a)
+                here = reach(p)
                 if b is None:
-                    if p.is_file():
-                        os.remove(p)
+                    if here.is_file():
+                        os.remove(here)
                     if a in self.was_empty:  # 記的時候沒副本也沒流水檔：那種原本是空的，吸收成空的（#78 第二輪裁定 7）
                         self._adopt(p, True)
                 else:
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_bytes(b)
+                    here.parent.mkdir(parents=True, exist_ok=True)
+                    here.write_bytes(b)
                     self._adopt(p, False)  # 副本只讀（D-554 (2)）：倒回的整份明白吸收，不靠讀的時候
             elif kind == "move":
                 os.rename(self.v / b, self.v / a)
@@ -1086,7 +1089,7 @@ def _delete_card(vault, rel, turn_id, undo=None):
 def _write(vault, rel, text, undo):
     if undo is not None:
         undo.file(rel)
-    write_text_atomic(Path(vault) / rel, text)
+    write_text_atomic(reach(Path(vault) / rel), text)
 
 
 def _card_fields(prof, entry):
@@ -1119,9 +1122,8 @@ def retarget_cards(vault, mapping, turn_id, undo=None):
     from kb._lib import cards, inventory, turn
     changed, shas = [], {}
     for rel in cards._walk_cards(vault):
-        p = Path(vault) / rel
         try:
-            text = p.read_text(encoding="utf-8")
+            text = cards._read(vault, rel)
             front = cards.parse_front(text)
             names = front.get("實體")
         except (ValueError, OSError, UnicodeDecodeError):
@@ -1472,7 +1474,7 @@ def _suspect_cards(vault, data, entry, word):
     out = []
     for m in mounts(vault, data).get(entry["name"], []):
         try:
-            body = _body_of((Path(vault) / m["path"]).read_text(encoding="utf-8"))
+            body = _body_of(reach(Path(vault) / m["path"]).read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError):
             continue
         if key(word) in key(body):

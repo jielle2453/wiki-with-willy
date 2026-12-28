@@ -33,7 +33,7 @@ SESSION = "selftest"
 STEPS = ("import", "version", "vault", "hooks", "upgrade", "obsidian")
 MARKER = "【wiki-with-willy】kb 指令"  # 開場第一行的前綴（出錯那行也有「【wiki-with-willy】」，所以比到「kb 指令」）
 PLAIN_FILE = "系統/客戶設定檔.md"  # 小知識庫裡一份普通的檔：守門讀它不能 deny（裁定 9）
-GUARD_ERROR_HEAD = "守門出錯"
+GUARD_ERROR_HEAD = "保護程式出錯"
 ERROR_LOG_REL = ".system/hook-errors.log"  # hook 吞了例外會寫這裡（裁定 10）
 _HOOK_FILE = re.compile(r"[A-Za-z0-9_]+\.py", re.ASCII)
 _TB_FILE = re.compile(r'File "([^"]+)", line (\d+)')
@@ -232,7 +232,7 @@ def _decision(stdout):
 
 
 def guard_error_reason(root):
-    """這份 hooks/guard.py 的 ERROR_REASON（守門自己出錯時 deny 的理由，裁定 9）；讀不到回「守門出錯」這個開頭。"""
+    """這份 hooks/guard.py 的 ERROR_REASON（守門自己出錯時 deny 的理由，裁定 9）；讀不到回「保護程式出錯」這個開頭。"""
     try:
         tree = ast.parse((Path(root) / "hooks" / "guard.py").read_bytes())
     except (OSError, SyntaxError, ValueError):
@@ -245,7 +245,7 @@ def guard_error_reason(root):
 
 
 def _is_guard_error(reason, error_reason):
-    return isinstance(reason, str) and (reason == error_reason or reason.startswith(GUARD_ERROR_HEAD))
+    return isinstance(reason, str) and reason.startswith((error_reason, GUARD_ERROR_HEAD))  # 後面會接紀錄檔的位置
 
 
 def _log_lines(vault):

@@ -673,6 +673,15 @@ def _in_range(it, start, end):
     return (start is None or last >= start) and (end is None or first <= end)
 
 
+LATE_MARK = "〔逾期〕"
+
+
+def _has_today(start, end):
+    """問的那段含今天：更早就逾期的也帶（D-621：從今天查起會漏掉最急的）。"""
+    today = agenda._today()
+    return (start is None or start <= today) and (end is None or end >= today)
+
+
 NOT_MEMBER = "「{name}」不是團隊成員（kb who 看名單）；是同事的話先 kb profile add 加進成員"
 
 
@@ -708,6 +717,11 @@ def _hidden_hint(hidden):
     return {"total": len(hidden), "by": by, "say": HIDDEN_SAY.format(n=len(hidden), by=text)}
 
 
+SHOWN_MAX = 3  # 一次先講幾件
+SHORT_HINT = ("（給你的提示，不唸給她）先講逾期、今天、會來不及的，一件一行、最多 {n} 件；這三種超過 {n} 件就都講。"
+              "其餘說「另外還有幾件，要看嗎」。她要全部、或偏好寫了要詳細才全列。")
+
+
 def _list(vault, args, as_json):
     from kb._lib import entities
     start = agenda.parse_date(args.date_from).isoformat() if args.date_from else None
@@ -723,7 +737,9 @@ def _list(vault, args, as_json):
         items = agenda.visible(vault, opened)
         shown = {id(i) for i in items}
         hidden = [i for i in opened if id(i) not in shown]  # 同事個人的（多人時才有）
-    items = [i for i in items if _in_range(i, start, end)]
+    late = set() if as_json else {i.get("id") for i in agenda.overdue_items({"items": items})}
+    bring = late if not args.all and _has_today(start, end) else set()
+    items = [i for i in items if i.get("id") in bring or _in_range(i, start, end)]
     hidden = [i for i in hidden if _in_range(i, start, end)]
     if keys is not None:
         items = [i for i in items if any(entities.key(n) in keys for n in i.get("entities") or [])]
@@ -767,11 +783,13 @@ def _list(vault, args, as_json):
         return 0
     for it in items:
         names = it.get("entities") or []
-        print(f"- {_rank(it)}{_when(it)}{agenda.KIND_TEXT.get(it['kind'], it['kind'])} {it['text']}"
+        print(f"- {LATE_MARK if it.get('id') in late else ''}{_rank(it)}{_when(it)}{agenda.KIND_TEXT.get(it['kind'], it['kind'])} {it['text']}"
               + (f"（{'、'.join(names)}）" if names else "") + (f"（負責：{'、'.join(it['owner'])}）" if it.get("owner") else "")
               + _progress(it) + _marks(conflicts, it) + _more(it) + _waits(rel[it.get("id")]) + _clash(conflicts, it) + agenda.repeat_suffix(it) + _suffix(it))
     if hint or no_name:
         print(no_name or hint["say"])
+    if len(items) > SHOWN_MAX and not args.all:
+        print(SHORT_HINT.format(n=SHOWN_MAX))
     return 0
 
 

@@ -8,8 +8,8 @@ from kb.lint import runner
 
 NAME = "卡上改的標籤"
 DONE_TEXT = "你在 {name} 的卡上把{what}，照你改的記下了"
-ASK_TEXT = "{name}的卡上{what}，不在字典裡：要把詞加進字典，還是改回去？"
-ASK_SINGLE = "{name}的卡上「{field}」寫了 {n} 個詞，這一欄只能選一個：要留哪一個？"
+ASK_TEXT = "{name}的筆記上{what}，是沒用過的詞：要以後也能用，還是改回去？"
+ASK_SINGLE = "{name}的筆記上「{field}」寫了 {n} 個詞，這一欄只能選一個：要留哪一個？"
 GONE_HOW = "卡上的標籤跟實體清單一樣了"
 
 
@@ -86,5 +86,5 @@ def ask(vault, e, bad, turn_id):
                             "do": adds + [plan.cmd("entity", "tag", e["name"],
                                                    f"{row['field']}={','.join(words)}", "--said")]})
         results.append({"label": f"「{row['field']}」改回去", "do": [plan.cmd("entity", "tag", e["name"], back)]})
-    text = texts[0] if len(texts) == 1 else f"{e['name']}的卡上有 {len(texts)} 欄標籤不合字典：要加進字典還是改回去？"
+    text = texts[0] if len(texts) == 1 else f"{e['name']}的筆記上有 {len(texts)} 欄標籤是沒用過的詞：要以後也能用，還是改回去？"
     pending.add_tag_edit(vault, e["id"], text, {"fields": fields, "results": results}, turn_id)

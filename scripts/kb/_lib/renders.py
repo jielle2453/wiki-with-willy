@@ -7,7 +7,7 @@ history 是同一份 md 程式以前寫過的指紋（退回換回舊版時對�
 carried（Obsidian 首頁，#22，D-263；選填鍵）是她在程式產生的頁上寫、程式認不出的字：重新產生時放在那頁最底下「你加的（還沒處理）」，
 kb asks 每筆出一題，她在那段刪掉一行或 kb renders drop 就是不用了。
 重新產生的那支先 check：沒檔、沒紀錄（第一次跑這版的知識庫）、跟紀錄一樣都不算手改；不一樣就 keep 把她那份存到
-.system/handedits/<時間>-<檔名>，寫完新的再 record。renders.json 讀不到當沒有紀錄、寫不了只記 log：手改偵測不能擋住重新產生。
+.system/handedits/<時間>-<檔名>，寫完新的再 record。renders.json 讀不到當沒有紀錄、寫不了只記 log：手改偵測不能擋住重新產生。要寫回時讀不到就不寫（_edit 回 False，B-896）。
 diff 把她那份跟程式那份比：一行一個條目的清單（lines 是 [(那行, 編號)]），分打勾、刪掉、改日期、其他；
 ignore_sections 的段與 ``` 圍起來的圖不比（整理時要問的問題每次都會變）。
 """
@@ -15,11 +15,12 @@ import contextlib
 import hashlib
 import re
 import secrets
+import time
 from datetime import date, datetime
 from pathlib import Path
 
 from kb._lib import ledger
-from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib.io import BROKEN_REL, NotSaved, edit_json, settled, write_text_atomic
 from kb._lib import machine
 
 RENDERS_POSIX = ".system/renders.json"
@@ -63,12 +64,46 @@ def _str_map(value):
     return {k: v for k, v in value.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(value, dict) else {}
 
 
-def load(vault):
-    """壞檔、形狀不對當空的（不擋重新產生）；內層型別不對的那幾筆也丟掉（測試 T-14）。"""
+_failed_at = -60.0  # 上次一直讀不到是什麼時候：剛等過的不再每讀一次就等一秒（綜合卡一張讀一次）
+
+
+def _is_dict(d):
+    return isinstance(d, dict)
+
+
+def _settle(vault):
+    global _failed_at
     try:
-        data = read_json(_path(vault))
-    except (ValueError, OSError):
-        data = None
+        return settled(_path(vault), _is_dict, tries=1 if time.monotonic() - _failed_at < 5 else None)
+    except OSError:
+        _failed_at = time.monotonic()
+        raise
+
+
+def load(vault):
+    """只給顯示、數件數用：讀不到、壞檔、形狀不對當空的；內層型別不對的那幾筆也丟掉（測試 T-14）。
+    讀的結果會決定要不要重寫她的頁的，用 read。"""
+    try:
+        return _clean(_settle(vault)[0])
+    except OSError:
+        return _clean(None)
+
+
+def read(vault):
+    """同 load，但讀不到丟 NotSaved（B-896）：當成空的，她改的頁會被當成沒改過而蓋掉。壞檔先在鎖裡修好（_edit）再讀一次。"""
+    for again in (False, True):
+        try:
+            data, bad = _settle(vault)
+        except OSError as e:
+            raise NotSaved(f"renders.json 讀不到：{type(e).__name__}: {e}") from e
+        if not bad:
+            return _clean(data)
+        if again or not _edit(vault, lambda _data: None):
+            break
+    raise NotSaved("renders.json 壞了，還沒修好")
+
+
+def _clean(data):
     if not isinstance(data, dict):
         data = {}
     history = data.get("history") if isinstance(data.get("history"), dict) else {}
@@ -87,7 +122,8 @@ def load(vault):
 
 
 def check(vault, rel, raw=False):
-    """她手改過就回她那份的文字，否則 None（沒檔、讀不了、沒紀錄、跟紀錄一樣）。正在套用的頁（suppressed）回 None，raw=True 照看。"""
+    """她手改過就回她那份的文字，否則 None（沒檔、讀不了、沒紀錄、跟紀錄一樣）。正在套用的頁（suppressed）回 None，raw=True 照看。
+    紀錄讀不到丟 NotSaved：不知道她改過沒有，呼叫端這次不能重寫那頁（B-896）。"""
     if rel in _SUPPRESS and not raw:
         return None
     p = machine.at(vault, rel)
@@ -97,7 +133,7 @@ def check(vault, rel, raw=False):
         text = p.read_text(encoding="utf-8").lstrip("\ufeff")  # 記事本另存會加 BOM，字沒改不算手改（測試 T-11）
     except (OSError, UnicodeDecodeError):
         return None
-    data = load(vault)
+    data = read(vault)
     want = data["files"].get(rel)
     sha = fingerprint(text)
     if not want or sha == want or sha in (data["history"].get(rel) or []):
@@ -146,55 +182,107 @@ def _synced_in(vault, rel, text):
 
 
 def recorded_day(vault, rel):
-    return load(vault)["dates"].get(rel)
+    return read(vault)["dates"].get(rel)
 
 
 def _edit(vault, change):
-    p = _path(vault)
+    """回有沒有寫成；讀不到、寫不進、等不到鎖都是沒成，檔沒動（B-896）。"""
+    def fn(raw):
+        data = _clean(raw)
+        change(data)
+        return data
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with FileLock(p):
-            data = load(vault)
-            change(data)
-            write_json_atomic(p, data)
-    except OSError as e:
-        ledger.log_error(vault, f"renders.json 沒寫成：{type(e).__name__}: {e}", source="renders")
+        _new, kept, day = edit_json(
+            _path(vault), fn, _is_dict, lambda: machine.at(vault, f"{BROKEN_REL}/{datetime.now():%Y%m%d-%H%M%S}-renders.json"),
+            # 備份裡的頁面樣子是舊的：拿來比現在的頁，會把還開著的日程當成她刪的
+            restore=lambda d: {k: d[k] for k in ("carried", "saved", "asks") if k in d})
+    except NotSaved as e:
+        ledger.log_error(vault, str(e), source="renders")
+        return False
+    if kept:
+        ledger.rebuilt(vault, "日程、待處理那幾頁的紀錄檔（你加的還沒處理的字也記在裡面）", "renders.json", kept, day, "renders",
+                       "那幾頁現在的樣子也留了一份。" if _copy_pages(vault) else "")
+    return True
+
+
+def _copy_pages(vault):
+    """紀錄重建後認不出她改過哪頁，那幾頁會照常重寫：先各留一份（B-896）。不記進 saved，那是數她手改幾次的。回留了幾份。"""
+    from kb._lib import agenda, cards, journal, pending, rulings
+    n = 0
+    for p in [machine.at(vault, r) for r in (agenda.MD_POSIX, pending.MD_POSIX, rulings.MD_POSIX, cards.INDEX_POSIX)] + [
+            journal.md_path(vault, date.today().isoformat()[:7])]:
+        try:
+            if p.is_file():
+                _save_copy(vault, p.name, masked(vault, p.read_text(encoding="utf-8")))
+                n += 1
+        except Exception as e:  # noqa: BLE001  留不成不擋重建
+            ledger.log_error(vault, f"{p.name} 沒留成副本：{type(e).__name__}: {e}", source="renders")
+    return n
 
 
 def base(vault, rel):
     """上一次真的寫進 md 的內容與條目 (text, [(行, 編號)])；沒記過回 None（手改比對的基準，lint 第二輪 T-29）。"""
-    got = load(vault)["bases"].get(rel)
+    got = read(vault)["bases"].get(rel)
     if not got:
         return None
     return got["text"], [(str(x[0]), x[1]) for x in got["lines"] if isinstance(x, (list, tuple)) and len(x) == 2]
 
 
-def record(vault, rel, text, day=None, turn_id=None, lines=None):
+def record(vault, rel, text, day=None, turn_id=None, lines=None, old=None):
     """記下這次程式寫進去的內容指紋（與那天），舊的指紋留最近 HISTORY_MAX 個在 history：退回把 md 換回程式以前寫的那份時
-    指紋對得上舊的，不會被當成手改（renders.json 不備進回合，免得每次寫待處理都多一行改了）。turn_id 只為了呼叫端寫法一致。"""
+    指紋對得上舊的，不會被當成手改（renders.json 不備進回合，免得每次寫待處理都多一行改了）。turn_id 只為了呼叫端寫法一致。回有沒有記成。
+    old：這次要被換掉的那頁的指紋（write_page），也當成程式寫過的。"""
     def change(data):
         sha = fingerprint(text)
-        old = [h for h in data["history"].get(rel, []) if h != sha]
-        if data["files"].get(rel) and data["files"][rel] != sha:
-            old = [h for h in old if h != data["files"][rel]] + [data["files"][rel]]
-        data["history"][rel] = old[-HISTORY_MAX:]
+        past = [h for h in data["history"].get(rel, []) if h != sha]
+        for was in (data["files"].get(rel), old):
+            if was and was != sha:
+                past = [h for h in past if h != was] + [was]
+        data["history"][rel] = past[-HISTORY_MAX:]
         data["files"][rel] = sha
         data["dates"][rel] = day or date.today().isoformat()
         if lines is not None:  # 有 JSON 真相的清單：記下這次寫進去的那份，下次比她改了什麼用它（不用現在的 JSON 重算）
             data.setdefault("bases", {})[rel] = {"text": str(text), "lines": [[str(ln), i] for ln, i in lines]}
-    _edit(vault, change)
+    return _edit(vault, change)
+
+
+PAGE_LINE = "{page}這次沒更新成（檔正被別的程式用著），資料沒有少，下次會再更新：跟她說一句。"
+
+
+def page_failed(vault, rel, why):
+    """那頁這次不寫：記一行，下一句對話跟她說。"""
+    from kb._lib import hand
+    ledger.log_error(vault, f"{rel} 這次沒重寫：{why}", source="renders")
+    ledger.say_later(vault, f"page:{rel}", PAGE_LINE.format(page=hand.page_name(rel)))
+
+
+def write_page(vault, rel, text, **kw):
+    """先記指紋再寫頁（B-896）：反過來的話，頁寫了、紀錄沒記成，下次會把程式寫的行當成她改的，拿掉的行當成她刪的。
+    現在那頁的指紋一起記：記了、頁沒寫成時，下次也不會拿新的那份去比舊頁。她的手改呼叫端已經處理過了。回有沒有寫。"""
+    target = machine.at(vault, rel)
+    try:
+        old = fingerprint(target.read_text(encoding="utf-8").lstrip("\ufeff")) if target.is_file() else None
+    except (OSError, UnicodeDecodeError):
+        old = None
+    if not record(vault, rel, text, old=old, **kw):
+        page_failed(vault, rel, "renders.json 沒寫成")
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(target, text)
+    ledger.unsay(vault, f"page:{rel}")
+    return True
 
 
 # ---------- 你加的（還沒處理）----------
 
 def carried(vault, rel):
     """這頁還沒處理的字 [{"id","kind":"added|changed","text","orig","at"}]。"""
-    return list(load(vault)["carried"].get(rel) or [])
+    return list(read(vault)["carried"].get(rel) or [])
 
 
 def carried_all(vault):
     """{頁: [條目]}，只列有東西的頁。"""
-    return {k: list(v) for k, v in load(vault)["carried"].items() if v}
+    return {k: list(v) for k, v in read(vault)["carried"].items() if v}
 
 
 def carried_line(item):
@@ -227,7 +315,7 @@ def carried_lines_in(text):
 
 
 def add_carried(vault, rel, new, drop_ids=()):
-    """加幾筆、拿掉幾筆（編號）；回 (實際加的, 實際拿掉的)。文字先遮值；同頁同文字不重複。"""
+    """加幾筆、拿掉幾筆（編號）；回 (實際加的, 實際拿掉的)，沒存成回 None。文字先遮值；同頁同文字不重複。"""
     done = {"added": [], "dropped": []}
 
     def change(data):
@@ -246,8 +334,7 @@ def add_carried(vault, rel, new, drop_ids=()):
             done["added"].append(item)
             have.add((item["kind"], text, orig))
         data["carried"][rel] = keep
-    _edit(vault, change)
-    return done["added"], done["dropped"]
+    return (done["added"], done["dropped"]) if _edit(vault, change) else None
 
 
 def unhanded(vault):
@@ -265,18 +352,15 @@ def mark_handed(vault, ids):
                 if c["id"] in ids and not c.get("handed"):
                     c["handed"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
                     n[0] += 1
-        return n[0] > 0
-    _edit(vault, change)
-    return n[0]
+    return n[0] if _edit(vault, change) else 0
 
 
 def drop_carried(vault, cid):
-    """kb renders drop：回 (頁, 條目) 或 (None, None)。"""
+    """kb renders drop：回 (頁, 條目)；沒這筆 (None, None)，沒存成 (頁, None)。"""
     for rel, items in carried_all(vault).items():
         hit = next((c for c in items if c["id"] == cid), None)
         if hit is not None:
-            add_carried(vault, rel, [], drop_ids=[cid])
-            return rel, hit
+            return rel, hit if add_carried(vault, rel, [], drop_ids=[cid]) is not None else None
     return None, None
 
 
@@ -289,7 +373,7 @@ def stored_asks(vault):
 def set_asks(vault, questions):
     def change(data):
         data["asks"] = [str(q) for q in questions]
-    _edit(vault, change)
+    return _edit(vault, change)
 
 
 KEEP_FAILED = "keep_failed"  # 她那份沒存成：這次不重寫，免得蓋掉（測試 T-10）
@@ -301,23 +385,30 @@ def masked(vault, text):
     return credentials.mask_secrets(str(text), credentials.known_names(vault))
 
 
-def keep(vault, rel, text):
-    """她那份（遮過值）存到 .system/handedits/<時間>-<檔名>（同名加 -2…），記進 saved；回總資料夾相對路徑。寫不了丟 OSError。"""
-    text = masked(vault, text)
+def _save_copy(vault, name, text):
+    """存到 handedits/<時間>-<檔名>（同名加 -2…），回那個檔。"""
     folder = machine.at(vault, HANDEDITS_POSIX)
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    name = Path(rel).name
     target, n = folder / f"{stamp}-{name}", 1
     while target.exists():
         n += 1
         target = folder / f"{stamp}-{n}-{name}"
     write_text_atomic(target, text)
+    return target
+
+
+def keep(vault, rel, text):
+    """她那份（遮過值）存到 .system/handedits/<時間>-<檔名>（同名加 -2…），記進 saved；回總資料夾相對路徑。寫不了、記不進去丟 OSError
+    （記不進去時她加的字也接不住：副本拿掉、呼叫端這次不重寫那頁，她的字還在頁上，B-896）。"""
+    target = _save_copy(vault, Path(rel).name, masked(vault, text))
     saved_rel = f"{machine.machine_rel(vault, 'handedits')}/{target.name}"  # 這台夾裡的實際位置（講給她聽、讀的地方經 machine.at 都認）
 
     def change(data):
         data["saved"] = (data["saved"] + [{"file": rel, "saved": saved_rel, "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}])[-SAVED_MAX:]
-    _edit(vault, change)
+    if not _edit(vault, change):
+        target.unlink(missing_ok=True)
+        raise NotSaved("renders.json 沒寫成")
     return saved_rel
 
 
@@ -443,6 +534,9 @@ def keep_only(vault, rel):
     """總目錄、工作日誌被手改：只存她那份（之後重新產生、報告說一句），不開待處理。回存的路徑、None 或 KEEP_FAILED。"""
     try:
         hers = check(vault, rel)
+    except NotSaved as e:
+        page_failed(vault, rel, str(e))
+        return KEEP_FAILED
     except Exception as e:  # noqa: BLE001
         ledger.log_error(vault, f"{rel} 手改比對失敗：{type(e).__name__}: {e}", source="renders")
         return None

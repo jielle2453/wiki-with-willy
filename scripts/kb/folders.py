@@ -8,7 +8,7 @@ exclude 的對象要真的存在（I-033），spec 相對該來源根；寫回�
 remove 照別名拿掉整筆（含它的排除；別名去頭尾空白與結尾的點，跟 add 擋重複一樣不分大小寫），客戶的檔不動；
 include 只比字串（排除的夾可能已被刪），刪 excludes 裡 root 相等的那列；拒絕分三種：不在登記來源、在某條排除裡面、沒被排除。
 --check 只印報告不寫；拒絕一律第一行原因、exit 3；sources.json 壞掉也是一行原因 exit 3；argparse 參數錯 exit 2。
-印給人看的路徑用原始大小寫。往上找知識庫一律 guard.find_vault。不碰 settings.json（D-079）。
+印給人看的路徑用原始大小寫。往上找知識庫一律 vault_find.find_vault。不碰 settings.json（D-079）。
 add、exclude、remove、include 寫成功後記一段工作日誌程式段（D-085），note 是印給人的第一行；--check、list 不記。
 清冊（D-095）：四個子命令在 sources.json 的鎖裡寫完 sources 之後、鎖還沒放之前接著改清冊（清冊自己的鎖在裡面），
 兩份都備進同一回合；add、include 用 inventory.scan 限定那個來源再 apply，exclude、remove 用 inventory.reconcile。
@@ -29,7 +29,8 @@ import os
 from datetime import date
 from pathlib import Path
 
-from kb import guard, journal_cli
+from kb import journal_cli
+from kb._lib import vault_find
 from kb._lib import cards, config, credentials, env, inventory, plan, purge, turn
 from kb._lib import io as kio
 from kb._lib.areas import HOLD_DIR
@@ -55,7 +56,12 @@ VAULT_ALIAS = sources_lib.VAULT_ALIAS
 VAULT_ROOT_EXCLUDE = "知識庫本身不能設成不讀；要設的是裡面的夾"
 LOCATE_FOUND = "找到了：{path}（抽樣 {hit}/{n} 份對上）；跑 kb folders relocate {alias} <路徑> 接上，跟使用者說一聲。"
 LOCATE_NONE = "找不到；問使用者「{alias}」搬到哪了。"
-PURGE_AGAIN = "{left}；關掉開著的檔再跑一次 {cmd}"
+LEFTOVER_LINE = "你自己另外存的備份裡可能還有"
+SNAPSHOTS_LEFT = "；還原用的快照裡還有那幾份，刪了就不能退回那天，要不要刪在待處理那件回答"
+SNAPSHOTS_NOT_ASKED = "沒有刪：待處理裡沒有她答應刪快照的那件（還沒問、她說留著、或已經處理完）"
+SNAPSHOTS_NONE = "沒有刪：她答應刪的那幾份快照已經不在這台了"
+SNAPSHOTS_GONE = "還原用的快照刪了 {n} 份"
+PATHS_NOTE = "left_paths 帶夾名與卡名，不可以念給使用者"
 ALIAS_BAD_CHARS = '<>:"/\\|?*'
 # Windows 保留裝置名（N7）：當夾名會建不出來或指到裝置
 DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
@@ -92,7 +98,8 @@ def add_arguments(sub):
     rl.add_argument("--check", action="store_true", help="只比對、不換")
     pg = subs.add_parser("purge", help="清「不想讓 AI 看到」那夾的殘留",
                          description="排除成「不想讓 AI 看到」之後，清卡的舊版、備份、暫存與工作日誌裡那夾的東西。")
-    pg.add_argument("path", help="那條排除（「別名/相對路徑」或路徑）")
+    pg.add_argument("path", nargs="?", help="那條排除（「別名/相對路徑」或路徑）")
+    pg.add_argument("--snapshots", action="store_true", help="補清以前沒清掉的之後，她說還原用的快照也要刪")
     fd = subs.add_parser("find", help="在登記的資料夾裡找某個夾（只讀）",
                          description="在登記的資料夾底下找夾名，列出「別名/相對路徑」；排除的、檔名像密碼的夾不看。")
     fd.add_argument("name", help="夾名（也可以是「上層/夾名」）")
@@ -351,8 +358,9 @@ def purge_cmd(name):
     return f"kb folders purge {plan.path_arg(name)}"
 
 
-def _left_line(got, name):
-    return PURGE_AGAIN.format(left=purge.remaining_text(got["remaining"]), cmd=purge_cmd(name))
+def _left_line(got):
+    """沒清完那句：幾份、原因、下一步；不帶夾名與檔名（D-614 裁定 8），要跑的指令在 --json 的 purge_command。"""
+    return f"{purge.remaining_text(got['remaining'])}；{purge.next_step(got['remaining'])}"
 
 
 def _obsidian_line(cleared):
@@ -366,11 +374,15 @@ def _purge_sentence(got):
     found = f"、推算 {got['findings']} 條" if got["findings"] else ""
     line = (f"清好了：卡 {got['cards']} 張、備份 {got['backups']} 份、暫存 {got['temp']} 份{found}、"
             f"工作日誌 {got['journal']} 段；{PURGE_TAIL}")
+    if got.get("local_left"):  # B-869：不能讓她以為清乾淨了
+        line = (f"知識庫裡{line}\n這台電腦還留著 {len(got['local_left'])} 份沒抄回知識庫的舊備份，這次沒清到，裡面可能還有那些內容：{got['local_dir']}\n"
+                "請服務人員先處理這幾份，處理前不要再搬知識庫，不然那些內容可能會回到知識庫裡")
     if got.get("undecodable"):  # 讀不懂編碼的備份跳過、不算沒清完（第六輪）
         line += f"\n有 {got['undecodable']} 份備份讀不懂編碼，沒動"
     if got.get("history"):  # 知識庫是同步用的版本庫：已經同步出去的舊版本還在歷史裡（多人共用 1）
         line += "\n已經同步出去的舊版本還留在同步的歷史裡，這一步清不掉"
-    return line + "\n" + _obsidian_line(got.get("obsidian")) + "\n" + SNAPSHOT_LINE
+    last = LEFTOVER_LINE + (SNAPSHOTS_LEFT if got.get("snapshots_left") else "") if got.get("leftover") else SNAPSHOT_LINE
+    return line + "\n" + _obsidian_line(got.get("obsidian")) + "\n" + last
 
 
 def _new_locations(report):
@@ -391,7 +403,7 @@ def _add(vault, args, as_json):
             return _reject(f"系統資料夾（{s}）不能當來源，也不能包住它")
     if _overlap(tn, normalize(str(vault), None)):
         return _reject("總資料夾和來源不能互相包含")
-    other = guard.find_vault(str(t))
+    other = vault_find.find_vault(str(t))
     if other is not None:
         return _reject(f"{_realcase(other)} 是另一個知識庫，不能當來源")
     alias = _clean_alias(args.alias if args.alias is not None else t.name)
@@ -565,12 +577,15 @@ def _exclude(vault, args, as_json):
                 purged = purge.purge(vault, best["alias"], rel, str(t), turn_id)
                 if not purged["remaining"]:
                     purge.mark_done(vault, best["alias"], rel, turn_id)
+    code = 3 if (purged or {}).get("remaining") else 0  # 沒清完不是成功（D-614 裁定 8）
+    if code:
+        purged["left_paths_note"] = PATHS_NOTE
     if as_json:
         print(json.dumps({"source_id": best["id"], "alias": best["alias"], **row, "inventory": result,
                           "cards_removed": len(removed), "rewrite": rewrite, "removed_titles": titles,
                           "purge": purged, "purge_command": purge_cmd(name) if rewrite or (purged or {}).get("remaining")
                           else None}, ensure_ascii=False))
-        return 0
+        return code
     print(first)
     if args.kind == "hidden":
         for line in _removed_lines(result):
@@ -582,12 +597,12 @@ def _exclude(vault, args, as_json):
         cmd = purge_cmd(name)
         print(f"接著要重寫的綜合卡：{'、'.join(rewrite)}（{what}），" + f"寫完跑 {cmd}")
     elif purged is not None and purged["remaining"]:
-        print(_left_line(purged, name))
+        print(_left_line(purged))
         if purged.get("undecodable"):
             print(f"有 {purged['undecodable']} 份備份讀不懂編碼，沒動")
     elif purged is not None:
         print(_purge_sentence(purged))
-    return 0
+    return code
 
 
 def _remove(vault, args, as_json):
@@ -704,7 +719,30 @@ def _list(vault, as_json):
     return 0
 
 
+def _purge_snapshots(vault, as_json):
+    """補清之後她說要刪：那件待處理還開著、記著她答了「快照也刪」才刪，只刪問她時講的那幾份（之後拍的不動）；刪完關掉那件。"""
+    from kb._lib import pending
+    from kb.lint.checks import hidden_leftover
+    ids, names = hidden_leftover.answered(vault)
+    if not names:
+        line = SNAPSHOTS_NONE if ids else SNAPSHOTS_NOT_ASKED
+        print(json.dumps({"snapshots": 0, "error": line}, ensure_ascii=False) if as_json else line)
+        return 3
+    counts = {"left": {"snapshots": 0}}
+    n = purge._snapshots(vault, counts, only=names)
+    if not counts["left"]["snapshots"]:
+        pending.close_ids(vault, ids, hidden_leftover.DELETE, turn.current(vault)["turn"])
+    left = counts["left"]["snapshots"]
+    line = SNAPSHOTS_GONE.format(n=n) + (f"；{_left_line({'remaining': counts['left']})}" if left else "")
+    print(json.dumps({"snapshots": n, "left": left, "text": line}, ensure_ascii=False) if as_json else line)
+    return 3 if left else 0
+
+
 def _purge(vault, args, as_json):
+    if args.snapshots:
+        return _purge_snapshots(vault, as_json)
+    if not args.path:
+        return _reject("要給夾的路徑或「別名/相對路徑」")
     with FileLock(_sources_path(vault)):
         sources = sources_lib.Sources(vault, sources_lib.load_raw(vault))
         ex = purge.find(vault, sources, args.path, os.getcwd())
@@ -724,10 +762,14 @@ def _purge(vault, args, as_json):
                   if as_json else line)
             return 3
         if got["remaining"]:  # 沒清完：留著 pending 與記下的範圍，重跑接著清
-            line = _left_line(got, name)
-            print(json.dumps(dict(got, purged=False, name=name, error=line), ensure_ascii=False) if as_json else line)
+            line = _left_line(got)
+            print(json.dumps(dict(got, purged=False, name=name, error=line, purge_command=purge_cmd(name),
+                                  left_paths_note=PATHS_NOTE), ensure_ascii=False) if as_json else line)
             return 3
         purge.mark_done(vault, ex["alias"], ex["spec"], turn_id)
+        if got["leftover"]:
+            from kb.lint.checks import hidden_leftover
+            hidden_leftover.finish(vault, got, turn_id)
     sentence = _purge_sentence(got)
     journal_cli.record_program_or_warn(vault, sentence, [{"path": sources_lib.SOURCES_REL, "action": "modify"}],
                                        "folders purge", journal_cli.in_conversation(vault))
@@ -803,7 +845,7 @@ def _relocate(vault, args, as_json):
             return _reject(f"系統資料夾（{s}）不能當來源，也不能包住它")
     if _overlap(tn, normalize(str(vault), None)):
         return _reject("總資料夾和來源不能互相包含")
-    other = guard.find_vault(str(t))
+    other = vault_find.find_vault(str(t))
     if other is not None:
         return _reject(f"{_realcase(other)} 是另一個知識庫，不能當來源")
     _creds, _files, _truncated, inner = credentials.scan_all(t, stop_marker=sources_lib.SOURCES_REL)
@@ -1089,7 +1131,7 @@ def _find(vault, name, as_json):
 
 
 def _vault(args):
-    found = guard.find_vault(args.vault or os.getcwd())
+    found = vault_find.find_vault(args.vault or os.getcwd())
     return Path(os.path.realpath(str(found))) if found is not None else None
 
 

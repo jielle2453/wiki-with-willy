@@ -15,7 +15,7 @@ import secrets
 from datetime import date
 from pathlib import Path
 
-from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
+from kb._lib.io import FileLock, NotSaved, read_json, write_json_atomic
 from kb._lib import machine
 
 RULINGS_POSIX = ".system/rulings.json"
@@ -168,11 +168,14 @@ def _apply_hand(data, got, turn_id):
 def _consume_hand(vault, data, turn_id):
     """裁示.md 跟程式上次寫的不一樣：比出她改了什麼，認得出的做在 data 上。回報告、None 或 KEEP_FAILED。"""
     from kb._lib import agenda, hand, renders
-    hers = renders.check(vault, MD_POSIX)
-    if hers is None:
-        return None
+    try:
+        hers = renders.check(vault, MD_POSIX)
+        if hers is None:
+            return None
+        known = renders.base(vault, MD_POSIX)  # 上一次真的寫進去的那份（T-29）；沒記過才重算
+    except NotSaved as e:
+        return hand.not_kept(vault, MD_POSIX, e)
     titles, names = agenda.card_titles(vault), file_names(vault)
-    known = renders.base(vault, MD_POSIX)  # 上一次真的寫進去的那份（T-29）；沒記過才重算
     base_text, lines = known if known else (render_text(data, titles, names), item_lines(data, titles, names))
     from kb._lib import pending
     return hand.guarded(
@@ -472,7 +475,11 @@ def render(vault, turn_id=None, data=None, base=None, hand=None):
     if hand == hand_lib.KEEP_FAILED:
         return False
     titles, names = agenda.card_titles(vault), file_names(vault)
-    text = render_text(data, titles, names, renders.carried_section(vault, MD_POSIX))
+    try:
+        text = render_text(data, titles, names, renders.carried_section(vault, MD_POSIX))
+    except NotSaved as e:  # 「你加的」讀不到：寫了會少那一段
+        renders.page_failed(vault, MD_POSIX, str(e))
+        return False
     target = machine.at(vault, MD_POSIX)
     try:
         if target.is_file() and target.read_text(encoding="utf-8") == text:
@@ -483,7 +490,4 @@ def render(vault, turn_id=None, data=None, base=None, hand=None):
     if turn_id:
         from kb._lib import turn
         turn.backup(vault, MD_POSIX, turn_id)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(target, text)
-    renders.record(vault, MD_POSIX, text, lines=item_lines(data, titles, names))
-    return True
+    return renders.write_page(vault, MD_POSIX, text, lines=item_lines(data, titles, names))

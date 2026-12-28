@@ -183,9 +183,9 @@ def main(argv=None, watch=False):
             return 3
         turn.VIA = args.via
     if args.turn is not None:
-        from kb import guard
+        from kb._lib import vault_find
         from kb._lib import turn
-        vault = guard.find_vault(os.getcwd())
+        vault = vault_find.find_vault(os.getcwd())
         if vault is None or not turn.exists(vault, args.turn):
             print(NO_SUCH_TURN.format(args.turn))
             return 3

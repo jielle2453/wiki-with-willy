@@ -5,6 +5,9 @@ stale、不採用的 ruled_out）、有效口述、有效裁示（口述為準�
 全庫還沒整理的份數（cards.unsorted，跟 kb cards todo 第一行同一個數）。
 名稱沒登記（或已移除）：entity、synthesis 是 null，mentions 列標題或正文出現這個詞的檔案卡（最多 lookup_mentions_max 張，
 mentions_total 是全部份數；比對用 entities.key，第一版的卡也找得到）。
+D-616：mentions 每張帶 cards 那幾欄加 where、open（原檔在這台哪裡），不用再查一輪；agenda 是內文有這個詞的未結日程（帶 match）。
+照名字找的程式分不出是不是同一個對象：兩張以上帶 note。照簡稱查（partial）時，提到問的字、不在那個實體底下的
+另外放：卡 elsewhere、日程 elsewhere_agenda、製作中的檔 elsewhere_in_progress。卡的對象有只掛實體的口述為準時，那張卡帶 entity_rulings（不一定是講這份，所以不併進 rulings）。
 狀態檔不在當空的；壞了丟 ValueError（帶檔名）。不寫任何檔。
 放寬丙：cards 每張多 archived（清冊封存的排後面）、卡上有口述為準裁示的多 rulings；實體封存了頂層 archived 是 true。
 tags（標籤字典第四節第 6 點）：實體清單的標籤正本 [{"field","words"}]，照第八節的順序（D-505：沒有綜合卡的也有）；沒標過是空的。
@@ -17,6 +20,10 @@ from kb._lib import card_index, config, entities, profile
 
 NOTHING = "沒有登記這個名稱，也沒有卡提到它"
 UNLINKED = "卡還沒連到這個名字：照 mentions 那幾張卡答，不說沒有卡"  # 情境測試第 21 項（answer skill 字數滿了，指示放在回傳）
+SAME_NAME = ("這幾張是照名字找到的，程式分不出是不是同一個對象。逐張看標題與原檔在哪個夾：看得出是同一個就照答；看不出、而且答案會因此不同，"
+             "先問她是哪一個（說「我找到兩個名字很像的：甲、乙，你問哪一個？」這類）；不要把不同對象的數字合在一起。"
+             "對她不說「字面」「登記」「實體」，不念卡的位置與編號。")  # D-616
+IN_TEXT = "內文有這個詞"
 REDO = "依據變了，要用就重算："
 
 
@@ -37,11 +44,20 @@ def _colleague(vault, e):
     return {"self": False, "colleague": True} if member and member != mine else {}
 
 
-def _agenda(vault, name):
-    from kb._lib import agenda
+def _on_entity(name):
     k = entities.key(name)
-    items = [i for i in agenda.visible(vault, agenda.load(vault)["items"]) if i.get("status") == "open"  # 同事私人的不帶（B-868）
-             and any(entities.key(n) == k for n in i.get("entities") or [])]
+    return lambda i: any(entities.key(n) == k for n in i.get("entities") or [])
+
+
+def _in_text(word):
+    k = entities.key(word)
+    return lambda i: bool(k) and k in entities.key(str(i.get("text") or ""))
+
+
+def _agenda(vault, name, wanted=None):
+    from kb._lib import agenda
+    wanted = wanted or _on_entity(name)
+    items = [i for i in agenda.visible(vault, agenda.load(vault)["items"]) if i.get("status") == "open" and wanted(i)]  # 同事私人的不帶（B-868）
     items.sort(key=lambda i: (i.get("start") or i.get("date", ""), i.get("date", ""), i.get("time") or "", i.get("id", "")))
     out = []
     for i in items:
@@ -63,31 +79,70 @@ def _body(text):
 
 
 def mentions(vault, word):
-    """標題或正文出現 word 的檔案卡（清冊 active 的），標題先、照編號排：[{"id","title","path","where"}]。"""
-    from kb._lib import cards
+    """標題或正文出現 word 的檔案卡（清冊 active 的）：[cards.card_brief 的欄位加 "where"]。排序同 kb find：標題有的在前、文件日期新的在前、封存的最後。"""
+    from kb._lib import cards, rulings
     k = entities.key(word)
     if not k:
         return []
     by_title, by_body = [], []
     active = cards.active_cards(vault)  # 先讀卡（卡片索引在這裡跟上，#57），再問內文
     hits = card_index.body_hits(vault, [k])
+    ruled_out = cards.ruled_out_ids(rulings.load(vault))
+
+    def row(entry, card, where):
+        return dict(cards.card_brief(vault, entry, card, ruled_out), where=where)
     for entry, card in active:
-        title = cards._title(card)
-        row = {"id": entry["id"], "title": title, "path": card["path"]}
-        if k in entities.key(title):
-            by_title.append(dict(row, where="標題"))
+        if k in entities.key(cards._title(card)):
+            by_title.append(row(entry, card, "標題"))
             continue
         if hits is not None:
             if card["path"] in hits[k]:
-                by_body.append(dict(row, where="正文"))
+                by_body.append(row(entry, card, "正文"))
             continue
         try:
-            text = (Path(vault) / card["path"]).read_text(encoding="utf-8")
+            text = cards._read(vault, card["path"])
         except (OSError, UnicodeDecodeError):
             continue
         if k in entities.key(_body(text)):
-            by_body.append(dict(row, where="正文"))
-    return by_title + by_body
+            by_body.append(row(entry, card, "正文"))
+    return sorted(cards.newest_first(by_title) + cards.newest_first(by_body), key=lambda c: c["archived"])
+
+
+def _listed(vault, found):
+    """前 lookup_mentions_max 張，各加 open：原檔在這台哪裡（同 kb lookup --id），找不到是 None；卡上有口述為準裁示的多 rulings（同 cards），
+    卡的對象有只掛實體的口述為準的多 entity_rulings（多 entity 欄）。
+    逐個看檔在不在，所以截了才算。"""
+    from kb._lib import home, inventory, rulings
+    from kb._lib import sources as sources_lib
+    found = found[:config.get(vault, "lookup_mentions_max")]
+    if not found:
+        return []
+    sources = sources_lib.load(vault)
+    by_id = {e.get("id"): e for e in inventory.load(vault)["entries"]}
+    rul = rulings.load(vault)
+    spoken, by_entity, ent = spoken_by_card(vault, rul), _spoken_by_entity(rul), entities.load(vault)
+    out = []
+    for m in found:
+        row = dict(m, open=home._open_target(vault, sources, by_id[m["id"]]))
+        if m["id"] in spoken:
+            row["rulings"] = spoken[m["id"]]
+        names = [e["name"] for e in (entities.find(ent, n)[0] for n in m["entities"]) if e]  # 卡上可能是別名、合併前的名字
+        theirs = list({r["id"]: r for n in names for r in by_entity.get(entities.key(n), [])}.values())
+        if theirs:
+            row["entity_rulings"] = theirs
+        out.append(row)
+    return out
+
+
+def _spoken_by_entity(rul):
+    """{實體名稱的 key: [裁示列加 entity]}：只掛實體、沒掛卡的有效口述為準。"""
+    from kb._lib import rulings
+    out = {}
+    for r in rul["rulings"]:
+        if rulings.is_active(r) and r.get("kind") == "spoken_wins" and not rulings.card_ids(r):
+            for name in r.get("entities") or []:
+                out.setdefault(entities.key(name), []).append(dict(ruling_row(r, {}), entity=name))
+    return out
 
 
 def _tags(entry, prof):
@@ -110,8 +165,8 @@ def _read_ranges(vault, rel):
 def lookup(vault, query):
     """回 {"query","entity","synthesis","read_ranges","cards","statements","rulings","findings","agenda","unsorted","mentions","verify_max",
     "in_progress"（算在這個實體下的製作中檔，同 cards.wip 的欄位，D-525；沒登記也沒卡提到時是全部製作中的檔，檔名有問的詞的在前，#37）}
-    （沒登記多 mentions_total 與 similar〔名稱或別名含有問的字的實體 {name,type}〕；沒卡提到再多 in_progress_total；
-    similar 只有一個時照它查，多 partial: 全名，query 照舊是問的字，#37 重開）。verify_max 是要逐份核對的份數上限（answer_verify_max，answer 裁定 6）；裁示帶日期（短標用）。"""
+    （mentions 有兩張以上，或有 elsewhere：多 note，給 AI 的指示 SAME_NAME；沒登記多 mentions_total 與 similar〔名稱或別名含有問的字的實體 {name,type}〕；沒卡提到再多 in_progress_total；
+    similar 只有一個時照它查，多 partial: 全名，query 照舊是問的字，#37 重開；提到問的字、不在它底下的卡多 elsewhere、elsewhere_total，欄位同 mentions，日程多 elsewhere_agenda，製作中的檔多 elsewhere_in_progress，D-616）。verify_max 是要逐份核對的份數上限（answer_verify_max，answer 裁定 6）；裁示帶日期（短標用）。"""
     from kb._lib import agenda, cards, findings, inventory, rulings, statements, synthesis
     ent = entities.load(vault)
     sorted_ = cards.light_sort(vault)
@@ -127,8 +182,14 @@ def lookup(vault, query):
     if e is None or e.get("status") != "active":
         found = mentions(vault, query)
         limit = config.get(vault, "lookup_mentions_max")
-        out.update(mentions=found[:limit], mentions_total=len(found),
-                   similar=[{"name": x["name"], "type": x.get("type")} for x in similar[:limit]])
+        out.update(mentions=_listed(vault, found), mentions_total=len(found),
+                   similar=[{"name": x["name"], "type": x.get("type")} for x in similar[:limit]],
+                   agenda=[dict(i, match=IN_TEXT) for i in _agenda(vault, query, _in_text(query))])
+        if len(found) > 1:
+            out["note"] = SAME_NAME
+        no_name = agenda.no_name_note(vault)
+        if no_name:
+            out["no_name"] = no_name
         if not found:  # 還沒整理的檔沒有卡，可能就在裡面（#37）
             out["in_progress"], out["in_progress_total"] = wip_hint(vault, [query], sorted_=sorted_)
         return out
@@ -165,13 +226,28 @@ def lookup(vault, query):
     if note:
         out["no_name"] = note
     out["in_progress"] = [r for r in cards.wip(vault, sorted_=sorted_) if name in r["entities"]]  # 製作中（D-525）
+    found = []
     if not out["cards"]:  # 情境測試第 21 項：卡做的時候名字還沒登記、卡上沒掛它，照名字找、標還沒連上
         found = mentions(vault, name)
         if found:
-            limit = config.get(vault, "lookup_mentions_max")
-            out.update(mentions=found[:limit], mentions_total=len(found), unlinked=UNLINKED)
+            out.update(mentions=_listed(vault, found), mentions_total=len(found), unlinked=UNLINKED)
+            if len(found) > 1:
+                out["note"] = SAME_NAME
         elif not out["in_progress"]:  # 也沒卡提到：可能還在整理（第 5 項，跟沒登記同一條 #37）
             out["in_progress"], out["in_progress_total"] = wip_hint(vault, [name], [name], sorted_=sorted_)
+    if out.get("partial"):  # 簡稱可能是另一個還沒登記的對象：不在它底下的另外列，不混進它的卡（D-616）
+        under = {m["id"] for m in ms} | {m["id"] for m in found}
+        other = [m for m in mentions(vault, query) if m["id"] not in under]
+        if other:
+            out.update(elsewhere=_listed(vault, other), elsewhere_total=len(other), note=SAME_NAME)
+        listed = {i["id"] for i in out["agenda"]}
+        dates = [dict(i, match=IN_TEXT) for i in _agenda(vault, query, _in_text(query)) if i["id"] not in listed]
+        if dates:
+            out["elsewhere_agenda"] = dates
+        listed, k = {r["id"] for r in out["in_progress"]}, entities.key(query)
+        files = [r for r in cards.wip(vault, sorted_=sorted_) if r["id"] not in listed and k in entities.key(r["name"])]
+        if files:
+            out["elsewhere_in_progress"] = files
     return out
 
 

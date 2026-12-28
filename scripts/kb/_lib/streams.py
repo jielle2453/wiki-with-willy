@@ -1942,6 +1942,9 @@ def records_to_doc(kind, recs):
         live = {k: v for k, v in live.items() if not _is_archived(v)}
     if shape == "profile":
         doc = _about_doc(dict(live.get(PROFILE_ID) or {}))
+        version = doc.get("schema_version")
+        if isinstance(version, int) and version >= 5:  # 從 schema 1 升上來、沒有人的，流水檔裡沒有 about（_about_after 不寫），讀設定檔 5 以上卻要有這個清單（B-903）
+            doc.setdefault(ABOUT, [])
         prefs = [v for k, v in live.items() if k != PROFILE_ID]
         if prefs or doc.pop("_has_prefs", False):
             doc["preferences"] = prefs
@@ -2261,6 +2264,15 @@ def _history(vault, kind, rid):
                 rows.append((_seq(row), str(row.get("by", "")), len(rows), row))
     rows.sort(key=lambda r: r[:3])
     return [r[3] for r in rows]
+
+
+def field_writers(vault, kind, rid):
+    """這筆的每一欄最後是哪一台設（或拿掉）的：{欄: 台代號}，順序同合併（_merge）；沒有流水檔回空的（B-933）。"""
+    out = {}
+    for row in _history(vault, kind, rid):
+        for k in list(row.get("set") or {}) + list(row.get("unset") or []):
+            out[k] = row.get("by")
+    return out
 
 
 def line_effects(vault, kind, rid, seq, by):

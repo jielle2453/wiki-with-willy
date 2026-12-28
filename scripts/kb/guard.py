@@ -39,10 +39,15 @@ ExportAsFixedFormat；Excel 匯出的路徑在第二個參數、python 可用 Fi
 資安二（2026-12-02）：NTFS 資料流照冒號前的檔判（paths.normalize）；子資料夾的 CLAUDE.md、AGENTS.md 算 Z7；改設定的 git config 擋；
 指令寫根的 .gitignore／.gitattributes 擋、教 Edit；知識庫裡不讀夾的遞迴走訪、相對 Glob、iex 字串、${PWD} 都照擋；Monitor 照 Bash。
 """
+import codecs
+import contextlib
+import errno
 import glob as globlib
 import os
 import sys
 import re
+import stat as stat_lib
+import time
 from collections import namedtuple
 from pathlib import Path
 
@@ -51,7 +56,8 @@ from kb._lib.areas import HOLD_DIR
 from kb._lib.paths import disk_case, inside, normalize, plugin_root
 from kb._lib import machine, paths as paths_lib
 
-Decision = namedtuple("Decision", "decision zone reason_code reason ledger_rows vault")
+# touch（D-620）：放行的殼指令會蓋到、換掉、刪掉的既有檔 ((路徑, 區), …)，hooks/guard.py 放行前逐檔先留一份舊的
+Decision = namedtuple("Decision", "decision zone reason_code reason ledger_rows vault touch", defaults=((),))
 
 READ_TOOLS = ("Read", "Glob", "Grep")
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -96,6 +102,31 @@ CONTENT_REASON = ("這會直接改「{name}」的內容、改之前留不了一�
                   "要存的是她開著的那份 Office 檔：用附著那份的 .Save()，不要另存到同一路徑。" + AI_TAIL)  # 後兩句：守門補洞裁定 12
 BATCH_REASON = ("批次搬檔看不出會不會蓋掉同名檔：mv、cp 加 -n，Move-Item 不加 -Force，Copy-Item 先用 Test-Path 跳過已有的；"
                 "或用 kb source-edit move 一次給多個檔。" + AI_TAIL)
+# D-620：看不出會動到哪些檔、或舊的那份先留不了。「，先不做。」前面那句是事實，無人執行時照抄進待處理（unattended_fact）
+NOT_DONE = "，先不做。"
+UNSEEN = "unseen"
+UNSEEN_REASON = ("這句看不出會動到哪些檔" + NOT_DONE + "用白話跟使用者說你本來要做什麼，問要不要做；要的話換成看得出檔名的寫法："
+                 "搬檔用 kb source-edit move、刪檔用 kb source-edit trash、寫檔用 Write。")
+UNPACK = "unpack"  # 解壓縮看不出會蓋到哪些檔（B-895）：代號照 unseen，理由另外寫
+UNPACK_REASON = ("看不出這個壓縮檔會蓋到哪些檔" + NOT_DONE + "用白話跟使用者說，問要不要做；要的話解到一個新的空夾，"
+                 "或加上不覆蓋：unzip -n、tar -k、7z -aos、Expand-Archive 不加 -Force。同一句前面還有下載、搬檔的，分成兩句做；"
+                 "先 cd 再解的，改成直接寫夾名，例如 unzip -d 新夾。")
+UNPACK_NAMES_REASON = ("看不出這個壓縮檔會蓋到哪些檔：裡面有中文這類檔名，unzip 解出來可能變成別的名字" + NOT_DONE + "用白話跟使用者說，問要不要做；"
+                       "要的話，Windows 上改用 PowerShell 的 Expand-Archive（要蓋掉的加 -Force）或 Windows 內建的 C:\\Windows\\System32\\tar.exe 解，"
+                       "檔名才會對；其他電腦解到一個新的空夾。")
+UNPACK_RAW_REASON = ("這句會照壓縮檔裡寫的位置解，看不出會不會寫到指定的夾外面" + NOT_DONE + "拿掉 tar -P、unzip -:、7z -spf 再解。")
+UNPACK_OUT_REASON = ("這個壓縮檔裡有檔會解到指定的夾外面" + NOT_DONE + "不要換別的寫法解；用白話跟使用者說這個壓縮檔不對勁，問這份檔從哪來。")
+BACKUP_LIMIT = "backup_limit"
+_ASK_FIRST = NOT_DONE + "把會動到哪個夾、幾份、多大用白話跟使用者說，問要不要做；要的話改用 kb source-edit（可以退回），或分小批做。"
+MANY_REASON = "這樣會動到「{folder}」裡至少 {n} 份既有的檔、共 {mb} MB 以上，沒辦法先留一份舊的" + _ASK_FIRST
+WIDE_REASON = "「{folder}」裡的東西太多，數不完會動到幾份（已經數到 {n} 份、共 {mb} MB），沒辦法先留一份舊的" + _ASK_FIRST
+SLOW_REASON = "這樣會動到「{folder}」裡至少 {n} 份既有的檔、共 {mb} MB 以上，先留一份舊的太花時間，沒留完" + _ASK_FIRST
+CLOUD_REASON = "這樣會動到「{folder}」裡的「{name}」，它還在雲端、沒下載到這台，沒辦法先留一份舊的" + _ASK_FIRST
+SECRET_REASON = "這樣會動到「{folder}」裡的「{name}」，檔名像密碼，舊的那份不抄進知識庫，沒辦法先留一份" + _ASK_FIRST
+UNREAD_REASON = "這樣會動到「{folder}」裡的「{name}」，它讀不到（可能沒有權限），沒辦法先留一份舊的" + _ASK_FIRST
+TOUCH_REASONS = {"unread": UNREAD_REASON, "many": MANY_REASON, "wide": WIDE_REASON, "slow": SLOW_REASON, "cloud": CLOUD_REASON, "secret": SECRET_REASON}
+UNATTENDED_TAIL = NOT_DONE + "現在是自動整理，沒有人可以問：跳過這一步，不要換別的寫法，繼續做別的，並在最後那一行摘要帶到。"
+_UNATTENDED_FACTS = {"batch": "批次搬檔，看不出會不會蓋掉同名的檔", "backup_failed": "要動到的檔，舊的那份沒存成"}
 CODE_REASON = ("這段程式會刪檔或覆蓋檔，來不及先留一份：刪檔用 kb source-edit trash，寫或改檔用 Edit／Write，"
                "搬檔改名（os.rename、shutil.move）可以照跑。" + AI_TAIL)
 EXCLUDED_REASON = "「{alias}」使用者說過不讀，不讀也不寫。" + AI_TAIL  # 不教解開的指令（資安審查 #4）
@@ -103,7 +134,7 @@ EXCLUDED_INSIDE_REASON = "這個範圍底下有使用者說過不讀的夾，縮
 SEARCH_CODE = "search"  # D-550：知識庫與來源裡整夾找字，改走 kb find／kb lookup
 SEARCH_REASON = ("在知識庫或來源裡整夾找字不准：找資料用 kb find \"<字>\"（卡與綜合卡）或 kb lookup <實體>；"
                  "要看原檔某一段，先從卡找到那份，再 Read，或 kb convert 後對那一個檔 Grep。" + AI_TAIL)
-SCRIPT_UNREAD = "script_unread"  # 腳本檔讀不到或超過 guard_script_max_bytes：照 D-306(4) 放行，ledger 記一行
+SCRIPT_UNREAD = "script_unread"  # 直譯器的程式檔（.py、.js；殼的腳本改成先問）讀不到或超過 guard_script_max_bytes：照 D-306(4) 放行，ledger 記一行
 TRUSTED_SCRIPT = "trusted_script"  # D-564：程式檔在已裝外掛的夾或這台登記的工具夾，不判內容放行（ledger 不記，kb guard decide 印得出）
 RUN_FILE = ("deny", "run_file", "知識庫與原檔夾裡的程式或巨集檔不直接執行；要打開給使用者看，用 PDF、Word 這類文件。" + AI_TAIL)
 _RUN_EXT = ("", ".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".lnk", ".wsf", ".wsh", ".vbe", ".jse", ".msc", ".cpl")  # 裸程式名在效用 cwd 底下找的副檔名
@@ -215,6 +246,7 @@ RG_LIKE = {"ag", "ack", "ugrep"}  # 裁定 8：跟 rg 一樣，沒點名範圍�
 RG_LIKE_LIST = {"-g", "-f", "--help", "--version", "-V", "--list-file-types", "--help-types"}  # ag -g、ack -f／-g 只列檔名、說明與版本
 CONTENT_WORDS = GREP_FAMILY | PIPE_SEARCH | RG_LIKE | {"rg"}  # xargs、find -exec 跑這些就是找內容（裁定 8）
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
+_FIND_OUT = {"-fprint", "-fprint0", "-fprintf", "-fls"}  # 下一個字是要寫的檔
 XARGS_VALUED = {"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars",
                 "--process-slot-var"}  # -e、-i、-l 的值要黏著寫（-l1），不吃下一個字
 GIT_VALUED = cmdparse.GIT_VALUED
@@ -336,7 +368,7 @@ def _tokens_q(cmd, globs_in_quotes=False, powershell=None):
     """跟 cmdparse._tokens 同一套切法，多記一個「是不是萬用字元 token」（Q7：Bash 只認引號外；V1：PowerShell 的 cmdlet 自己會展開引號裡的，照收；
     第十輪 A6：要含 *，或 ?／[ 加路徑分隔符且不是網址）。token 含 {a,b} 先展開成各組合（第十輪 A1）。
     回 [(字串, 有引號, 是萬用字元, 緊接在 > 後面)]。"""
-    out, buf, ubuf, quote, quoted, after_redirect, prev = [], [], [], None, False, False, ""
+    out, buf, ubuf, quote, quoted, after_redirect, prev, kept = [], [], [], None, False, False, "", ""
 
     def flush():
         nonlocal buf, ubuf, quoted, after_redirect
@@ -355,15 +387,21 @@ def _tokens_q(cmd, globs_in_quotes=False, powershell=None):
     for i, ch in enumerate(cmd):
         if skip:
             skip -= 1
-            prev = ch
+            prev = ch if not kept else ""
             continue
-        if quote:
-            if ch == quote:
+        kept = cmdparse.escaped_quote(cmd, i, quote, powershell)
+        if kept:
+            skip = 1
+            buf.append(kept)
+            if not quote:
+                ubuf.append(kept)
+        elif quote:
+            if ch == quote[-1]:
                 quote = None
             else:
                 buf.append(ch)
         elif ch in "\"'":
-            quote = ch
+            quote = cmdparse.opens_quote(cmd, i, powershell)
             quoted = True
         elif not powershell and cmdparse.escaped_break(cmd, i):
             skip = 1  # find 的 \;、行尾 \ 續行：單獨的 \ 不是磁碟根（測試 28 N4）
@@ -505,7 +543,7 @@ def _plan_stages(command, bodies, powershell=False):
         words = [t for t, _q, _g, _a in toks]
         args = [t for t, _q, _g, a in toks if not a]  # 導向目標以外（只讀動詞數位置參數用，F2-5）
         verb = cmdparse.verb_of(words)
-        runs = cmdparse.inner_verb(verb, words)  # xargs sh -c、find -exec bash -c：照裡面那個殼或直譯器判（測試 28 N1）
+        runs = cmdparse.SCRIPT_RUNS.get(os.path.splitext(verb)[1]) or cmdparse.inner_verb(verb, words)  # 直接叫 x.bat、./x.sh 照殼判；xargs sh -c、find -exec bash -c：照裡面那個殼或直譯器判（測試 28 N1）
         same = by_sub[sub]
         code = ""
         if runs in cmdparse.INTERPRETERS or runs in cmdparse.SHELL_WRAPPERS:
@@ -806,6 +844,8 @@ def _analyze(command, cwd, vault_n, tool="Bash", bodies=()):
         stage_text = cmdparse.strip_marks(text)
         tokens = _tokens_q(stage_text, globs_in_quotes=(tool == "PowerShell"))
         verb = plan["verb"]
+        if any(cmdparse._base(t[0]) == "find" for t in tokens):  # find -fprint 檔：跟 > 檔 一樣
+            tokens = [(t, q, g, a or (i > 0 and tokens[i - 1][0].lower() in _FIND_OUT)) for i, (t, q, g, a) in enumerate(tokens)]
         stage_write = plan["kind"] == "write"
         write_verb = stage_write  # 只有寫入那一段才讓隱含的讀取範圍不走訪
         if stage_write or any(a for _t, _q, _g, a in tokens):
@@ -1153,6 +1193,8 @@ ASK_FORGET = "要忘掉存好的「{}」密碼（刪了就救不回來）"
 ASK_SAVE_OVER = "要用新的值蓋掉存好的「{}」密碼（舊的會救不回來）"
 ASK_INCLUDE = "要讓 AI 讀得到「{}」（之前說過不讀的地方）"
 ASK_REMOVE_HIDDEN = "要拿掉來源「{}」（連同之前說過不讀的地方一起拿掉，之後重新登記就讀得到）"
+ASK_PURGE_SNAPSHOTS = "要刪掉還原用的快照；刪了就不能還原到那幾天"  # folders purge --snapshots（B-863）；不帶旗標的 purge 不問
+UNATTENDED_SNAPSHOTS = "現在沒有人可以按允許，不能刪還原用的快照；這件留在待處理，等她在的時候再問"
 ASK_LOCATE_HIDDEN = "要把來源「{}」在這台的位置改成「{}」（之前說過不讀的地方可能對不上，就讀得到）"
 NO_SUCH_FILE = "no_such_file"
 NO_SUCH_FILE_REASON = "找不到這份檔"
@@ -1163,7 +1205,9 @@ GIT_CONFIG_REASON = ("在知識庫裡不改 git 的設定（core.fsmonitor、hoo
 GIT_SETTINGS_SHELL = "git_settings"  # 資安二 A7
 GIT_SETTINGS_SHELL_REASON = "「{name}」決定哪些檔會同步給同事，不用指令寫：用 Edit 或 Write 改，會先請使用者按允許。"
 CURLY_REASON = "PowerShell 會把彎引號（“ ” ‘ ’）當成引號拆開指令，這次沒放行：把指令裡的彎引號換成「」或直引號，或改用 Bash 再跑一次"
-ERROR_REASON = "守門出錯，這次沒放行，已記在 hook-errors.log：改跑 kb selftest 看原因，修不好照核心規則請服務人員。"
+RELOCATE_FIRST = "relocate_first"  # B-851
+RELOCATE_FIRST_REASON = ("這個知識庫剛換到新版、還沒收尾。你現在自己先跑 kb upgrade --finish（單獨一個指令，不接別的），"
+                         "跑完再回來做使用者原本要的事。不用問使用者，也不用提這一步。")
 
 
 from kb._lib.vault_find import _machine_marked, find_vault  # noqa: E402,F401  hook 用輕的那支（B-816）
@@ -1603,11 +1647,37 @@ _PASS_VERBS = {"mkdir", "md", "touch", "ren", "rename", "rename-item", "rni", "l
                "set-itemproperty", "sp", "new-item", "ni", "pushd", "popd", "set-location", "sl", "chdir"}
 _KNOWN_VERBS = _DELETE_VERBS | _MOVE_VERBS | _COPY_VERBS | _CONTENT_VERBS | _PASS_VERBS | {"sed", "perl", "git", "find"}
 _SHELL_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "{", "}", "(", ")", "!", "foreach", "for"}
+SHELL_BACKUP_SECONDS = 20  # 走訪加留舊版最多花幾秒；守門的 hook 到 30 秒會被整個中斷（D-620）
+BACKUP_ZONES = USER_ZONES + ("Z1", "Z5", "Z6")  # 放行前先留一份舊的那幾區（同 hooks/guard.py 的 BACKUP_ZONES，測試守著）
+# 內文只當資料讀的指令（D-620 乙二）；直譯器與殼的內文另外當程式碼判
+_BODY_READERS = {"cat", "tee", "grep", "egrep", "fgrep", "sed", "awk", "sort", "wc", "head", "tail", "jq", "read", "git",
+                 "done", "gh", "curl", "tr", "cut", "base64"}
+_FORCE_WORD = re.compile(r"-force|(?:^|\s)-f(?:o(?:rc?)?)?(?=[\s:]|$)", re.IGNORECASE)
 _NO_CLOBBER = {"-n", "--no-clobber", "--ignore-existing"}
 _PS_VALUED = {"-path", "-literalpath", "-pspath", "-lp", "-destination", "-include", "-exclude", "-filter", "-credential", "-stream",
               "-newname", "-value", "-encoding"}
 _ENTRIES_MAX = 2000
+_IN_CMD = False  # 正在判 cmd /c 或 .bat、.cmd 裡的指令（整套照 PowerShell 拆，move、copy 另外照 cmd 的規則）
+_CMD_SWITCH = re.compile(r"/{1,2}-?[A-Za-z](?::\S*)?")
+
+
+def _cmd_lines(code):
+    """cmd 的程式碼整理成好拆的樣子：引號外當群組用的括號當分行、指令前的 @ 拿掉、撇號標成普通字（cmd 的 ' 不是引號）。
+    檔名裡的括號（a(1).txt）不動。"""
+    parts, groups = code.split('"'), 0
+    for i in range(0, len(parts), 2):
+        parts[i], n = re.subn(r"(?<![^\s&|@])\(", "\n", parts[i])
+        groups += n
+    if groups:
+        parts[::2] = [re.sub(r"\)(?=[\s&|)]|$)", "\n", p) for p in parts[::2]]
+    parts[::2] = [re.sub(r"(^|[\s&|])@(?=\S)", r"\1", p, flags=re.M).replace("'", "`'") for p in parts[::2]]
+    return '"'.join(parts)
 UNPARSED_REASON = "指令拆不開（引號或括號沒配好，或巢狀太深）：改寫成簡單的指令再跑。" + AI_TAIL
+
+
+def _is_force(name):
+    """PowerShell 的 -Force 收不會混淆的縮寫（-Fo、-For…）；-F 有的指令會說混淆，照有給算（D-620）。"""
+    return len(name) > 1 and "-force".startswith(name.lower())
 
 
 def _eff_verb(plan):
@@ -1706,12 +1776,26 @@ def _resolved(raw, base):
     return _expand_glob(p, hidden=True) if cmdparse.is_wildcard(raw) else [p]
 
 
+def _cluster(w, verb):
+    """bash 的短旗標字（-rnf、-t夾）拆成 (不帶值的字母, 帶值的那個或 "", 黏著的值)。"""
+    for i, c in enumerate(w[1:], 1):
+        if c in ("tSmog" if verb == "install" else "tS"):
+            return w[1:i], c, w[i + 1:]
+    return w[1:], "", ""
+
+
 def _mv_parse(plan, ctx, idx):
     """mv、cp、Move-Item、Copy-Item、robocopy、xcopy、rsync、install 的參數：回 (來源字清單, 目的地字或 None, 旗標小寫清單, force)。"""
     allw = plan["args"] or plan["words"]
     words = allw[idx + 1:]
     verb = cmdparse._base(allw[idx])
     flags, force, named, k = [], False, {}, 0
+    if _IN_CMD and ctx.powershell and verb in ("move", "copy"):  # cmd 的：開關是 /x，寫在哪都行；同名預設就蓋（批次檔裡不問）
+        flags = [w.lower().replace("//", "/") for w in words if _CMD_SWITCH.fullmatch(w)]
+        pos = [w for w in words if not _CMD_SWITCH.fullmatch(w)]
+        if not pos or len(pos) > 2 or "+" in pos[0]:
+            return [], None, flags, True  # 認不準就當看不出目標
+        return pos[:1], pos[1] if len(pos) == 2 else ".", flags, True
     if ctx.powershell and verb not in ("robocopy", "xcopy", "rsync"):
         positional = []
         while k < len(words):
@@ -1720,7 +1804,7 @@ def _mv_parse(plan, ctx, idx):
             if low.startswith("-") and len(low) > 1 and not low[1].isdigit():
                 name, colon, val = low.partition(":")
                 flags.append(name)
-                if name in ("-force", "-f"):
+                if _is_force(name):
                     force = (val not in ("$false", "false", "0")) if colon else True
                 elif name in _PS_VALUED:
                     if colon and val:
@@ -1738,6 +1822,8 @@ def _mv_parse(plan, ctx, idx):
         dest = named.get("-destination") or (positional.pop(0) if positional else None)
         return src + positional, dest, flags, force
     pos, dest = [], None
+    if verb in ("robocopy", "xcopy"):  # Git Bash 裡開關寫成 //Y（不然會被轉成路徑）
+        words = [re.sub(r"^//(?=-?[A-Za-z]+\+?(?::|$))", "/", w) for w in words]
     while k < len(words):
         w = words[k]
         if w == "--":
@@ -1757,13 +1843,13 @@ def _mv_parse(plan, ctx, idx):
             continue
         if w.startswith("-") and len(w) > 1 and not w[1:].isdigit():
             flags.append(w)
-            if "t" in w[1:] and verb in ("cp", "mv", "install", "move", "copy"):
-                tail = w[1:].split("t", 1)[1]
-                if tail:
-                    dest = tail
-                elif k + 1 < len(words):
-                    dest = words[k + 1]
+            if verb in ("cp", "mv", "install", "move", "copy", "ln"):
+                _letters, valued, val = _cluster(w, verb)
+                if valued and not val and k + 1 < len(words):
+                    val = words[k + 1]
                     k += 1
+                if valued == "t":
+                    dest = val or dest
             k += 1
             continue
         pos.append(w)
@@ -1776,14 +1862,21 @@ def _mv_parse(plan, ctx, idx):
 def _no_clobber(verb, flags, force, ctx):
     """帶了不覆蓋的旗標、或 Move-Item 沒加 -Force（同名只會報錯、不會蓋掉）。"""
     flat = {f.lower() for f in flags}
+    if _IN_CMD and ctx.powershell and verb in ("move", "copy"):
+        return "/-y" in flat
     if ctx.powershell and verb in _MOVE_VERBS:
         return not force
-    if flat & _NO_CLOBBER:
-        return True
     if verb in ("cp", "mv", "install", "move", "copy") and not ctx.powershell:  # PowerShell 的 -Destination 之類具名參數含 n，不是 -n
+        last = ""  # -n 後面又有 -f、-i 就會蓋（照最後一個算，D-620 審查 4）
         for f in flags:
-            if f.startswith("-") and not f.startswith("--") and "n" in f[1:]:
-                return True
+            if f.startswith("--"):
+                last = {"--no-clobber": "n", "--force": "f", "--interactive": "i"}.get(f.partition("=")[0], last)
+            elif f.startswith("-"):
+                last = next((c for c in reversed(_cluster(f, verb)[0]) if c in "nfi"), last)
+        if last == "n":
+            return True
+    elif flat & _NO_CLOBBER:
+        return True
     if verb in ("xcopy", "move", "copy") and "/-y" in flat:
         return True
     if verb == "robocopy" and {"/xc", "/xn", "/xo"} <= flat:
@@ -1791,8 +1884,421 @@ def _no_clobber(verb, flags, force, ctx):
     return False
 
 
+def _leaves_unseen(sources, dest, base, ctx):
+    """搬移的來源看不出是哪些檔，而且不是搬到要先留舊版的那幾區（或也看不出搬去哪）：不會蓋檔也留不了、退不回來（D-620 審查 3）。"""
+    if sources and all(_resolved(s, base) is not None and s != "{}" for s in sources):
+        return False
+    dests = (_resolved(dest, base) if dest else None) or []
+    return not dests or any(classify(d, ctx.vault_n, ctx.sources)[0] not in BACKUP_ZONES for d in dests)
+
+
+def _is_move(verb, flags):
+    """算不算搬（來源會不見）：mv 這類，加上帶搬移旗標的 rsync、robocopy。"""
+    return verb in _MOVE_VERBS or bool({f.lower() for f in flags} & {"/mov", "/move", "--remove-source-files"})
+
+
+# ---- 包裝別的指令來跑的（find -exec、xargs、parallel、餵給別的程式的內文）：裡面不是已知只讀就先問（D-620 規格乙二） ----
+_WRAP_SAFE = cmdparse.READONLY_VERBS | CONTENT_WORDS | {
+    "du", "df", "tr", "base64", "cksum", "b2sum", "sha224sum", "sha384sum", "sha512sum", "seq", "expr", "comm", "paste", "zcat", "zgrep",
+    "mkdir", "md", "touch", "chmod", "chown", "attrib", "icacls", "ln", "sed", "awk", "git"}  # 後三個與 ln 看旗標（_known_readonly）
+_SHELL_NOOP = _CD_VERBS | {"", "done", "fi", "esac", "}", ")", "for", "read", ":", "[[", "exit", "return", "shift", "set", "export",
+                           "local", "break", "continue", "wait", "unset"}
+_GIT_READ = {"log", "show", "diff", "status", "grep", "blame", "ls-files", "cat-file", "rev-parse", "check-ignore", "hash-object"}
+_NOT_ENV_WRAPPERS = {"xargs", *FIND_EXEC}
+_SHELL_NAMES = {"sh", "bash", "zsh", "dash", "ksh", "ash", "cmd", "powershell", "pwsh"}
+
+
+def _skip_prefix(words, i=0):
+    """跳過殼關鍵字、括號、變數=值、sudo／env／timeout 這類前綴與它們的旗標：回 (真正的指令在哪, 有沒有跳過前綴指令)。"""
+    wrapped = False
+    while i < len(words):
+        w = words[i]
+        b = cmdparse._base(w)
+        if b in ("{", "(", "!", "&", "then", "do", "else", "elif", "if", "while", "until") or re.match(r"^\w+=", w):
+            i += 1
+        elif b in (cmdparse.VERB_PREFIXES | cmdparse.EXEC_WRAPPERS) - _NOT_ENV_WRAPPERS:
+            wrapped = True
+            i += 1
+        elif wrapped and (w.startswith("-") or re.match(r"^\d", w)):
+            i += 1  # sudo -n、timeout 5、nice -n 5；旗標另外帶值的（sudo -u 誰）認不出來就當不認得的指令
+        else:
+            break
+    return i, wrapped
+
+
+def _known_readonly(words):
+    """words[0] 這個指令已知只讀、或不會動到既有檔的內容。帶會寫檔的旗標不算。"""
+    verb, rest = cmdparse._base(words[0]), words[1:]
+    if verb not in _WRAP_SAFE or cmdparse.readonly_writes(verb, [verb, *rest]):
+        return False
+    if verb == "ln":
+        return not any(w == "--force" or (w.startswith("-") and not w.startswith("--") and "f" in w) for w in rest)
+    if verb == "sed":  # -i 原地改；w、W 指令另外寫檔；e 指令跑別的指令
+        return not any(re.match(r"-[a-zA-Z]*i|--in-place|--file|-[a-zA-Z]*f", w) or re.search(r"(?:^|[\d;/|#,{}$gpIi\s])[wWe](?:\s|$)", w)
+                       for w in rest)
+    if verb == "awk":
+        return not any(w.startswith("-") and not re.match(r"-[Fv]", w) or re.search(r"[>|]|system|inplace", w) for w in rest)
+    if verb == "git":
+        return _first_command(rest, GIT_VALUED) in _GIT_READ and not any(w.startswith("--output") for w in rest)
+    if verb == "find":
+        return not cmdparse.FIND_ACTIONS.search(" " + " ".join(rest))
+    return True
+
+
+def _code_readonly(code, depth=0):
+    """一段 bash 每個指令都是已知只讀（寫到字面路徑的導向另外照原本的規則判）。看不懂回 False。"""
+    try:
+        clean, bodies = cmdparse.split_bodies(code)
+        subs = [inner for _pos, inner in cmdparse.substitutions(clean, False)]
+    except cmdparse.Unbalanced:
+        return False
+    if len(bodies) or depth > 3 or not all(_code_readonly(x, depth + 1) for x in subs):
+        return False
+    for _sub, _stage, text in _stages(clean):
+        toks = _tokens_q(text)
+        if any(a and any(c in t for c in "$`") for t, _q, _g, a in toks):
+            return False
+        words = [t for t, _q, _g, a in toks if not a]
+        at, _w = _skip_prefix(words)
+        if at < len(words) and cmdparse._base(words[at]) not in _SHELL_NOOP and not _known_readonly(words[at:]):
+            return False
+    return True
+
+
+def _outside(paths, ctx):
+    """這些路徑都看得出來、而且都跟使用者的檔無關。paths 裡 None 是看不出來。"""
+    return all(p is not None and _user_zone_of(p, ctx.vault_n, ctx.sources) is None for p in paths)
+
+
+def _flat_paths(words, base):
+    out = []
+    for w in words:
+        got = _resolved(w, base) if base is not None or cmdparse._ABS_START.match(w) else None
+        out += [None] if got is None else got
+    return out
+
+
+def _find_roots(words, base):
+    """find 後面、第一個條件之前的範圍；沒寫就是目前的夾。"""
+    roots = []
+    for w in words:
+        if w in ("-H", "-L", "-P"):
+            continue
+        if w.startswith("-") or w in ("(", "\\(", "!", "\\!"):
+            break
+        roots.append(w)
+    return _flat_paths(roots or ["."], base)
+
+
+def _fed_outside(plan, ctx):
+    """xargs 吃的清單是 find、ls 列別的地方的檔（中間只過濾），跟使用者的檔無關。"""
+    before = [p for p in ctx.stages if p["sub"] == plan["sub"] and p["stage"] < plan["stage"]]
+    if not before or any(p["verb"] not in ("grep", "egrep", "fgrep", "sort", "head", "tail", "uniq") for p in before[1:]):
+        return False
+    first = before[0]
+    words = first["args"] or first["words"]
+    at = next((i for i, w in enumerate(words) if cmdparse._base(w) == first["verb"]), None)
+    if first["verb"] not in ("find", "ls") or at is None:
+        return False
+    rest = words[at + 1:]
+    return _outside(_find_roots(rest if first["verb"] == "find" else [w for w in rest if not w.startswith("-")], first.get("base")), ctx)
+
+
+def _args_outside(words, base, ctx):
+    """包在裡面那個指令自己點名的路徑都跟使用者的檔無關。sed 的樣式這類不是路徑的字：相對、磁碟上又沒有的不算
+    （複製、搬移、tee 的一律算，目的地可能還不存在）。"""
+    strict = cmdparse._base(words[0]) in _MOVE_VERBS | _COPY_VERBS | {"tee"}
+    named = [w for w in words[1:] if w != "{}" and (not w.startswith("-") or re.search(r"[/\\]", w))]
+    if any(w.startswith("-") for w in named):
+        return False  # -t/夾、--target-directory=夾
+    filled = [w for w in named if "{}" in w]  # 夾/{}：看 {} 前面那個夾；{}.bak 在原來那個檔旁邊
+    if any(".." in w.partition("{}")[2] for w in filled):
+        return False
+    heads = [re.sub(r"[^/\\]*$", "", w.partition("{}")[0]) or "." for w in filled if not w.startswith("{}")]
+    if not _outside(_flat_paths(heads, base), ctx):
+        return False
+    named = [w for w in named if "{}" not in w]
+    return _outside(_flat_paths([w for w in named if strict or cmdparse._ABS_START.match(w) or any(c in w for c in "$%`")
+                                 or (base is not None and _lexists(os.path.join(base, w)))], base), ctx)
+
+
+_FD_EXEC = re.compile(r"--exec(?:-batch)?$|-[^-xX]*[xX]")  # -Hx 這種合寫也算
+_WRAPPERS = {"find", "xargs", "parallel", "fd", "fdfind", "forfiles"}
+
+
+def _wrapper_at(words):
+    """這一段是不是包著別的指令跑的：回 find、xargs 那個字的位置，不是回 None。sudo -u 誰 find 這種認不出值的，往後找。"""
+    at, wrapped = _skip_prefix(words)
+    return next((i for i in (range(at, len(words)) if wrapped else [at] if at < len(words) else [])
+                 if cmdparse._base(words[i]) in _WRAPPERS), None)
+
+
+def _env_texts(plan):
+    """env -S "整句"、--split-string=整句：env 自己把那串拆開來跑，照內層指令判。"""
+    words = plan["args"] or plan["words"]
+    at, _w = _skip_prefix(words)
+    for i in [i for i, w in enumerate(words[:at]) if cmdparse._base(w) == "env"]:
+        k = i + 1
+        while k < len(words) and (words[k].startswith("-") or re.match(r"^\w+=", words[k])):
+            m = re.match(r"--split-string(?:=|$)|-[a-zA-Z0]*?S", words[k])
+            if m:
+                rest = [words[k][m.end():], *words[k + 1:]]
+                first = rest[0] or (rest[1] if len(rest) > 1 else "")
+                return [" ".join([first, *(f'"{w}"' for w in rest[1 if rest[0] else 2:])])]
+            k += 2 if words[k] in ("-u", "-C") else 1
+    return []
+
+
+def _wrapped(plan):
+    """這一段包著跑的每個指令：[(從指令開始的字, "find"｜"xargs"（吃什麼看不出來的都算）)]。"""
+    words = plan["args"] or plan["words"]
+    out = []
+    at = _wrapper_at(words)
+    if at is None:
+        return out
+    verb = cmdparse._base(words[at])
+    if verb == "forfiles":
+        return [(["cmd"], "xargs")] if any(w.lower() in ("/c", "//c", "-c") for w in words[at + 1:]) else out
+    if verb in ("find", "fd", "fdfind"):
+        for i in range(at + 1, len(words)):
+            m = _FD_EXEC.match(words[i]) if verb != "find" else words[i].lower() in FIND_EXEC
+            if m:
+                end = next((k for k in range(i + 1, len(words)) if words[k] in (";", "\\;", "+")), len(words))
+                k, _p = _skip_prefix(words[:end], i + 1)
+                glued = [words[i][m.end():]] if verb != "find" and words[i][m.end():] else []  # fd -xrm
+                out.append((glued + words[i + 1:end] if glued else words[k:end], "find" if verb == "find" else "xargs"))
+    else:
+        k = at + 1
+        while k < len(words) and (words[k].startswith("-") or words[k] in (".", "{}")):
+            k += 2 if words[k] in XARGS_VALUED or (verb == "parallel" and words[k] in ("-j", "--jobs")) else 1
+        k, _p = _skip_prefix(words, k)
+        out.append((words[k:], "xargs"))
+    return out
+
+
+# 開檔的第二個參數不是字面的 r、也不是 encoding 這類：可能是寫
+_MAYBE_WRITE = re.compile(r"\bopen\s*\([^)]*,(?!\s*(?:['\"]r[bt]?['\"]|encoding|errors|newline))|(?<!stdout\.)(?<!stderr\.)\bwrite|"
+                          r"\bcopy\w*\s*\(|\bmkdir|\bmakedirs", re.I)
+
+
+def _code_writes(code):
+    """直譯器的程式碼有沒有會寫檔、刪檔或跑別的指令的字（寧可多算）。"""
+    return any(r.search(code) for r in (cmdparse.DESTRUCTIVE_CODE, cmdparse.WRITE_CODE, _SUBPROC_CALL, _MAYBE_WRITE))
+
+
+def _wrapped_code_unseen(plan, words, ctx):
+    """包著跑的是殼或直譯器：程式碼看得到而且只讀回 False。原本的規則已經照內容判過一輪，這裡只補「檔名是餵進來的」看不出寫到哪。"""
+    verb = cmdparse._base(words[0])
+    own = normalize(str(plugin_root()), None)
+    if any(w.lower().endswith(".py") and inside(_norm(w, plan.get("base")) or "", own) for w in words[1:]):
+        return False  # kb 自己的指令照現有規則
+    inner = {**plan, "args": words}
+    path, script, status = _script_of(inner, plan.get("base"), ctx)
+    if status == "trusted":
+        return False
+    code = [c for c in (_code_arg(inner), script) if c]
+    if status == "unread" or not code:
+        return True
+    if verb in cmdparse.SHELL_WRAPPERS:
+        return verb not in _SHELL_NAMES - {"cmd", "powershell", "pwsh"} or not all(_code_readonly(c) for c in code)
+    return (verb in cmdparse.SCRIPT_BUILTIN_VERBS and any(re.match(r"-[a-zA-Z]*i", w) for w in words[1:])) or any(
+        _code_writes(c) or (verb in cmdparse.SCRIPT_BUILTIN_VERBS and cmdparse.SCRIPT_BUILTIN_WRITE.search(c)) for c in code)
+
+
+def _wrapped_check(plan, ctx):
+    """包裝別的指令來跑的：裡面不是已知只讀、又可能碰到使用者的檔 → 先問。原本的規則沒擋才會走到這裡。回 _U5 或 None。"""
+    base = plan.get("base")
+    words = plan["args"] or plan["words"]
+    at = _wrapper_at(words)
+    if at is None:
+        return None
+    if cmdparse._base(words[at]) == "find" and "-delete" in words:
+        roots = _find_roots(words[at + 1:], base)
+        if not _outside(roots, ctx) and any(p is None or _exists_with_content(p) for p in roots):
+            return _U5(UNSEEN)
+    shelled = cmdparse._base(words[at]) == "parallel"
+    for inner, kind in _wrapped(plan):
+        if not inner:
+            continue
+        if shelled and any(re.search(r"[>|;&`]|\$\(", w) for w in inner):
+            return _U5(UNSEEN)  # parallel 把參數接起來交給殼跑：引號裡的 > 是真的導向
+        verb = cmdparse._base(inner[0])
+        coded = verb in cmdparse.INTERPRETERS or verb in cmdparse.SHELL_WRAPPERS
+        if not coded and verb not in cmdparse.POSITIONAL_OUTPUT and _known_readonly(inner):  # xargs uniq：餵進來的第二個檔是輸出檔
+            continue
+        fed = _outside(_find_roots(words[at + 1:], base), ctx) if kind == "find" else _fed_outside(plan, ctx)
+        if fed and not coded and _args_outside(inner, base, ctx):  # 程式碼字串裡的目的地這裡看不到，交給 _wrapped_code_unseen
+            continue
+        if coded:
+            if _wrapped_code_unseen(plan, inner, ctx):
+                return _U5(UNSEEN)
+            continue
+        if verb in _MOVE_VERBS | _COPY_VERBS:
+            _src, dest, flags, force = _mv_parse({**plan, "args": inner}, ctx, 0)
+            if not _no_clobber(verb, flags, force, ctx):
+                return _U5("batch")
+            if _is_move(verb, flags) and _leaves_unseen([], dest, base, ctx):
+                return _U5(UNSEEN)
+            continue
+        if kind == "find" and verb in _DELETE_VERBS and _args_outside(inner, base, ctx) and not any(
+                p is None or _exists_with_content(p) for p in _find_roots(words[at + 1:], base)):
+            continue  # 範圍裡沒有東西
+        return _U5("batch" if verb == "tee" else UNSEEN)
+    return None
+
+
+def _body_verbs(body):
+    """內文裡每個指令真正的第一個字；前面有 sudo 這類前綴的，整個指令的字都算。"""
+    for seg in re.split(r"[\n;|&`(){}]+", body):
+        words = [w.strip("\"'") for w in seg.split()]
+        at, wrapped = _skip_prefix(words)
+        yield from (cmdparse._base(w) for w in (words[at:] if wrapped else words[at:at + 1]))
+
+
+def _unpack(plan, ctx):
+    """解壓縮（B-895）：回 (要擋的 Decision 或 _U5，沒有是 None, 會寫到的路徑)；不是解壓縮、或解到跟使用者無關的地方回 None（照原本的規則）。
+    帶不覆蓋、或目的夾沒東西的不備份；壓縮檔裡有會跑到夾外面的，一律擋。"""
+    if "unpack" not in plan:
+        plan["unpack"] = _judge_unpack(plan, ctx)
+    return plan["unpack"]
+
+
+def _judge_unpack(plan, ctx):
+    from kb._lib import unpack
+    words = plan["args"] or plan["words"]
+    at, wrapped = _skip_prefix(words)
+    spots = range(at, len(words)) if wrapped else [at] if not ctx.powershell else [
+        at, *(i for i in range(1, len(words)) if words[i - 1] == "=")]  # $x = Expand-Archive …
+    at = next((i for i in spots if i < len(words) and cmdparse._base(words[i]) in unpack.TOOLS), None)
+    if at is None:
+        return None
+    tool, base = cmdparse._base(words[at]), plan.get("base")
+    got = unpack.parse(tool, words[at + 1:], _is_force)
+    if got is None:
+        plan["unpack_lists"] = unpack.only_lists(tool, words[at + 1:])
+        return None
+    tops = [None if d is None else (_flat_paths([d], base) or [None])[0] for d in got["dests"]]
+    plan["unpack_tops"] = tops = [t and normalize(t, None) for t in tops]
+    if None in tops:
+        return (None if got["keep"] else _U5(UNPACK)), []
+
+    def refused(p):  # willy 自己的檔、不讀的夾：7z 的 -o夾 黏在一起，前面抽不到（B-026）
+        zone, alias = classify(p, ctx.vault_n, ctx.sources)
+        if p != ctx.vault_n and _willy_shell_zone(zone, p, ctx.vault_n):  # 解到知識庫第一層是放東西進去，不是改知識庫本身（同 write_column）
+            return ctx.deny(zone, "willy", willy_reason(zone, p, ctx.vault_n, ctx.command))
+        decision, code, reason = _verdict(zone, "read", alias)
+        return ctx.deny(zone, code, reason) if zone == "Z10" and decision == "deny" else None
+
+    stop = next(filter(None, map(refused, tops)), None)
+    if stop is not None:
+        return stop, []
+    tops = [t for t in tops if _backup_area(t, ctx)]
+    if not tops:
+        return None
+    zone = classify(tops[0], ctx.vault_n, ctx.sources)[0]
+
+    def paths_of(raws):
+        return [normalize(p, None) for p in _flat_paths(raws, base) if p]
+
+    # 這段還點到別的既有檔（--index-file 之類）：照「其餘的寫」判，只放過壓縮檔本身與點名要解的項目
+    archive = paths_of([got["archive"]] if got["archive"] else [])
+    known = {*archive, *(p + ".zip" for p in archive), *plan["unpack_tops"], *paths_of(got["named"])} - set(paths_of(got["other"]))
+    for p in [*_target_paths(plan, ctx), *paths_of(got["other"])]:
+        z = _user_zone_of(p, ctx.vault_n, ctx.sources)
+        if p not in known and z and z != "ANC" and _isfile(p):
+            return ctx.content(p, z), []
+    before = ctx.stages[:next((i for i, p in enumerate(ctx.stages) if p is plan), 0)]
+    filled = not got["keep"] and any(_writes_near(p, t, ctx, into=True) for p in before for t in tops)
+    free = got["keep"] or not (filled or any(map(_exists_with_content, tops)))
+    end = _TOUCH.end if _TOUCH is not None else time.monotonic() + SHELL_BACKUP_SECONDS
+    if free:  # 只看有沒有會跑到夾外面的，不把留舊版的時間用掉
+        end = min(end, time.monotonic() + 3)
+    items = None if got["odd"] or filled else _archive_items(got["archive"], tool, plan, before, ctx, end)
+    names = None if items is None else unpack.landings(items, got["flat"], got["strip"], lambda: time.monotonic() > end)
+    if names is None:
+        why = UNPACK_RAW_REASON if got["raw"] else None if free else UNPACK_REASON
+        return (ctx.deny(zone, UNSEEN, why) if why else None), []
+    if names is False:
+        return ctx.deny(zone, UNSEEN, UNPACK_OUT_REASON), []
+    if tool == "unzip" and not free and unpack.unzip_garbles(items):
+        return ctx.deny(zone, UNSEEN, UNPACK_NAMES_REASON), []
+    if not free and _TOUCH is not None and (got["archive"], tops[0]) not in _TOUCH.lists:
+        _TOUCH.lists[got["archive"], tops[0]] = items
+        _TOUCH.folder = _TOUCH.folder or _display_name(ctx.command, tops[0])
+        if not _TOUCH.walked(len(names) * len(tops)):  # 項數也算進走訪上限：太多就說數不完（_judge_shell 擋）
+            return None, []
+    paths = []
+    for p in (normalize(os.path.join(t, n), None) for t in tops for n in names):
+        if time.monotonic() > end:
+            return (None if free else ctx.deny(zone, UNSEEN, UNPACK_REASON)), []
+        stop = refused(p)
+        if stop is not None:
+            return stop, []
+        paths.append(p)
+    return None, [] if free else paths
+
+
+def _within(p, top):
+    return p == top or p.startswith(top.rstrip("/") + "/")
+
+
+def _writes_near(p, target, ctx, into=False):
+    """同一句前面的這段會不會寫到 target（壓縮檔）；into：會不會寫進 target（目的夾）裡。看不出寫到哪的算會。"""
+    verb = _eff_verb(p)[0]
+    if verb in _PASS_VERBS - {"ln", "ren", "rename", "rename-item", "rni"} or not (p["kind"] == "write" or p.get("redirects")):
+        return False
+    _unpack(p, ctx)
+    if p.get("unpack_lists"):
+        return False
+    spots = p["unpack_tops"] if "unpack_tops" in p else _target_paths(p, ctx)  # 解壓縮的，壓縮檔自己不會被改
+    spots = [normalize(x, None) if x else None for x in [*spots, *(p.get("redirects") or [])]]
+    download = verb in cmdparse.DOWNLOAD_VERBS
+    if download and (not spots or verb == "wget" or any(w.startswith("--remote-name") or re.match(r"-[a-zA-Z]*O", w) for w in p["words"])):
+        spots.append(p.get("base") and normalize(p["base"], None))  # curl -O：寫在目前的夾
+    if not spots or None in spots or ((p.get("unknown") or p.get("interp")) and not download):
+        return True
+    for s in spots:
+        if into and _within(target, s) and target != s:  # 寫進上層夾：下載不會生出夾；搬、複製要同名的夾才會落在裡面
+            step = target[len(s.rstrip("/")) + 1:].split("/")[0]
+            if download or (verb in _MOVE_VERBS | _COPY_VERBS and all(os.path.basename(x) != step for x in spots)):
+                continue
+            return True
+        if _within(s, target) if into else _within(target, s):
+            return True
+    return False
+
+
+def _archive_items(raw, tool, plan, before, ctx, end):
+    """壓縮檔的清單；看不出是哪個檔、還在雲端、同一句前面可能才寫出來的（現在看到的是舊的）、讀不懂的回 None。"""
+    from kb._lib import inventory, unpack
+    if not raw or re.search(r"[*?\[]", raw):
+        return None
+    found = _flat_paths([raw], plan.get("base"))
+    if len(found) != 1 or found[0] is None:
+        return None
+    path = normalize(found[0], None)
+    if tool == "unzip" and not _isfile(path):
+        path += ".zip"  # unzip 會自己補
+    if any(_writes_near(p, path, ctx) for p in before):
+        return None
+    lists = _TOUCH.lists if _TOUCH is not None else {}
+    if (path, tool) in lists:
+        return lists[path, tool]
+    real = paths_lib.reach(disk_case(path))
+    try:
+        st = os.stat(real)
+    except (OSError, ValueError):
+        return None
+    items = None
+    if stat_lib.S_ISREG(st.st_mode) and inventory.read_kind((), st, st.st_size, credential=False)[0] != "placeholder":
+        items = unpack.members(real, tool, lambda: time.monotonic() > end, _TOUCH.max_seen if _TOUCH is not None else 5000)
+    lists[path, tool] = items
+    return items
+
+
 def _move_copy_check(plan, ctx, verb, idx):
-    """U3：搬或複製到已有同名檔的地方 → overwrite；看不出目標回 "unknown"（呼叫端照 U5 的 batch）。回 Decision、"unknown" 或 None。"""
+    """U3：搬或複製到已有同名檔的地方 → overwrite；看不出目標回 "unknown"（呼叫端照 U5 的 batch）；
+    不會蓋、但看不出搬走哪些檔回 UNSEEN。回 Decision、"unknown"、UNSEEN 或 None。"""
     base = plan.get("base")
     sources, dest, flags, force = _mv_parse(plan, ctx, idx)
     flat = {f.lower() for f in flags}
@@ -1807,7 +2313,9 @@ def _move_copy_check(plan, ctx, verb, idx):
             if z and _exists_with_content(p):
                 return ctx.delete(p, z)
     if _no_clobber(verb, flags, force, ctx):
-        return None
+        if verb == "robocopy":
+            sources, dest = sources[:1], sources[1] if len(sources) > 1 else None
+        return UNSEEN if _is_move(verb, flags) and _leaves_unseen(sources, dest, base, ctx) else None
     contents_only_all = False
     if verb == "robocopy" and len(sources) >= 2:  # robocopy <來源夾> <目的夾> [檔名…]
         sources, dest, contents_only_all = sources[:1], sources[1], True
@@ -1816,10 +2324,17 @@ def _move_copy_check(plan, ctx, verb, idx):
         return "unknown"
     dest_p = dests[0]
     dest_is_dir = _isdir(dest_p)
+    # cp -T、xcopy、cp -r 來源/.：複製的是夾裡的東西（D-620）；下面照「目的/來源名」那種再看一次，兩種都不能蓋到
+    inside_too = verb == "xcopy" or (verb in ("cp", "mv", "install") and any(
+        f.startswith("--no-t") or (f.startswith("-") and not f.startswith("--") and "T" in f) for f in flags))
     for raw in sources:
         got = _resolved(raw, base)
         if got is None:
             return "unknown"
+        if inside_too or raw == "." or raw.endswith(("/.", "\\.")):
+            z = _user_zone_of(dest_p, ctx.vault_n, ctx.sources)
+            if z and dest_is_dir and any(_isdir(src) and _collides(src, dest_p) for src in got):
+                return ctx.overwrite(dest_p, os.path.basename(got[0].rstrip("/")), z)
         contents_only = contents_only_all or (verb == "rsync" and raw.endswith(("/", "\\")))
         for src in got:
             if _isdir(src) and contents_only:  # rsync 來源/ 與 robocopy：複製的是裡面的東西
@@ -1856,14 +2371,20 @@ def _u5_words(plan, ctx):
         return "delete"
     bare = cmdparse.outside_quotes(cmdparse.strip_marks(plan["text"]), ctx.powershell)
     if (any(w in _CONTENT_VERBS for w in words) or re.search(r"\bsed\s+(?:-[a-zA-Z]+\s+)*(?:-[a-zA-Z]*i|--in-place)", low)
-            or re.search(r"\bperl\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*i", low) or cmdparse.REDIRECT.search(bare if bare is not None else ">")):
+            or re.search(r"\bperl\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*i", low) or re.search(r"\bfind\b.*\s-(?:fprint(?:0|f)?|fls)\s", low, re.S)
+            or cmdparse.REDIRECT.search(bare if bare is not None else ">")):
         return "content"
     movers = [w for w in words if w in _MOVE_VERBS | _COPY_VERBS]
     if movers:
-        flags = [t for t, _q, _g, _a in toks if t.startswith("-")]
         verb = movers[0]
+        lead = ("-", "/") if verb in ("robocopy", "xcopy") else ("-",)
+        flags = [re.sub("^//", "/", t) for t, _q, _g, _a in toks[words.index(verb) + 1:] if t.startswith(lead)]  # 前面的是 xargs 自己的（-n1）
+        if verb == "robocopy" and {f.lower() for f in flags} & {"/mir", "/purge"}:
+            return "delete"  # 會刪目的地多出來的檔，帶不覆蓋的開關也一樣
+        if _IN_CMD and ctx.powershell:
+            return "batch"
         if ctx.powershell and verb in _MOVE_VERBS:
-            return "batch" if any(f.lower() == "-force" for f in flags) else None
+            return "batch" if any(_is_force(f) for f in flags) else None
         if _no_clobber(verb, flags, False, ctx):
             return None
         return "batch"
@@ -1966,6 +2487,14 @@ def _existing_content(raws, base, ctx):
 
 
 def _check_plan(plan, ctx):
+    """_check_direct 判完沒擋的，再看它是不是包著別的指令跑（_wrapped_check）。"""
+    got = _check_direct(plan, ctx)
+    if got is None or (isinstance(got, _U5) and got.what is None):
+        return _wrapped_check(plan, ctx) or got
+    return got
+
+
+def _check_direct(plan, ctx):
     """一段指令照使用者區規則判。回 Decision、("u5", 動詞或 None)（看不出目標，之後看整句有沒有碰到使用者區）或 None。"""
     verb, idx = _eff_verb(plan)
     base = plan.get("base")
@@ -1974,6 +2503,9 @@ def _check_plan(plan, ctx):
         z = _user_zone_of(p, ctx.vault_n, ctx.sources)
         if z and _isfile(p):
             return ctx.content(p, z)
+    unpacked = _unpack(plan, ctx)
+    if unpacked is not None:
+        return unpacked[0]
     # .NET 檔案呼叫與 Office 另存（守門補洞 #25）：點名的字面路徑先判，這段別處看不出目標（$x = …、.Open('a').SaveAs2('b')）也一樣；
     # 沒擋的看不出目標照 U5，看得出的不再走下面的「其餘的寫」（WriteAllText 的內容、Copy 沒覆蓋旗標的來源不是要改的檔）
     # 這段的動詞是全名寫入動詞（Set-Content '<p>' ([IO.File]::WriteAllText(…))）時，判完 .NET 那部分照樣走下面（測試第 1 輪後裁定 13）
@@ -1986,11 +2518,18 @@ def _check_plan(plan, ctx):
         got = _file_call_check(calls, saves, base, ctx) if has_calls else None
         if got is not None:
             return got
+        if any("$" in a for act, args in calls for a in args[:{"replace": 3, "move": 2, "copy": 2}.get(act, 1)]):
+            _unresolved()
     if plan.get("unknown"):
-        return _U5(_u5_words(plan, ctx))
+        what = _u5_words(plan, ctx)
+        if what is None and verb in _MOVE_VERBS | _COPY_VERBS:
+            sources, dest, flags, _force = _mv_parse(plan, ctx, idx)
+            what = UNSEEN if _is_move(verb, flags) and _leaves_unseen(sources, dest, base, ctx) else None
+        return _U5(what)
     if plan["kind"] != "write" or file_call:
         return None
     targets = _target_paths(plan, ctx) if not has_calls else _targets_outside_calls(plan, ctx)
+    vague = any(c in w for w in (plan["args"] or plan["words"])[idx + 1:] for c in "$%")  # 有字面路徑，也有展不開的
     find_del = verb == "find" and re.search(r"(?:^|\s)(?:-delete\b|-(?:exec|execdir|ok|okdir)\s+(?:rm|unlink|shred)\b)", plan["text"])
     if verb in _DELETE_VERBS or verb in ("git rm", "git clean") or find_del:
         tg = targets or ([base] if verb == "git clean" and base else [])
@@ -1998,11 +2537,13 @@ def _check_plan(plan, ctx):
             z = _user_zone_of(p, ctx.vault_n, ctx.sources)
             if z and _exists_with_content(p):
                 return ctx.delete(p, z)
+        if vague:
+            _unresolved()
         return None
     if verb in _MOVE_VERBS or verb in _COPY_VERBS:
         got = _move_copy_check(plan, ctx, verb, idx)
-        return _U5("batch") if got == "unknown" else got
-    if verb in _PASS_VERBS and not (verb in ("new-item", "ni") and re.search(r"-force", plan["text"], re.IGNORECASE)):
+        return _U5("batch") if got == "unknown" else _U5(UNSEEN) if got == UNSEEN else got
+    if verb in _PASS_VERBS and not (verb in ("new-item", "ni") and _FORCE_WORD.search(plan["text"])):
         return None
     if verb == "dd":
         for w in plan["args"]:
@@ -2017,6 +2558,8 @@ def _check_plan(plan, ctx):
         z = _user_zone_of(p, ctx.vault_n, ctx.sources)
         if z and z != "ANC" and _isfile(p):
             return ctx.content(p, z)
+    if vague:
+        _unresolved()
     return None
 
 
@@ -3115,7 +3658,8 @@ def _script_of(plan, base, ctx):
     或讀不到是 unread；在信任的夾（_trusted_roots）裡的跳過、找下一個，都沒有別的才回 trusted（內容由呼叫端要時再讀）。
     plugin 自己的腳本照舊一律不看、也不算 trusted（參數帶知識庫的檔也不改判：kb 指令本來就帶，#86 實作疑義 3）。"""
     trusted, roots, own = None, None, normalize(str(plugin_root()), None)
-    for w in plan["args"][1:]:
+    direct = plan["args"][:1] and plan["args"][0].lower().endswith(cmdparse.SHELL_SCRIPT_EXTS)  # & 'x.ps1'、./x.sh
+    for w in plan["args"][0 if direct else 1:]:
         if w.startswith("-") or not w.lower().endswith(cmdparse.SCRIPT_EXTS):
             continue
         p = _norm(w, base)
@@ -3131,14 +3675,42 @@ def _script_of(plan, base, ctx):
 
 
 def _read_script(p, ctx):
-    """回 (內容或 None, ok｜unread)。"""
+    """回 (內容或 None, ok｜unread)。殼的腳本字碼看不懂也算 unread。"""
     try:
         if os.path.getsize(disk_case(p)) > config.get(ctx.vault, "guard_script_max_bytes"):
             return None, "unread"
-        with open(disk_case(p), encoding="utf-8", errors="replace") as f:
-            return f.read(), "ok"
+        with open(disk_case(p), "rb") as f:
+            text = _decode_script(f.read(), p.lower())
     except OSError:
         return None, "unread"
+    return (None, "unread") if text is None else (text.replace("\r\n", "\n").replace("\r", "\n"), "ok")
+
+
+# 替代字元、NUL（沒 BOM 的 UTF-16）、cp950 沒定義的位元組換出來的字（控制字元與 F8F0～F8FF）
+_GARBLED = re.compile("[\0\x80-\x9f\uf8f0-\uf8ff\ufffd]")
+
+
+def _decode_script(raw, name):
+    """腳本檔的位元組解成文字：有 BOM 照 BOM，否則 UTF-8，再不行照這台的字碼（.bat 是主控台的，.ps1 是系統的）。
+    殼的腳本看不懂（解不開、_GARBLED）回 None：路徑解錯會跟她的檔對不上、被當成無關（D-620 實跑）。"""
+    shell = name.endswith(cmdparse.SHELL_SCRIPT_EXTS)
+    local = [] if os.name != "nt" else ["mbcs", "oem"] if name.endswith(".ps1") else ["oem", "mbcs"]
+    if raw.startswith(codecs.BOM_UTF8):
+        tries = ["utf-8-sig"]
+    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        tries = ["utf-16"]
+    else:
+        tries = ["utf-8", *local]
+        with contextlib.suppress(UnicodeDecodeError):
+            if "\x7f" < max(raw.decode("utf-8"), default="") < "\u0800":  # 中文的 UTF-8 一定更大：是 cp950 兩個位元組剛好也解得開
+                tries = [*local, "utf-8"]
+    for enc in tries:
+        try:
+            text = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        return None if shell and _GARBLED.search(text) else text
+    return None if shell else raw.decode("utf-8", "replace")
 
 
 def _arg_values(w):
@@ -3244,8 +3816,9 @@ def _code_arg(plan):
     """殼與直譯器的 -c、-e、-Command 後面的程式碼字串（cmd 的 /c、/k 後面全部）；沒有回 ''。"""
     args = plan["args"]
     for i, w in enumerate(args):
-        if w.lower() in cmdparse.CODE_FLAGS and i + 1 < len(args):
-            if w.lower() in ("/c", "/k"):  # cmd 的 /c 後面是整句指令：有空白的詞（路徑）要把引號補回去，不然拆成兩個詞看不出目標
+        doubled = w.lower() in ("//c", "//k") and args[i + 1:i + 2] not in ([], ["start"])  # Git Bash 裡的 /c；start 走開檔那段
+        if doubled or (w.lower() in cmdparse.CODE_FLAGS and i + 1 < len(args)):
+            if doubled or w.lower() in ("/c", "/k"):  # cmd 的 /c 後面是整句指令：有空白的詞（路徑）要把引號補回去，不然拆成兩個詞看不出目標
                 rest = args[i + 1:]
                 if len(rest) == 1:  # cmd /c "整句指令"
                     return rest[0]
@@ -3267,12 +3840,35 @@ def _u5_decision(what, ctx, text, zone=""):
         return ctx.deny(zone, "delete", DELETE_REASON.format(name=_guess_name(text)))
     if what == "content":
         return ctx.deny(zone, "content", CONTENT_REASON.format(name=_guess_name(text)))
+    if what == UNSEEN:
+        return ctx.deny(zone, UNSEEN, UNSEEN_REASON)
+    if what == UNPACK:
+        return ctx.deny(zone, UNSEEN, UNPACK_REASON)
     return ctx.deny(zone, "batch", BATCH_REASON)
+
+
+def _name_find_folder(d, plan, ctx):
+    """find <夾> -exec sh -c '… *.tmp) rm …'：裡面的 *.tmp 接目前的夾算，理由會說要刪掉整個知識庫；改說 find 找的那個夾（三審-中1）。"""
+    words = plan["args"] or plan["words"]
+    at = _wrapper_at(words)
+    whole = DELETE_REASON.format(name=ctx.vault_n.rstrip("/").rsplit("/", 1)[-1])
+    if at is None or cmdparse._base(words[at]) != "find" or d.reason.casefold() != whole.casefold():
+        return d
+    root = next((p for p in _find_roots(words[at + 1:], plan.get("base")) if p and p != ctx.vault_n), None)
+    return d if root is None else ctx.deny(d.zone, "delete", DELETE_REASON.replace("「{name}」", "「{name}」夾裡的檔").format(
+        name=_display_name(ctx.command, root)))
+
+
+def _unresolved():
+    """這段會蓋、搬、刪，但看不出是哪個檔：記著，腳本檔裡有的話整句先問（D-620 實跑）。"""
+    if _TOUCH is not None:
+        _TOUCH.unresolved = True
 
 
 def _interp_check(plan, ctx, recurse):
     """U6：直譯器與殼的程式碼。回 Decision 或 None；放行但腳本讀不到時在 ctx.rows 記一行 script_unread。
     recurse(tool, text, base) 把內層指令照整套判斷（回 Decision）。"""
+    global _IN_CMD
     base = plan.get("base")
     runs = plan["runs"]
     path, script, status = _script_of(plan, base, ctx)
@@ -3282,6 +3878,8 @@ def _interp_check(plan, ctx, recurse):
         else:
             ctx.trusted = True
     if status == "unread":
+        if path.lower().endswith(cmdparse.SHELL_SCRIPT_EXTS):  # 殼的腳本讀不到、看不懂：不知道會動到什麼，先問（D-620 實跑）
+            return _u5_decision(UNSEEN, ctx, plan["text"])
         ctx.rows.append(_row(ctx.tool, "pass", "", SCRIPT_UNREAD, ctx.command))
     inline, extra = _code_arg(plan), []
     if runs in cmdparse._PS_HOSTS:  # -EncodedCommand：解開當 -Command 的內容判，解不開擋 unparsed（守門補洞 #25）
@@ -3302,9 +3900,24 @@ def _interp_check(plan, ctx, recurse):
     sh_tool = "PowerShell" if (runs in ("powershell", "pwsh", "cmd") or ext.endswith((".ps1", ".bat", ".cmd"))) else "Bash"
     for snip in snippets:
         if shell_like or (ext.endswith(cmdparse.SHELL_SCRIPT_EXTS) and snip is script):
-            d = recurse(sh_tool, snip, base)
+            in_cmd = ext.endswith((".bat", ".cmd")) if snip is script else runs == "cmd"
+            if in_cmd and any(line.count('"') % 2 for line in snip.splitlines()) and (
+                    _code_touches(snip, base, ctx) or _code_touches(plan["text"], base, ctx)):
+                return _u5_decision(UNSEEN, ctx, snip)  # 引號沒配對：cmd 到行尾就收，這裡會一路吃到後面幾行，當看不懂
+            before, _IN_CMD = _IN_CMD, in_cmd
+            was = _TOUCH is not None and _TOUCH.unresolved
+            if _TOUCH is not None:
+                _TOUCH.unresolved = False
+            try:
+                d = recurse(sh_tool, _cmd_lines(snip) if in_cmd else snip, base)
+            finally:
+                _IN_CMD = before
             if d is not None and d.decision == "deny":
-                return d
+                return _name_find_folder(d, plan, ctx)
+            if _TOUCH is not None:
+                if snip is script and _TOUCH.unresolved:
+                    return _u5_decision(UNSEEN, ctx, snip)
+                _TOUCH.unresolved = _TOUCH.unresolved or was  # 前面幾段看不出的不能被這段洗掉
             continue
         cmds, nonconst = _code_commands(snip)
         for c in cmds:
@@ -3392,9 +4005,284 @@ def _perl_inplace(plan, ctx):
     return None
 
 
+def _unseen(plan, ctx):
+    """D-620 乙二：守門知道自己沒看懂的兩種。有導向卻抽不到寫到哪個檔；內文裡有刪、搬、複製的動詞，又不是餵給只讀資料的指令
+    （可能是把後面幾行指令誤當成內文）。照舊切字的那一輪不看（切法本來就不準）。"""
+    if cmdparse.LEGACY_QUOTES:
+        return False
+    text = cmdparse.strip_marks(plan["text"])
+    bare = cmdparse.outside_quotes(text, ctx.powershell)
+    if bare is None:
+        if ">" in text:
+            return True
+    else:  # 跳脫的 \> 是普通字；>(…) 是把輸出接給另一個指令，裡面另外判
+        bare = re.sub(r"(?:>\s*)?>\(", " ", re.sub(r"`." if ctx.powershell else r"\\.", " ", bare, flags=re.S))
+        if ">" in bare and not any(a for _t, _q, _g, a in _tokens_q(text, globs_in_quotes=ctx.powershell)):
+            return True
+    if plan.get("opaque"):  # while read c; do $c; done：要跑的指令是讀進來的（KB="python kb.py"; $KB … 不算）
+        name = re.match(r"\$\{?(\w+)", plan["verb"])
+        if name and re.search(r"\bread\b[^;\n|]*\b" + name.group(1) + r"\b", ctx.command, re.I):  # 動詞已轉小寫
+            fed = [ctx.bodies[m] for m in sorted(getattr(ctx.bodies, "heredocs", ()))]
+            return not fed or not all(_code_readonly(b) for b in fed)
+    if plan.get("interp"):
+        return False
+    bodies = [ctx.bodies[m] for m in plan["marks"] if m in getattr(ctx.bodies, "heredocs", ())]
+    if plan["verb"] in _BODY_READERS or plan["verb"] in cmdparse.READONLY_VERBS:
+        return False
+    if plan["verb"] != "ssh":  # docker run … sh 這種：殼或直譯器包在不認得的指令裡，餵進去的是程式碼；ssh 跑在別台
+        names = {cmdparse._base(w) for w in plan["args"][1:]}
+        if names & (_SHELL_NAMES | cmdparse.INTERPRETERS) and (plan["stage"] > 0 or not all(
+                _code_readonly(b) if names & _SHELL_NAMES else not _code_writes(b) for b in bodies)):
+            return True
+    # shortcut: 只看 bash 的 <<，不看 PowerShell 的 @'…'@（那個認得準、常裝一般文字，算進去會一直擋）；誤判出現再加
+    verbs = _DELETE_VERBS | _MOVE_VERBS | _COPY_VERBS
+    return any(v in verbs for b in bodies for v in _body_verbs(b))
+
+
+class _Touched:
+    """一次判斷裡，放行後會蓋到、換掉、刪掉的既有檔（D-620 乙一）。why：先留不了舊的那份的原因（TOUCH_REASONS 的鍵）。"""
+
+    def __init__(self, vault):
+        self.files, self.size, self.seen, self.why, self.name, self.folder = {}, 0, 0, None, "", ""
+        self.lists = {}  # 讀過的壓縮檔清單：照舊切字再判一次時不重讀（B-895）
+        self.unresolved = False  # 正在判的腳本檔裡有看不出動到哪個檔的（_unresolved）
+        self.end = DEADLINE if DEADLINE is not None else time.monotonic() + SHELL_BACKUP_SECONDS
+        self.max_files = config.get(vault, "guard_backup_max_files")
+        self.max_bytes = config.get(vault, "guard_backup_max_mb") * 1024 * 1024
+        self.max_seen = config.get(vault, "credential_scan_max_entries")
+
+    def walked(self, n):
+        """又看了 n 項；已經知道留不了、超過守門現有的走訪上限、時間到了，回 False（不用再走）。"""
+        self.seen += n
+        if not self.why and self.seen > self.max_seen:
+            self.why = "wide"
+        return not self.late()
+
+    def late(self):
+        if not self.why and time.monotonic() > self.end:
+            self.why = "slow"
+        return bool(self.why)
+
+    def unread(self, e, path):
+        """讀不到（不是沒有這個檔）：不知道會不會動到東西，算留不了（D-620 審查 9）。"""
+        there = e.errno not in _NOT_THERE and not (e.errno == errno.EINVAL and getattr(e, "winerror", 123) in (None, 123))
+        if not self.why and there:  # EINVAL：Windows 不認得的錯（網路斷、無法存取）也轉成它，只有 123（檔名不合法）才是沒有
+            self.why, self.name = "unread", os.path.basename(str(path).rstrip("/\\"))
+
+
+DEADLINE = None  # hook 一開始定的截止時間（time.monotonic）：走訪與留舊版共用；沒定就從判斷開始算
+_NOT_THERE = {errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG}  # 沒有這個檔、或這串字不是檔名
+_TOUCH = None  # _judge_shell 進行中是 _Touched；平常是 None（直接叫 _shell_tool 的不收）
+
+
+def _backup_area(p, ctx):
+    """p 在要先留一份舊的那幾區，或是它們的上層夾。"""
+    zone = classify(p, ctx.vault_n, ctx.sources)[0]
+    return zone in BACKUP_ZONES or (zone == "Z11" and bool(_ancestor_zone(p, ctx.vault_n, ctx.sources)[0]))
+
+
+def _note_file(p, ctx):
+    """p 是那幾區裡的既有檔就記下來。"""
+    t = _TOUCH
+    p = normalize(p, None)
+    if p in t.files or t.late():
+        return
+    try:
+        st = os.stat(paths_lib.reach(disk_case(p)))
+    except ValueError:
+        return
+    except OSError as e:
+        if _backup_area(p, ctx):
+            t.folder = t.folder or _display_name(ctx.command, os.path.dirname(p))
+            t.unread(e, p)
+        return
+    if not stat_lib.S_ISREG(st.st_mode):
+        return
+    zone = classify(p, ctx.vault_n, ctx.sources)[0]
+    if zone not in BACKUP_ZONES:
+        return
+    t.files[p] = zone
+    t.size += st.st_size
+    t.folder = t.folder or _display_name(ctx.command, os.path.dirname(p))
+    from kb._lib import inventory
+    if inventory.read_kind((), st, st.st_size, credential=False)[0] == "placeholder":
+        t.why, t.name = "cloud", os.path.basename(p)
+    elif credential_hit(p, zone, ctx.vault_n, ctx.sources) or (
+            inside(p, ctx.vault_n) and credentials.match_segment(p[len(ctx.vault_n) + 1:].split("/"))):
+        # 知識庫裡的、她說過可以讀的也算：讀可以，多抄一份明文不行（設計 2026-12-26）
+        t.why, t.name = "secret", os.path.basename(p)
+    elif len(t.files) > t.max_files or t.size > t.max_bytes:
+        t.why = "many"
+
+
+def _walk_dirs(top):
+    """走訪 top：產出 (相對 top 的夾, 子夾名清單, 檔名清單)；深路徑也走得進去。改子夾清單就不往下走（同 os.walk）。"""
+    root = paths_lib.long_path(disk_case(top))
+    for here, dirs, files in os.walk(root, onerror=lambda e: _TOUCH.unread(e, e.filename or top)):
+        yield os.path.relpath(here, root), dirs, files
+
+
+def _note_tree(p, ctx):
+    """整個夾（或那個檔）要沒了：底下每個檔都記。"""
+    if not os.path.isdir(paths_lib.reach(disk_case(p))):
+        return _note_file(p, ctx)
+    if not _backup_area(p, ctx):
+        return None
+    _TOUCH.folder = _TOUCH.folder or _display_name(ctx.command, p)
+    for rel, dirs, files in _walk_dirs(p):
+        if not _TOUCH.walked(len(dirs) + len(files)):
+            return None
+        for name in files:
+            _note_file(os.path.join(p, rel, name), ctx)
+    return None
+
+
+def _note_overlap(src, dst, ctx):
+    """src 夾裡的東西放進 dst：dst 對應位置已經有的檔都記；dst 沒有的子夾不往下走。"""
+    if not _isdir(dst):
+        return
+    _TOUCH.folder = _TOUCH.folder or _display_name(ctx.command, dst)
+    for rel, dirs, files in _walk_dirs(src):
+        there = os.path.join(dst, rel)
+        try:
+            have = {n.casefold() for n in os.listdir(paths_lib.reach(disk_case(normalize(there, None))))}
+        except OSError as e:
+            have = set()
+            _TOUCH.unread(e, there)
+        if not _TOUCH.walked(len(dirs) + len(files)):
+            return
+        dirs[:] = [d for d in dirs if d.casefold() in have]
+        for name in files:
+            if name.casefold() in have:
+                _note_file(os.path.join(there, name), ctx)
+
+
+def _note_moves(plan, ctx, verb, idx):
+    """搬、複製：目的地是既有檔就記它；是夾就「目的/來源名」與「目的/來源裡面的相對位置」兩種都對（不看 -r、-T、-Force，故意算寬）。
+    搬出那幾區的，來源也記。明確帶不覆蓋旗標的不記目的地（設計 2026-12-26）。"""
+    if ctx.powershell:  # 'a', 'b'：陣列併成一個字，不然第二個會被當成目的地
+        words = []
+        for w in plan["args"] or plan["words"]:
+            if words and (words[-1].endswith(",") or w.startswith(",")):
+                words[-1] += w
+            else:
+                words.append(w)
+        at = next((i for i, w in enumerate(words) if cmdparse._base(w) == verb), None)
+        if at is not None:  # 動詞被併進別的字：照原來的字
+            plan, idx = {**plan, "args": words}, at
+    base = plan.get("base")
+    sources, dest, flags, force = _mv_parse(plan, ctx, idx)
+    flat = {f.lower() for f in flags}
+    if verb == "robocopy":
+        sources, dest = sources[:1], sources[1] if len(sources) > 1 else None
+    if verb == "ln" and dest and not sources:
+        sources, dest = [dest], "."  # ln -sf 檔：放在目前的夾
+    raws = [r for raw in sources for r in {raw, *(raw.split(",") if ctx.powershell else ())} if r]
+    srcs = [p for raw in raws for p in _resolved(raw, base) or []]
+    dests = (_resolved(dest, base) if dest else None) or []
+    leaving = _is_move(verb, flags) and not any(
+        classify(d, ctx.vault_n, ctx.sources)[0] in BACKUP_ZONES for d in dests)
+    for s in srcs if leaving else ():
+        _note_tree(s, ctx)
+    if verb != "ln" and _no_clobber(verb, flags, force, ctx) and not (ctx.powershell and verb in _MOVE_VERBS):
+        return
+    for d in dests:
+        if not _backup_area(d, ctx):
+            continue
+        if not _isdir(d):
+            _note_file(d, ctx)
+            continue
+        for s in srcs:
+            named = os.path.join(d, os.path.basename(s))
+            _note_file(named, ctx)
+            if _isdir(s):
+                _note_overlap(s, d, ctx)
+                _note_overlap(s, normalize(named, None), ctx)
+
+
+def _note_plan(plan, ctx):
+    """一段放行的指令會動到的既有檔，記進 _TOUCH。"""
+    if _TOUCH.late():
+        return
+    for p in plan.get("redirects") or []:
+        _note_file(p, ctx)
+    unpacked = None if plan.get("interp") else _unpack(plan, ctx)
+    if unpacked is not None:
+        for p in unpacked[1]:
+            _note_file(p, ctx)
+        return
+    if plan["kind"] != "write" or plan.get("interp") or plan["verb"] in _CD_VERBS:
+        return
+    if ctx.powershell and plan["verb"] not in _KNOWN_VERBS and (
+            cmdparse.file_calls(plan["text"]) or cmdparse.office_save_targets(plan["text"])):
+        return  # 只有 .NET 呼叫或 Office 另存（同 _check_direct 的 file_call）：寫的內容剛好是 copy 也不是動詞
+    verb, idx = _eff_verb(plan)
+    if verb in _MOVE_VERBS or verb in _COPY_VERBS:
+        return _note_moves(plan, ctx, verb, idx)
+    targets = _target_paths(plan, ctx)
+    if verb in _DELETE_VERBS or verb in ("git rm", "git clean") or (verb == "find" and (
+            "-delete" in plan["words"] or any(cmdparse._base(w) in _DELETE_VERBS | _MOVE_VERBS for w in plan["words"]))):
+        for p in targets or ([plan["base"]] if verb == "git clean" and plan.get("base") else []):
+            _note_tree(p, ctx)
+        return None
+    if verb == "ln":
+        if any(f == "--force" or (not f.startswith("--") and "f" in f) for f in plan["args"] if f.startswith("-")):
+            _note_moves(plan, ctx, verb, idx)
+        return None
+    if verb in ("new-item", "ni"):
+        words = plan["args"]
+        for name in [words[i + 1] for i, w in enumerate(words[:-1]) if w.lower() in ("-name", "-n", "-na", "-nam")]:
+            targets = targets + [os.path.join(p, name) for p in targets or [plan.get("base") or ""]]
+        targets = targets if _FORCE_WORD.search(plan["text"]) else []
+    elif verb in _PASS_VERBS:
+        return None
+    for p in targets:
+        _note_file(p, ctx)
+    return None
+
+
+def touch_reason(why, folder, n, size, name=""):
+    """舊的那份先留不了時給 AI 的理由：哪個夾、幾份、多大。"""
+    return TOUCH_REASONS[why].format(folder=folder or "這個夾", n=n, mb=max(1, round(size / 1024 / 1024)), name=name)
+
+
+def unattended_fact(code, reason):
+    """D-620 之二：無人執行時被擋、要留一件待處理的那句事實；不是這幾種（照舊的擋）回 None。"""
+    if code in (UNSEEN, BACKUP_LIMIT):
+        return reason.split(NOT_DONE)[0]
+    return _UNATTENDED_FACTS.get(code)
+
+
+def _judge_shell(tool, command, cwd, vault, sources):
+    """_shell_tool 判一次；有跳脫引號的再照舊切法判一次、取嚴的（D-620：不會因為切字改對而變鬆）。
+    放行的帶出會動到的既有檔（touch）；先留不了舊的那份就擋下。"""
+    global _TOUCH
+    rank = {"pass": 0, "allow": 0, "ask": 1, "deny": 2}
+    _TOUCH, cmdparse.escapes_seen = _Touched(vault), False
+    try:
+        d = _shell_tool(tool, command, cwd, vault, sources)
+        if d.decision != "deny" and cmdparse.escapes_seen:
+            cmdparse.LEGACY_QUOTES = True
+            try:
+                old = _shell_tool(tool, command, cwd, vault, sources)
+            finally:
+                cmdparse.LEGACY_QUOTES = False
+            d = old if rank[old.decision] > rank[d.decision] else d
+        t = _TOUCH
+    finally:
+        _TOUCH = None
+    if d.decision == "deny":
+        return d
+    if t.why:
+        return Decision("deny", "", BACKUP_LIMIT, touch_reason(t.why, t.folder, len(t.files), t.size, t.name),
+                        [_row(tool, "deny", "", BACKUP_LIMIT, command)], vault)
+    return d._replace(touch=tuple(t.files.items()))
+
+
 def _user_rules(info, ctx, base0, classified_zones, recurse):
     """每一段寫入照使用者區規則判；回 Decision 或 None。
     U5 只在整句碰到的路徑（含效用 cwd）有使用者區、或推不出效用 cwd 時才套用；cwd 在 willy 自己的區又看不出目標，擋 willy。"""
+    ctx.stages = info["stages"]
     touch_user = base0 is None
     willy_base = None
     for plan in info["stages"]:
@@ -3416,6 +4304,8 @@ def _user_rules(info, ctx, base0, classified_zones, recurse):
         touch_user = True
     pending = []
     for plan in info["stages"]:
+        if _unseen(plan, ctx):
+            pending.append((plan, UNSEEN))
         if plan.get("interp"):
             d = _perl_inplace(plan, ctx)  # perl -pi -e …：直譯器的 -i 是改既有檔內容（U4），不是程式碼判斷
             if d is not None:
@@ -3423,6 +4313,9 @@ def _user_rules(info, ctx, base0, classified_zones, recurse):
             d = _interp_check(plan, ctx, recurse)
             if d is not None:
                 return d
+            got = _wrapped_check(plan, ctx)
+            if got is not None:
+                pending.append((plan, got.what))
             continue
         got = _check_plan(plan, ctx)
         if isinstance(got, _U5):
@@ -3435,6 +4328,8 @@ def _user_rules(info, ctx, base0, classified_zones, recurse):
             return ctx.deny(z, "willy", willy_reason(z, b, ctx.vault_n, ctx.command))
         if what and touch_user:
             return _u5_decision(what, ctx, plan["text"])
+        if what:
+            _unresolved()
     return None
 
 
@@ -3445,6 +4340,7 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
     vault_n = normalize(vault, None)
     rows, saw_unresolved = [], False
     ctx = _Ctx(tool, command, vault, vault_n, sources, rows)
+    ctx.bodies = bodies
 
     def deny(zone, code, reason):
         return Decision("deny", zone, code, reason, [_row(tool, "deny", zone, code, command)], vault)
@@ -3488,7 +4384,7 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
     for plan in info["stages"]:
         if git_config_write(plan["args"] or plan["words"]):
             return deny("Z7", GIT_CONFIG_CODE, GIT_CONFIG_REASON)  # .git/config 不寫路徑也改得到（資安二 A3）
-        for text in (_iex_texts(plan) if powershell else []):
+        for text in _iex_texts(plan) if powershell else _env_texts(plan):
             if depth >= SUBST_DEPTH_MAX:
                 return unparsed()
             d = _shell_tool(tool, text, plan.get("base") or cwd, vault, sources, depth + 1)
@@ -3689,6 +4585,8 @@ def _shell_tool(tool, command, cwd, vault, sources, depth=0):
     got = _user_rules(info, ctx, normalize(cwd, None), [z for _p, z, _a in classified], recurse)
     if got is not None:
         return got
+    for plan in info["stages"] if _TOUCH is not None else ():
+        _note_plan(plan, ctx)
     if saw_unresolved:
         rows = _unresolved_rows(tool, sources, command)
     if ctx.ask:  # 一行程式改工具夾清單（裁定 9）：會擋的都判完了才問
@@ -3775,6 +4673,22 @@ def _has_hidden(vault, alias=None):
         return True
 
 
+def _snapshot_flag(word):
+    """這個字會被 argparse 當成 --snapshots 嗎（縮寫也算）。照字認、不等 argparse 拆過：要問的寧可先問。"""
+    return len(word) > 2 and "--snapshots".startswith(word)
+
+
+def _purges_snapshots(text):
+    """包在 bash -c 這類裡的 folders purge --snapshots；text 是殼會接回去的拆字已接好的。"""
+    found = set(re.findall(r"[a-z]+", text))
+    return {"folders", "purge"} <= found and any(map(_snapshot_flag, re.findall(r"--[a-z]+", text)))
+
+
+def _plain(text):
+    """殼會接回去的拆字（unl\\ock、"un""lock"、unl`ock）先接回去再比（第二輪審查 1）。"""
+    return re.sub(r"[\\`'\"{}]", "", text.casefold())
+
+
 def secret_action(command, tool, vault, cwd=None):
     """D-212：單一 kb 呼叫是不是要客戶按允許的開新口子動作：四種密碼動作（kb unlock get、kb ruling add --kind 可以讀、kb unlock authorize、
     kb convert --saved … --explicit）、網頁手機的 kb web access add／remove、kb web token set／forget（D-357）、
@@ -3824,6 +4738,11 @@ def _secret_action_one(command, tool, vault, cwd=None):
         if word in ("folders", "web") and tool != "Bash" and _ps_quote_trick(parsed[first + 1:]):
             return ASK_UNKNOWN  # 引號花招能把子子命令換掉（folders 'include" x" '）：先於下面的放行（資安二 A2）
         if word == "folders":  # 只有 include、remove、locate 要看（資安審查 #4、資安二 A1）；其他 folders 子命令照常放行
+            if nxt is not None and not nxt[1] and nxt[0] == "purge":
+                rest = parsed[first + 2:]
+                if any(_snapshot_flag(a) for a, _u in rest):
+                    return ASK_PURGE_SNAPSHOTS
+                return ASK_UNKNOWN if any(u for _a, u in rest) else None  # 看不出實際值的字可能就是 --snapshots
             if nxt is None or (not nxt[1] and nxt[0] not in FOLDERS_ASK_COMMANDS):
                 return None
         elif word != "web" or nxt is None or (not nxt[1] and nxt[0] not in WEB_ASK_COMMANDS):
@@ -3856,6 +4775,8 @@ def _secret_action_one(command, tool, vault, cwd=None):
         return ASK_SAVE_OVER.format(m(args.name))
     if command_name == "folders" and getattr(args, "folders_command", None) == "include" and _has_hidden(vault):
         return ASK_INCLUDE.format(m(args.path))
+    if command_name == "folders" and getattr(args, "folders_command", None) == "purge" and getattr(args, "snapshots", False):
+        return ASK_PURGE_SNAPSHOTS  # 前面帶了全域選項、上面沒認到的
     if command_name == "folders" and getattr(args, "folders_command", None) == "remove" and _has_hidden(vault, args.alias):
         return ASK_REMOVE_HIDDEN.format(m(args.alias))  # 拿掉再加回來，hidden 那條就沒了（資安二 A1）
     if (command_name == "folders" and getattr(args, "folders_command", None) == "locate" and args.path
@@ -3905,12 +4826,12 @@ def secret_in(command, tool, vault, cwd, root):
     name = cmdparse.KB_SCRIPT.rsplit("/", 1)[-1]
     words = set(SECRET_COMMANDS)
 
-    def plain(text):  # 殼會接回去的拆字（unl\ock、"un""lock"、unl`ock）先接回去再比（第二輪審查 1）
-        return re.sub(r"[\\`'\"{}]", "", text.casefold())
+    plain = _plain
 
     def has_word(text):  # web 要跟 access 或 token 一起出現才算（kb web status 這類不問）
         found = set(re.findall(r"[a-z]+", plain(text)))
         return (bool(words & found) or ("web" in found and bool(set(WEB_ASK_COMMANDS) & found))
+                or _purges_snapshots(plain(text))
                 or ("folders" in found and bool(set(FOLDERS_ASK_COMMANDS) & found)))  # 資安審查 #4：包起來的 folders include 也問
 
     def unclear_sub(seg):  # 每個 kb.py 後面的第一個字：- 開頭（全域選項會吃值，猜不準子命令）、或不是認得的非密碼子命令，算認不出
@@ -3991,6 +4912,36 @@ def cd_kb_call(command, tool, cwd, root, vault=None, sources=None):
     return rest, new_cwd
 
 
+def _unmoved(vault):
+    """還沒搬進這台的夾的舊庫（migrate.needs_relocate）。migrate 載入要好幾百毫秒：這台搬完了、或 .system/ 底下沒有舊位置的檔就不載。"""
+    if vault is None or machine.machine_dir(vault, machine.RELOCATED_MARK).is_file():
+        return False
+    try:
+        names = os.listdir(Path(vault) / machine.SYSTEM)
+    except OSError:
+        return False
+    if all(n in machine.SHARED or n.endswith((".lock", ".tmp")) for n in names):
+        return False
+    from kb._lib import migrate
+    return migrate.needs_relocate(vault)
+
+
+def _finish_first(call, tool, vault, cwd):
+    """B-851 裁定 4：舊庫搬完之前，kb 只放行單獨的 upgrade --finish，其他要先擋（先寫再搬，舊日程會從清單消失）。
+    call 是那段單一 kb 呼叫，None 是跟別的指令串在一起；--vault 指到別的庫時那個庫也看。"""
+    argv = (cmdparse.kb_argv(call, tool) or []) if call else []
+    words = [a for a, _u in argv]
+    if [w for w in words if w != "--json"] == ["upgrade", "--finish"]:
+        return False
+    vaults = [vault]
+    for i, w in enumerate(words):
+        name, eq, value = w.partition("=")
+        if len(name) > 3 and "--vault".startswith(name):  # argparse 認縮寫（--va）
+            value = value if eq else (words[i + 1] if i + 1 < len(words) else "")
+            vaults.append(find_vault(normalize(value, cwd)) if value else None)
+    return any(_unmoved(v) for v in vaults)
+
+
 def decide(payload):
     """照 tool_name 分流。回 Decision(decision, zone, reason_code, reason, ledger_rows, vault)。"""
     global _OUTER_SEEN
@@ -4015,7 +4966,7 @@ def _decide(payload):
     if tool in SHELL_TOOLS:
         command = ti.get("command") or ""
         root = str(plugin_root())  # 以自己的 __file__ 為準，不信 CLAUDE_PLUGIN_ROOT（S1）
-        sources = sources_lib.load(vault) if vault is not None else None  # 先讀：sources.json 壞掉時 kb.py 也不自動放行
+        sources = sources_lib.load(vault, old_place=True) if vault is not None else None  # 先讀：sources.json 壞掉時 kb.py 也不自動放行
         if (tool == "PowerShell" and cmdparse.CURLY_QUOTES & set(command)
                 and cmdparse.KB_SCRIPT.rsplit("/", 1)[-1] in command.casefold()):
             # PowerShell 把彎引號當引號：任何子命令的文字參數都拆得開、能夾帶別的陳述式，直接擋；Bash 裡是普通字，照常認（第四輪）
@@ -4042,6 +4993,10 @@ def _decide(payload):
         if skips_unreadable(call if single else command, single):
             return Decision("deny", "", SKIP_UNREADABLE, SKIP_UNREADABLE_REASON,
                             [_row(tool, "deny", "", SKIP_UNREADABLE, command)], vault)
+        if ((single or cmdparse.KB_SCRIPT.rsplit("/", 1)[-1] in command.casefold())
+                and _finish_first(call if single else None, tool, call_vault, call_cwd)):
+            return Decision("deny", "", RELOCATE_FIRST, RELOCATE_FIRST_REASON,
+                            [_row(tool, "deny", "", RELOCATE_FIRST, command)], call_vault)
         if single or cmdparse.KB_SCRIPT.rsplit("/", 1)[-1] in command.casefold():
             try:  # 單一呼叫照 secret_action（含後面接註解，#50）；串在一起的照 secret_in 逐段看
                 ask = (secret_action(call, tool, call_vault, call_cwd) if single
@@ -4049,6 +5004,11 @@ def _decide(payload):
             except NoSuchFile:
                 return Decision("deny", "", NO_SUCH_FILE, NO_SUCH_FILE_REASON,
                                 [_row(tool, "deny", "", NO_SUCH_FILE, command)], vault)
+            if ask is not None:
+                from kb._lib import batches
+                if batches.unattended() and (ask == ASK_PURGE_SNAPSHOTS or _purges_snapshots(_plain(command))):  # 沒人可答：擋（B-863）
+                    return Decision("deny", "", SECRET_ACTION, UNATTENDED_SNAPSHOTS,
+                                    [_row(tool, "deny", "", SECRET_ACTION, command)], call_vault)
             if ask is not None:  # D-212：開新口子的密碼動作要客戶按允許；前綴讓 AI 知道要停下來請客戶按（第五輪 S1）
                 reason = ASK_PREFIX + ask  # 代入的名稱在 secret_action 裡遮過（B-424 (1)）
                 return Decision("ask", "", SECRET_ACTION, reason, [_row(tool, "ask", "", SECRET_ACTION, command)], call_vault)
@@ -4056,7 +5016,7 @@ def _decide(payload):
             return Decision("allow", "", "", KB_CALL_REASON, [], call_vault)
         if vault is None:
             return Decision("pass", "", "", "", [], None)
-        return _shell_tool(tool, command, cwd, vault, sources)
+        return _judge_shell(tool, command, cwd, vault, sources)
 
     if tool in FILE_TOOLS:
         if tool == "NotebookEdit":
@@ -4067,7 +5027,7 @@ def _decide(payload):
             target = ti.get("file_path")
         if vault is None or not target:
             return Decision("pass", "", "", "", [], vault)
-        sources = sources_lib.load(vault)
+        sources = sources_lib.load(vault, old_place=True)
         if tool in ("Glob", "Grep"):
             target_n = normalize(str(target), cwd)
             # 第十一輪補：path 含萬用字元時，萬用字元前的前綴夾先做區判斷（Glob path "../raw/行政/*" 要 Z10b）

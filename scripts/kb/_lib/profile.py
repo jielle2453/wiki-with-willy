@@ -1964,6 +1964,86 @@ def status(vault):
     return out
 
 
+def _keep_theirs(cur, page, key, theirs):
+    """page 的列照 theirs(鍵) 換回 cur 的：cur 沒有的不加、page 沒有的補回（接在最後）。"""
+    now = {r[key]: r for r in cur}
+    out = [now[r[key]] if theirs(r[key]) else r for r in page if r[key] in now or not theirs(r[key])]
+    have = {r[key] for r in out}
+    return copy.deepcopy(out + [r for r in cur if r[key] not in have and theirs(r[key])])
+
+
+TYPE_GROUP = ("types", "synthesis_sections", "tags")  # 互相指到：一欄不照頁面改，三欄都不照（B-933）
+
+
+def hold_others(vault, st):
+    """套用設定頁前（B-933、D-630）：設定流水檔裡最後由別台寫的那幾樣不照頁面改，換回現在的設定，
+    差異與 folder_check 照換過的重算。粒度是設定那一筆的每一欄（清單整欄算一樣，型別那三欄一組）、關於你每人一欄、偏好每條一筆。
+    回 (換好的 status 結果, [沒照頁面改的那幾處])；只有這台寫過、沒有流水檔、state 不是 changed：原樣回、空清單。"""
+    from kb._lib import streams
+    if st["state"] != "changed":
+        return st, []
+    me = streams.machine_id(vault)
+    data, new = st["data"], dict(st["new"])
+    fields = streams.field_writers(vault, "profile", streams.PROFILE_ID)
+    got = streams.load(vault, "profile")
+    prefs = {}
+    for rid, rec in sorted(got.records.items(), key=lambda kv: not kv[1].get("_del")):  # 同一句刪過又加：活著的那筆為準
+        if rid != streams.PROFILE_ID:
+            prefs[rec.get("text")] = got.meta.get(rid, {}).get("by")
+    listed = {a["name"] for a in data.get("about") or []}
+
+    def other(by):
+        return bool(by) and by != me
+
+    if not any(other(by) for by in [*fields.values(), *prefs.values()]):
+        return st, []
+
+    def their_person(name):  # 還沒有自己那一欄的人（舊資料）看整欄 about；設定裡沒有、也沒有那一欄的是頁上新加的
+        return other(fields.get(streams.ABOUT_PRE + name, fields.get(streams.ABOUT) if name in listed else None))
+
+    pending = {_key(t["name"]) for t in data["types"] if t.get("pending_remove")}
+
+    def on_page(d):  # 等換型別的那幾類不算頁上有的（parse_md 也丟掉它們的段落與標籤），比的時候拿開
+        gone = pending - {_key(t["name"]) for t in d["types"] if not t.get("pending_remove")}
+        return dict(d, types=[t for t in d["types"] if not t.get("pending_remove")],
+                    **{k: [r for r in d.get(k) or [] if _key(r["type"]) not in gone] for k in TYPE_GROUP[1:]})
+
+    shown = on_page(data)
+    if any(other(fields.get(k)) for k in TYPE_GROUP):
+        new.update({k: copy.deepcopy(data.get(k) or []) for k in TYPE_GROUP}, types=copy.deepcopy(shown["types"]))
+    for k in LISTS:
+        if k not in TYPE_GROUP + ("about", "preferences") and other(fields.get(k)):
+            new[k] = copy.deepcopy(data.get(k) or [])
+    new["about"] = _keep_theirs(data.get("about") or [], new.get("about") or [], "name", their_person)
+    new["preferences"] = _keep_theirs(data.get("preferences") or [], new.get("preferences") or [], "text",
+                                      lambda text: other(prefs.get(text)))
+    held = _held_items(shown, st["new"], on_page(new))
+    out = dict(st, new=new, asked=diff(shown, st["new"]), diff=diff(shown, on_page(new)))  # asked：頁上要改的，不含等換型別的那幾類
+    out.update(folder_check(vault, new["types"], data["types"]))
+    left = {_key(t["name"]) for t in out["plan_types"]}  # 待移除、實體已經沒了的型別這次會拿掉：它的段落與標籤一起拿掉
+    for k in TYPE_GROUP[1:]:
+        new[k] = [r for r in new.get(k) or [] if _key(r["type"]) in left]
+    return out, held
+
+
+def _held_items(shown, page, new):
+    """頁上要改、換過之後沒改的那幾處：每節一項「節名：列、列」；留著的偏好寫「偏好『那句』沒拿掉」。"""
+    asked, will, out = diff(shown, page), diff(shown, new), []
+    for key, section in zip(LISTS, SECTION_NAMES):
+        lost = {part: [k for k in ks if k not in will[key][part]] for part, ks in asked[key].items()}
+        kept = lost["removed"] if key == "preferences" else []
+        rows = [k for part, ks in lost.items() for k in ks if not (kept and part == "removed")]
+        if key == "card_types":  # 只講種類名，不逐段念
+            rows = list(dict.fromkeys(k[0] for k in rows))
+        if rows:
+            out.append(f"{section}：" + "、".join("／".join(k) if isinstance(k, list) else k for k in rows))
+        out += [f"偏好『{text}』沒拿掉" for text in kept]
+    order = [[t["name"] for t in d["types"]] for d in (shown, page, new)]
+    if sorted(order[0]) == sorted(order[1]) and order[0] != order[1] and order[2] == order[0]:
+        out.append("型別順序")
+    return out
+
+
 def preference_limits(vault):
     """parse_md 的偏好兩組上限四個參數，從 config 讀（D-137、D-504）。"""
     from kb._lib import config

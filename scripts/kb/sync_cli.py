@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 
-from kb import guard
+from kb._lib import vault_find
 from kb._lib import git, refresh
 
 NOT_A_VAULT = "這裡不是知識庫"
@@ -44,7 +44,7 @@ def _close_ask(vault):
 
 def run(args):
     as_json = getattr(args, "json", False)
-    found = guard.find_vault(os.getcwd())
+    found = vault_find.find_vault(os.getcwd())
     if found is None:
         _out(as_json, [NOT_A_VAULT], {"ok": False, "message": NOT_A_VAULT})
         return 3

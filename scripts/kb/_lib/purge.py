@@ -35,7 +35,7 @@ from pathlib import Path
 from kb._lib import agenda, card_base, cards, entities, findings, inventory, journal, ledger, pending, rulings, synthesis, turn
 from kb._lib import sources as sources_lib
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
-from kb._lib.paths import decode_uri, long_path, normalize
+from kb._lib.paths import bare, decode_uri, long_path, normalize
 from kb._lib import machine
 
 PURGED = journal.PURGED_TEXT
@@ -139,9 +139,11 @@ def _row(vault, alias, spec):
 
 
 def scope(vault, alias, spec):
-    """這次要清的範圍：算得出來的加上記在那條排除裡的。回 {"ids", "hashes"}。"""
-    got = target(vault, alias, spec)
+    """這次要清的範圍：算得出來的加上記在那條排除裡的。回 {"ids", "hashes"}。補清的（leftover）只認 leftover_ids。"""
     row = _row(vault, alias, spec)
+    if row.get("leftover"):
+        return {"ids": leftover_ids(vault, folder_uri(alias, spec), row.get("purge_ids") or []), "hashes": set()}
+    got = target(vault, alias, spec)
     return {"ids": got["ids"] | _orphan_cards(vault, folder_uri(alias, spec)) | {i for i in row.get("purge_ids") or [] if isinstance(i, str)},
             "hashes": {name_hash(n) for n in got["names"]} | {h for h in row.get("purge_names") or [] if isinstance(h, str)}}
 
@@ -170,6 +172,24 @@ def _orphan_cards(vault, prefix):
         return set()
     return {cid for cid, group in groups.items()  # 同編號每張都全在那夾才算（有一張列了別夾就不動）
             if cid not in alive and all(_uris_in(c["front"].get("原檔"), prefix) for c in group)}
+
+
+def leftover_ids(vault, prefix, recorded=()):
+    """以前沒清乾淨的（D-614 裁定 9）：清冊沒有現行的那份、原檔全在那夾的卡，連只剩回合備份的；recorded 是上次記下、還沒清完的。
+    現在那張卡列了別夾就不算。清冊讀不到丟例外：不知道哪些還在用，一份都不刪。"""
+    alive = {e.get("id") for e in inventory.load(vault)["entries"] if e.get("status") == "active"}
+    now, orphans = cards._scan_groups(vault)[0], _orphan_cards(vault, prefix)
+    old = {front.get("編號") for vdir in _version_dirs(vault) for _f, front in _old_cards(vdir)
+           if front and _uris_in(front.get("原檔"), prefix)}
+    return orphans | {c for c in old | set(recorded) if isinstance(c, str) and c not in alive and c not in now}
+
+
+def start_leftover(vault, alias, spec, turn_id):
+    """補清開始：那條排除改回 pending、記 leftover（還原用的快照不刪，folders purge 接手時也一樣）。呼叫端持 sources.json 的鎖。"""
+    def change(ex):
+        ex["purge"], ex["leftover"] = sources_lib.PURGE_PENDING, True
+        return True
+    return _write_row(vault, alias, spec, turn_id, change)
 
 
 def _write_row(vault, alias, spec, turn_id, change):
@@ -228,6 +248,29 @@ def blocking(vault, ids):
     return out
 
 
+def _old_cards(vdir):
+    """回合夾裡卡的舊版 [(檔, 檔頭)]：照原路徑存的與短代號存的（D-607）都看，不靠 manifest；檔頭壞的給 {}，讀不了的給 None。連結不跟。"""
+    out = []
+    for name in (cards.CARDS_DIR, turn.KEY_DIR):
+        root = long_path(vdir / "files" / name)
+        if _is_link(root):  # 不存在也是 True
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not _is_link(os.path.join(dirpath, d))]
+            for n in sorted(filenames):
+                if not n.lower().endswith(".md"):
+                    continue
+                f = Path(dirpath, n)
+                try:
+                    front = cards.parse_front(f.read_text(encoding="utf-8"))
+                except OSError:
+                    front = None
+                except (ValueError, UnicodeDecodeError):
+                    front = {}
+                out.append((f, front))
+    return out
+
+
 def _titles(vault, ids):
     """那些卡的標題：目前的卡或回合備份裡的舊版（卡已經拿掉了）。"""
     out = {}
@@ -235,16 +278,8 @@ def _titles(vault, ids):
         if cid in ids:
             out[cid] = cards._title(group[0])
     for vdir in _version_dirs(vault):
-        root = vdir / "files" / cards.CARDS_DIR
-        olds = list(root.rglob("*.md")) if root.is_dir() else []
-        keyed = vdir / "files" / turn.KEY_DIR  # 短代號存的（D-607）：不靠 manifest，照檔頭的編號認
-        olds += sorted(keyed.glob("*.md")) if keyed.is_dir() else []
-        for f in olds:
-            try:
-                front = cards.parse_front(f.read_text(encoding="utf-8"))
-            except (OSError, ValueError, UnicodeDecodeError):
-                continue
-            cid = front.get("編號")
+        for f, front in _old_cards(vdir):
+            cid = (front or {}).get("編號")
             if cid in ids and cid not in out:
                 title = front.get("標題")
                 out[cid] = title if isinstance(title, str) and "（填" not in title else f.stem
@@ -439,6 +474,12 @@ def _pending_md(data):
 
 # ---------- 清 ----------
 
+def _left(counts, what, rel):
+    """沒清掉的一份；路徑只給 --json（帶夾名與標題，正是她要藏的）。"""
+    counts["left"][what] += 1
+    counts.setdefault("paths", []).append(rel)
+
+
 def _current_state(vault, ids, turn_id, counts):
     """第 5 點：目前的狀態檔（各自的鎖、先備進這一回合）；還在的檔案卡也拿掉。"""
     def p_change(items):
@@ -463,14 +504,26 @@ def _current_state(vault, ids, turn_id, counts):
                 act()
             except (OSError, ValueError):
                 counts["left"]["state"] += 1
-    for cid, group in cards._scan_groups(vault)[0].items():
+    groups, broken = cards._scan_groups(vault)
+    removed = False
+    for cid, group in groups.items():
         if cid in ids:
             for c in group:
                 try:
                     cards.remove_card(vault, c["path"], turn_id)
+                    removed = True
                 except OSError:
-                    counts["left"]["state"] += 1
+                    _left(counts, "cards", c["path"])
+                    counts.setdefault("stuck", set()).add(cid)  # 剛備的那份等一下會清掉，不可以因此算成拿掉了
             counts["card_ids"].add(cid)
+    for b in broken:  # 讀不了的看不出是不是那夾的：不能算清完（D-614 裁定 8）
+        if b.get("unread"):
+            _left(counts, "unread", b["path"])
+    if removed:
+        try:
+            cards.render_index(vault, turn_id)
+        except (OSError, ValueError):
+            counts["left"]["state"] += 1
 
 
 def _mask_pending(items, mask, derived=(), gone=()):
@@ -911,11 +964,20 @@ JSON_DROPS = {
 
 
 def _under_files(files, f):
-    try:
-        real, base = os.path.realpath(str(f)), os.path.realpath(str(files))
+    try:  # 解連結時帶前綴（深路徑才解得到底），比對時都拿掉
+        real, base = (bare(os.path.realpath(long_path(p))) for p in (f, files))
     except (OSError, ValueError):
         return False
     return os.path.normcase(real).startswith(os.path.normcase(base).rstrip("\\/") + os.sep)
+
+
+def _there(f):
+    """檔真的還在嗎；看不到（沒權限這類）丟 OSError，不當成不在（D-614 裁定 8）。"""
+    try:
+        os.lstat(long_path(f))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
 
 
 def _is_link(path):
@@ -957,6 +1019,7 @@ def _scrub_version_locked(vault, vdir, ids, prefix, mask, counts):
         try:
             _scrub_rows(vault, files, rows, ids, prefix, mask, counts, shorts, datas, state)
             _scrub_md(vault, files, rows, mask, counts, datas, state)
+            _sweep(vdir, ids, prefix, counts, state["alive"])
         finally:
             for row in rows:  # 標成 purged 的不留短代號（是原路徑的雜湊，D-607）
                 if isinstance(row, dict) and row.get("action") == "purged" and row.pop("key", None) is not None:
@@ -971,6 +1034,25 @@ def _scrub_version_locked(vault, vdir, ids, prefix, mask, counts):
         _scrub_moves(vdir, prefix, counts)
         _scrub_writes(vdir, prefix, shorts, counts)
         _scrub_streams_rows(vdir, ids, counts)
+
+
+def _sweep(vdir, ids, prefix, counts, alive):
+    """manifest 沒有那一行、檔卻還在的卡舊版（以前看不到檔就標了 purged，D-614）：照檔頭認，條件同 _scrub_row。"""
+    for f, front in _old_cards(vdir):
+        if front is None:
+            counts["left"]["backups"] += 1
+            continue
+        cid = front.get("編號")
+        if not isinstance(cid, str) or not (cid in ids or (alive is not None and cid not in alive
+                                                          and _uris_in(front.get("原檔"), prefix))):
+            continue
+        try:
+            f.unlink()
+        except OSError:
+            counts["left"]["backups"] += 1
+            continue
+        counts["card_ids"].add(cid)
+        counts["backups"] += 1
 
 
 def _scrub_streams_rows(vdir, ids, counts):
@@ -1100,14 +1182,14 @@ def _scrub_rows(vault, files, rows, ids, prefix, mask, counts, shorts, datas, st
         if _purged_card(rel, shorts, card_dir):
             # 那些卡的每一行（create 也算）都換掉：路徑本身就帶夾名與卡標題（第三輪修）
             try:
-                if f.is_file():
+                if _there(f):
                     cid = _card_id(f)
                     if cid in ids:
                         counts["card_ids"].add(cid)
                     f.unlink()
                     counts["backups"] += 1
             except OSError:
-                counts["left"]["backups"] += 1
+                _left(counts, "backups", rel)
                 continue
             row["action"], row["path"] = "purged", PURGED
             state["dirty"] = True
@@ -1115,7 +1197,7 @@ def _scrub_rows(vault, files, rows, ids, prefix, mask, counts, shorts, datas, st
         if rel.startswith(REPORT_PREFIX) or rel == LINT_STATE_POSIX or rel.startswith(".system/local/"):
             # 健檢報告與健檢紀錄的舊版：程式產生、隨時能重寫，逐字遮會弄壞備份，整份刪掉（小修一批裁定 6）
             try:
-                if f.is_file():
+                if _there(f):
                     f.unlink()
                     counts["backups"] += 1
             except OSError:
@@ -1256,7 +1338,7 @@ def _temp(vault, ids, hashes, counts):
             hits.append(p)
     office = root / OFFICE
     if office.is_dir() and not _is_link(office):
-        for dirpath, dirnames, filenames in os.walk(office):
+        for dirpath, dirnames, filenames in os.walk(long_path(office)):
             dirnames[:] = [d for d in dirnames if not _is_link(os.path.join(dirpath, d))]  # 連結與 junction 不跟
             hits += [Path(dirpath) / f for f in filenames if name_hash(f) in hashes]
     for p in hits:
@@ -1447,20 +1529,25 @@ def word_masker(path_mask, ids, titles):
     return mask
 
 
-LEFT_WORDS = (("state", "狀態檔 {n} 個"), ("backups", "備份 {n} 份"), ("temp", "暫存 {n} 份"),
+LEFT_WORDS = (("cards", "卡 {n} 張刪不掉"), ("unread", "{n} 張卡現在打不開、看不出是不是那夾的"), ("state", "狀態檔 {n} 個"), ("backups", "備份 {n} 份"), ("temp", "暫存 {n} 份"),
               ("journal", "工作日誌 {n} 個月"), ("logs", "留痕 {n} 個"), ("snapshots", "還原用的快照 {n} 份"),
               ("active", "清冊裡還有 {n} 份那夾的檔是讀得到的"))
 
 
-def _snapshots(vault, counts, keep=()):
+def snapshot_names(vault):
+    folder = machine.at(vault, ".system/snapshots")
+    return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+
+
+def _snapshots(vault, counts, keep=(), only=None):
     """備份還原與換電腦第 8 點：快照是整包 zip、裡面有那夾的卡，整包全刪（不對 zip 做文字遮罩）；客戶自己放在外面的備份程式不碰。
     keep 是這次還原拍的還原前快照（呼叫端確認拍的時候現在的 hidden 排除都已清完，裡面沒有那夾的東西）：跳過、不算刪。
-    回刪掉幾份；刪不掉的算進 left（沒清完）。"""
+    only 給了只刪這幾份（補清之後她說要刪的，D-614）。回刪掉幾份；刪不掉的算進 left（沒清完）。"""
     folder = machine.at(vault, ".system/snapshots")
     keep_names = {Path(k).name for k in keep}
     n = 0
     for p in sorted(folder.iterdir()) if folder.is_dir() else []:
-        if p.name in keep_names:
+        if p.name in keep_names or (only is not None and p.name not in only):
             continue
         try:
             if p.is_dir():
@@ -1473,8 +1560,24 @@ def _snapshots(vault, counts, keep=()):
     return n
 
 
+def left_words(left):
+    return "、".join(w.format(n=left[k]) for k, w in LEFT_WORDS if left.get(k))
+
+
 def remaining_text(left):
-    return "還沒清完：" + "、".join(w.format(n=left[k]) for k, w in LEFT_WORDS if left.get(k))
+    return "還沒清完：" + left_words(left)
+
+
+def next_step(left):
+    """照實際原因說下一步，不一律叫她關檔（D-614 裁定 8）。"""
+    out = []
+    if left.get("unread"):
+        out.append("打不開的可能被別的程式開著，稍後再清一次")
+    if any(left.get(k) for k, _w in LEFT_WORDS if k not in ("unread", "active")):
+        out.append("可能有檔開著，關掉後再清一次")
+    if left.get("active"):
+        out.append("先重掃一次再清")
+    return "；".join(out)
 
 
 def _active_inside(vault, alias, spec):
@@ -1506,6 +1609,7 @@ def _purge(vault, alias, spec, root, turn_id, keep_snapshots=()):
     """清那夾的殘留（呼叫端持 sources.json 的鎖、已確認是 pending 的 hidden 排除）。還有綜合卡引用就丟 Blocked。
     先把範圍記進那條排除，再清；回 {"cards","backups","temp","journal","findings","remaining"}，remaining 有東西就是沒清完
     （呼叫端不標完成）；清冊裡那夾還有 active 的條目也算沒清完（active）。keep_snapshots：刪快照時跳過的（還原前快照）。"""
+    leftover = bool(_row(vault, alias, spec).get("leftover"))
     sc = scope(vault, alias, spec)
     ids = sc["ids"]
     names_blocking = blocking(vault, ids)
@@ -1556,11 +1660,14 @@ def _purge(vault, alias, spec, root, turn_id, keep_snapshots=()):
             counts["left"]["logs"] += 1
     _scrub_streams(vault, words, counts)
     counts["left"]["active"] += _active_inside(vault, alias, spec)
-    snapshots = _snapshots(vault, counts, keep_snapshots)
-    return {"cards": len(counts["card_ids"]), "backups": counts["backups"], "temp": counts["temp"],
+    snapshots = 0 if leftover else _snapshots(vault, counts, keep_snapshots)  # 補清不自動刪快照：開一件讓她決定（D-614 裁定 9）
+    return {"cards": len(counts["card_ids"] - counts.get("stuck", set())), "leftover": leftover,
+            "snapshots_left": snapshot_names(vault) if leftover else [], "left_paths": counts.get("paths", []),
+            "backups": counts["backups"], "temp": counts["temp"],
             "journal": counts["journal"], "findings": counts["findings"], "undecodable": counts["undecodable"],
             "obsidian": counts["obsidian"], "snapshots": snapshots, "history": (Path(vault) / ".git").exists(),
-            "remaining": {k: v for k, v in counts["left"].items() if v}}
+            "remaining": {k: v for k, v in counts["left"].items() if v},
+            "local_left": machine.stranded(vault), "local_dir": str(machine.local_dir(vault))}  # 沒抄回庫裡的本機檔：這裡清不到（B-869）
 
 
 def _scrub_streams(vault, mask, counts):
@@ -1595,6 +1702,7 @@ def mark_done(vault, alias, spec, turn_id):
         if ex.get("purge") != sources_lib.PURGE_PENDING:
             return False
         ex["purge"] = date.today().isoformat()
+        ex.pop("leftover", None)
         ex.pop("purge_ids", None)
         ex.pop("purge_names", None)
         return True

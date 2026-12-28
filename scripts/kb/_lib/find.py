@@ -206,7 +206,7 @@ def _tag_entities(ent_data, tag_rows):
 
 def _body(vault, path):
     try:
-        text = (Path(vault) / path).read_text(encoding="utf-8")
+        text = cards._read(vault, path)
     except (OSError, UnicodeDecodeError):
         return ""
     m = re.match(r"^---\n.*?\n---\n", text, re.S)

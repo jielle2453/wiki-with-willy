@@ -22,6 +22,7 @@ HOME_ENV = "WIKI_WITH_WILLY_HOME_DIR"  # 同 vaults.HOME_ENV
 SCHEMA = 1
 ROOT_POSIX = f"{SYSTEM}/{MACHINES}"
 SHARED = ("streams", "vault.json", "build.json", "google-who.json", MACHINES)  # .system/ 底下留共用的（D-292 進 git 的，#110 第 2 點）
+RELOCATED_MARK = "relocated.json"  # 同 migrate.RELOCATED_MARK（test_old_vault_guard 守著）；migrate 太重，守門每次都走的路不載
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _CACHE = {}
 
@@ -213,6 +214,17 @@ def pages_dir(vault, *parts):
     return Path(vault, PAGES, folder(vault), *parts)
 
 
+def never_relocated(vault):
+    """整個庫都沒搬過（0.62 以前的排法）：沒有任何一台的夾有搬完標記。只有這時舊位置的檔才信得過，搬過之後舊位置是別台舊版寫的（B-851）。
+    不看 sources.json：有流水檔的庫，讀一次就會在這台的夾寫出副本。讀不到當搬過（不信舊位置）。"""
+    try:
+        return not any((d / RELOCATED_MARK).is_file() for d in (Path(vault) / ROOT_POSIX).iterdir())
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def vault_of(path):
     """path 是某台本機夾底下第一層的檔（.system/機器/<夾>/x）：回知識庫夾；不是回 None。"""
     p = Path(path)
@@ -255,6 +267,7 @@ def at(vault, rel):
 LOCAL_DIRS = ("turns", "versions")
 LOCAL_ENV = "WIKI_WITH_WILLY_LOCAL"  # "1" 用本機那份；其他（沒設、"0"）不用（0.64.0 起預設關）
 READY = ".ready"
+LEAVING = ".leaving"  # 搬離時還有沒抄回庫裡的（這時沒有 .ready）；抄完整個夾丟掉（B-869）
 _LOCAL = {}
 
 
@@ -300,7 +313,7 @@ def local_on(vault):
 
 
 def _copy_tree(src, dst, mirror):
-    """src 的 LOCAL_DIRS 抄到 dst（目的地比較新的不蓋）；mirror 時 dst 有、src 沒有的刪掉。回抄了幾份。第一次抄進本機與搬離 Drive 用。"""
+    """src 的 LOCAL_DIRS 抄到 dst（目的地比較新的不蓋）；mirror 時 dst 有、src 沒有的刪掉。回抄了幾份。第一次抄進本機用。"""
     import shutil
     n = 0
     for d in LOCAL_DIRS:
@@ -341,13 +354,16 @@ SYNCED = ".synced.json"  # 本機那份上次抄回時每份的 [mtime, size]：
 
 def _flush(local, remote, record_only=False, failed=None):
     """本機 → 庫裡：照 .synced.json 只抄變了的、刪掉本機已經沒有的；回抄了幾份。沒抄成的（相對這台的夾）加進 failed，
-    那幾份（列不出來的夾是整夾）庫裡的先不刪（分不出是刪掉了還是讀不到），下次再抄；其他本機沒有的照刪。"""
+    那幾份（列不出來的夾是整夾）庫裡的先不刪（分不出是刪掉了還是讀不到），下次再抄；其他本機沒有的照刪。
+    record_only：不抄回，只記庫裡有而且大小、時間都一樣的；庫裡比較新的先抄進本機再記；其他的（剛被 hook 改寫的）留給下次抄（B-869）。"""
     import json as _json
     import shutil
     try:
         done = _json.loads((local / SYNCED).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         done = {}
+    if record_only:
+        done = {}  # 上一輪留下的舊清單不算數：照它刪，會刪掉庫裡剛改寫、這次沒記的那幾份
     now, n = {}, 0
     bad = []
 
@@ -365,7 +381,30 @@ def _flush(local, remote, record_only=False, failed=None):
                 note(p, e)
                 continue
             sig = [st.st_mtime, st.st_size]
-            if done.get(rel) != sig and not record_only:
+            if record_only:
+                try:
+                    qs = (remote / rel).stat()
+                except OSError:
+                    continue
+                if qs.st_mtime > st.st_mtime:
+                    tmp = p.with_name(p.name + ".tmp")
+                    try:
+                        shutil.copy2(remote / rel, tmp)
+                        ts, at = tmp.stat(), p.stat()
+                        if [at.st_mtime, at.st_size] != sig:  # 抄的時候 hook 又寫了本機：不蓋、不記，留給下次抄回
+                            tmp.unlink()
+                            continue
+                        os.replace(tmp, p)
+                        sig = [ts.st_mtime, ts.st_size]
+                    except OSError:
+                        # shortcut: 抄不進來就記本機舊的那份（下次才不會拿它蓋庫裡新的），這台先讀到舊的，之後本機再改這份還是會蓋回去；要擋得在平常抄回時也比庫裡的時間
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
+                elif [qs.st_mtime, qs.st_size] != sig:
+                    continue
+            elif done.get(rel) != sig:
                 try:
                     q = remote / rel
                     q.parent.mkdir(parents=True, exist_ok=True)
@@ -405,6 +444,14 @@ def _flush(local, remote, record_only=False, failed=None):
     return n
 
 
+def sync_lock(vault):
+    """對齊與搬離共用的鎖（不可重入，sync_local、leave_local 都由呼叫端拿）：一邊刪本機的，另一邊會當成要跟著刪庫裡的。
+    雲端上第一次抄可能很久，殘留秒數放長；持有的程式不在了照樣會被收掉。"""
+    from kb._lib.io import FileLock
+    local = local_dir(vault)
+    return FileLock(local.parent / (local.name + ".sync"), stale=3600)
+
+
 def sync_local(vault, failed=None):
     """本機那份 ⇄ 這台在庫裡的夾（背景跑，kb machine sync）。
     還沒 .ready：把庫裡的 LOCAL_DIRS 抄到本機、寫 .ready，再補抄一次這段時間庫裡新改的（之後就寫本機）。
@@ -414,6 +461,8 @@ def sync_local(vault, failed=None):
         return 0
     from kb._lib.paths import long_path
     local, remote = Path(long_path(local_dir(vault))), Path(long_path(machine_dir(vault)))
+    if (local / LEAVING).is_file() and leave_local(vault):
+        return 0  # 上次搬離時沒抄回的還在：不切到本機，照舊寫庫裡（拿本機舊的當準會蓋掉庫裡新的）
     if not (local / READY).is_file():
         local.mkdir(parents=True, exist_ok=True)
         n = _copy_tree(remote, local, False)
@@ -428,18 +477,155 @@ def sync_local(vault, failed=None):
     return n
 
 
-def leave_local(vault):
-    """知識庫搬離 Drive（kb moved）：本機那份還在就抄回庫裡（不刪庫裡的）再丟掉，之後照舊寫庫裡。
-    抄的時候不走長路徑，刪也不走：抄不到的深檔留著，不整份刪掉（#118；#128 重寫這支時兩邊一起改）。"""
+def _same_content(p, q):
+    import hashlib
+
+    def digest(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.digest()
+    return p.stat().st_size == q.stat().st_size and digest(p) == digest(q)
+
+
+CURRENT = "turns/current.json"  # 同 turn._current_file：只指到現在是哪個回合，每次跑 kb 都可能在庫裡重寫；回合本身在 versions
+
+
+class _Vault:
+    """搬離時看庫裡那邊信不信得過（B-869）。record：.synced.json，上次抄回時每份的 [mtime, size]；不在、讀不懂是 None。"""
+
+    def __init__(self, local, remote):
+        self.local, self.remote, self._most = local, remote, {}
+        try:
+            got = json.loads((local / SYNCED).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            got = None
+        self.record = got if isinstance(got, dict) else None
+        try:
+            self.readable = self.record is not None and bool(os.listdir(remote))
+        except OSError:
+            self.readable = False
+
+    def unchanged(self, p):
+        """本機這份從上次抄回後沒再變過；沒有紀錄當成變過。"""
+        st = p.stat()
+        return (self.record or {}).get(p.relative_to(self.local).as_posix()) == [st.st_mtime, st.st_size]
+
+    def mostly_there(self, p):
+        """p 那個夾（turns、versions 分開算）列得出來、紀錄裡的檔過半還在庫裡：缺的那幾份才算是刪掉的，不是夾不見、雲端沒連上。"""
+        top = p.relative_to(self.local).parts[0]
+        if top not in self._most:
+            rels = [r for r in self.record or {} if r.split("/", 1)[0] == top]
+            try:
+                os.listdir(self.remote / top)
+                self._most[top] = self.readable and sum(os.path.exists(self.remote / r) for r in rels) * 2 > len(rels)
+            except OSError:
+                self._most[top] = False
+        return self._most[top]
+
+
+def _give_back(p, q, vault, pointer=False):
+    """本機的一份 p 抄回庫裡的 q，內容核對過才刪 p。做好了回 None；沒做好兩份都不動，回 (原因, 是不是庫裡那份比較新)。
+    vault 是 _Vault：上次抄回後本機沒再變過的，以庫裡為準——內容不同用庫裡的；庫裡沒有是刪掉的，本機跟著丟；說不準就留著。
+    pointer：CURRENT 那份，庫裡比較新就用庫裡的，不算兩份不一樣（不然每次跑 kb moved 都會報它）。"""
+    import shutil
+    import stat
+    tmp = q.with_name(q.name + ".tmp")
+    try:
+        same = vault.unchanged(p)
+        try:
+            theirs = q.stat()  # 不用 is_file：讀取出錯不能當成沒有
+        except FileNotFoundError:
+            theirs = None
+        if theirs is None:
+            if not (vault.mostly_there(p) if same else vault.readable):
+                return "庫裡沒有這份，說不準是刪掉的還是讀不到", False
+            copy = not same
+        elif _same_content(p, q):
+            copy = False
+        elif same:
+            with open(q, "rb") as f:  # 讀得到才算數：雲端還沒下載、讀不了的走下面的 OSError，本機留著
+                f.read(1)
+            copy = False
+        else:
+            copy = theirs.st_mtime < p.stat().st_mtime
+            if not copy and not pointer:
+                return "兩份內容不一樣，庫裡那份比較新", True
+        if copy:
+            q.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(p, tmp)  # 先寫旁邊再換：抄到一半斷掉不會弄壞庫裡原本那份
+                os.replace(tmp, q)
+            finally:
+                tmp.unlink(missing_ok=True)
+            if not _same_content(p, q):
+                return "抄過去的內容對不上", False
+        os.chmod(p, stat.S_IREAD | stat.S_IWRITE)  # 唯讀原檔的備份也是唯讀，不改刪不掉
+        p.unlink()
+        return None
+    except (FileExistsError, NotADirectoryError):
+        return "庫裡的資料夾建不起來", False
+    except PermissionError:
+        return "檔案正被別的程式用著，或沒有權限", False
+    except OSError as e:
+        return f"讀不到或寫不進去（{e.strerror or type(e).__name__}）", False
+
+
+def _local_files(vault, onerror=None):
+    """本機那份裡的檔（LOCAL_DIRS 底下、不含 .lock、.tmp）：[(實際路徑, 相對路徑)]。列不出來的夾交給 onerror。"""
+    from kb._lib.paths import long_path
+    root = long_path(local_dir(vault))  # 回合備份的路徑很長，不加前綴的會讀不到
+    return [(Path(here, n), Path(os.path.relpath(os.path.join(here, n), root)).as_posix())
+            for d in LOCAL_DIRS if os.path.isdir(os.path.join(root, d))
+            for here, _dirs, names in os.walk(os.path.join(root, d), onerror=onerror)
+            for n in names if not n.endswith((".lock", ".tmp"))]
+
+
+def stranded(vault):
+    """這台沒在用本機那份、裡面卻還有檔：[相對路徑]（只讀）。這些不在庫裡的清理範圍內（B-869）。"""
+    return [] if local_on(vault) else [rel for _p, rel in _local_files(vault)]
+
+
+def _stop_local(vault):
+    """不再拿本機那份當準：.ready 換成 .leaving。先放再拿掉：中途斷掉，下次還認得沒抄完。"""
     local = local_dir(vault)
-    if (local / READY).is_file():
-        _copy_tree(local, machine_dir(vault), False)
-    drop_local(vault, deep=False)
+    (local / LEAVING).write_text("", encoding="utf-8")
+    (local / READY).unlink(missing_ok=True)
+    _LOCAL.pop(("on", str(vault), os.environ.get(HOME_ENV)), None)
+
+
+def leave_local(vault):
+    """知識庫搬離 Drive（kb moved）：本機那份抄回庫裡（不刪庫裡的），之後照舊寫庫裡。核對過一份才丟一份，沒抄成的留在這台（B-869）；
+    上次抄回後沒再變過的以庫裡為準（_give_back），庫裡刪掉的不會抄回去。
+    回留下的：[{"path": 相對路徑, "why": 原因, "conflict": 兩份不同、庫裡比較新}]；全部抄好回 []。"""
+    from kb._lib.paths import long_path
+    local = local_dir(vault)
+    if not (local / READY).is_file() and not (local / LEAVING).is_file():
+        drop_local(vault)  # 還沒備好的是從庫裡抄來的半份，庫裡都有
+        return []
+    _stop_local(vault)
+    left = []
+
+    def unread(e):
+        left.append({"path": Path(os.path.relpath(e.filename, long_path(local))).as_posix(), "why": "資料夾列不出來", "conflict": False})
+    remote = Path(long_path(machine_dir(vault)))
+    there = _Vault(Path(long_path(local)), remote)
+    for p, rel in _local_files(vault, unread):
+        bad = _give_back(p, remote / rel, there, rel == CURRENT)
+        if bad:
+            left.append({"path": rel, "why": bad[0], "conflict": bad[1]})
+    if not left:
+        drop_local(vault)
+    return left
 
 
 def spawn_sync(vault):
-    """背景開 kb machine sync、不等（開場與每句結束叫）；不在 Drive 上不開。回有沒有開。"""
+    """背景開 kb machine sync、不等（開場與每句結束叫）；不在 Drive 上不開。回有沒有開。
+    設定關掉了、本機那份還備好著：從這裡起對話寫庫裡，標成沒抄完；之後設回 1 才會先比內容、不拿本機舊的蓋（B-878）。"""
     if not wanted(vault):
+        if (local_dir(vault) / READY).is_file():
+            _stop_local(vault)
         return False
     if os.environ.get("WIKI_WITH_WILLY_NO_BACKGROUND"):  # 測試：就地跑
         sync_local(vault)
@@ -460,13 +646,13 @@ def spawn_sync(vault):
     return True
 
 
-def drop_local(vault, deep=True):
-    """庫裡那份被換掉了（還原備份）：丟掉本機那份，下次背景重抄（不然本機舊的會蓋回去）。deep=False 不走長路徑，太深的刪不到、留著。"""
+def drop_local(vault):
+    """庫裡那份被換掉了（還原備份）：丟掉本機那份，下次背景重抄（不然本機舊的會蓋回去）。"""
     import shutil
     d = local_dir(vault)
     if d.is_dir():
         from kb._lib.paths import long_path
-        shutil.rmtree(long_path(d) if deep else d, ignore_errors=True)
+        shutil.rmtree(long_path(d), ignore_errors=True)
     _LOCAL.pop(("on", str(vault), os.environ.get(HOME_ENV)), None)
 
 

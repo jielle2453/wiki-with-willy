@@ -77,8 +77,16 @@ def status_lines(vault, source, session_id=None):
     kb 行之後：這台今天第一次（env.json 的 daily_done 不是今天）才做版本、搬家、日程三行與背景健檢（放寬丙 3b）；
     變動、卡、標籤、設定檔、找不到的來源與整理提示都挪到每句開頭（hooks/turn.py）。"""
     out = [line_kb(vault)]
+    first = None
+    if source != "compact":
+        try:
+            first = _checks.line_first(vault)  # 要在 daily_lines 記 daily_done 之前
+        except Exception as e:  # noqa: BLE001
+            _log_vault(vault, e)
     if _checks.daily_pending(vault):
         out += _checks.daily_lines(vault)
+    if first:
+        out.append(first)
     try:
         who = _checks.line_who(vault)  # 多人而這台沒記是誰（D-286）；每句開頭也會叫，同一個對話只講一次
     except Exception as e:  # noqa: BLE001

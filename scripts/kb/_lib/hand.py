@@ -11,6 +11,7 @@ import copy
 import difflib
 
 from kb._lib import ledger, renders
+from kb._lib.io import NotSaved
 
 KEEP_FAILED = renders.KEEP_FAILED
 UNRECOGNIZED = "unrecognized"  # 認手改時出錯：她那份存了、開了 handedit，頁面照常重寫（裁定 22）
@@ -66,6 +67,15 @@ def is_empty(got):
     return not any(got.get(k) for k in ("checked", "removed", "changed_date", "add", "drop"))
 
 
+NOT_KEPT_LINE = "她在{page}改的還沒存進去（檔正被別的程式用著），她寫的還留在那頁上，下次會再試：跟她說一句。"
+
+
+def not_kept(vault, rel, e):
+    ledger.log_error(vault, f"{rel} 她那份沒存成，這次不重寫：{type(e).__name__}: {e}", source="renders")
+    ledger.say_later(vault, f"keep:{rel}", NOT_KEPT_LINE.format(page=page_name(rel)))
+    return KEEP_FAILED
+
+
 def consume(vault, rel, hers, base_text, lines, known_ids, apply_fn, ignore_sections=(), state=None, skip=None):
     """在鎖裡（呼叫端拿著）處理她那份：回 None（沒有要做的）、KEEP_FAILED（她那份沒存成，這次不重寫）或報告
     {"applied": [句子], "carried": [認不出的字], "dropped": 幾筆不用了, "saved": 她那份存到哪}。
@@ -77,12 +87,16 @@ def consume(vault, rel, hers, base_text, lines, known_ids, apply_fn, ignore_sect
     try:
         saved = renders.keep(vault, rel, hers)
     except Exception as e:  # noqa: BLE001
-        ledger.log_error(vault, f"{rel} 她那份沒存成，這次不重寫：{type(e).__name__}: {e}", source="renders")
-        return KEEP_FAILED
+        return not_kept(vault, rel, e)
     if state is not None:
         state["saved"] = saved
     applied, extra = apply_fn(got)
-    added, dropped = renders.add_carried(vault, rel, got["add"] + list(extra), drop_ids=got["drop"])
+    new = got["add"] + list(extra)
+    done = renders.add_carried(vault, rel, new, drop_ids=got["drop"]) if new or got["drop"] else ([], [])
+    if done is None:
+        raise NotSaved("renders.json 沒寫成")  # 做在 data 上的由 guarded 退回
+    added, dropped = done
+    ledger.unsay(vault, f"keep:{rel}")
     return {"applied": applied, "carried": [renders.carried_line(c) for c in added], "dropped": len(dropped), "saved": saved}
 
 
@@ -94,6 +108,10 @@ def guarded(vault, rel, hers, data, run, open_item):
     state = {}
     try:
         return run(state)
+    except NotSaved as e:  # 資料與頁面都不動，不能只改一半（B-896）
+        data.clear()
+        data.update(snap)
+        return not_kept(vault, rel, e)
     except Exception as e:  # noqa: BLE001
         data.clear()
         data.update(snap)
@@ -103,8 +121,7 @@ def guarded(vault, rel, hers, data, run, open_item):
             try:
                 saved = renders.keep(vault, rel, hers)
             except Exception as e2:  # noqa: BLE001
-                ledger.log_error(vault, f"{rel} 她那份沒存成：{type(e2).__name__}: {e2}", source="renders")
-                return KEEP_FAILED
+                return not_kept(vault, rel, e2)
         try:
             open_item(saved, renders.mask_diff(vault, {"checked": [], "removed": [], "changed_date": [],
                                                        "other": ["（比對不出改了哪裡）"]}))

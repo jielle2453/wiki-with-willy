@@ -15,9 +15,9 @@ def _sync_untrack():
     """在知識庫裡跑時多一項（D-554 (3)）：被同步追蹤的 willy 檔，同 kb sync untrack --check 那句；只讀、不算進過不過。"""
     try:
         import os
-        from kb import guard
+        from kb._lib import vault_find
         from kb._lib import refresh
-        found = guard.find_vault(os.getcwd())
+        found = vault_find.find_vault(os.getcwd())
         got = refresh.untrack_summary(found) if found else None
         return refresh.check_line(got) if got and got["n"] else None
     except Exception:  # noqa: BLE001  這一項出錯不影響自我檢查

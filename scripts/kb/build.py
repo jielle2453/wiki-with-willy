@@ -101,8 +101,8 @@ def _vault(cwd):
 
 
 def _in_vault(cwd):
-    from kb import guard
-    return (Path(cwd) / ".system").is_dir() or guard.find_vault(str(cwd)) is not None
+    from kb._lib import vault_find
+    return (Path(cwd) / ".system").is_dir() or vault_find.find_vault(str(cwd)) is not None
 
 
 def _facts(cwd, as_json):

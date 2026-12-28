@@ -35,7 +35,7 @@ from socketserver import TCPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from kb._lib import web_access, web_chat, web_machine, web_mcp, web_pages
-from kb._lib.io import read_json, write_json_atomic
+from kb._lib.io import NotSaved, read_json, write_json_atomic
 
 APP = "wiki-with-willy"
 DEFAULT_PORT = web_machine.DEFAULT_PORT
@@ -79,9 +79,9 @@ def switch_path():
     return web_machine.path()
 
 
-def read_switch():
-    """整台的 {"on": bool, "port": int}；檔不在或讀不懂回 None。"""
-    data = web_machine.read()
+def read_switch(strict=False):
+    """整台的 {"on": bool, "port": int}；檔不在或讀不懂回 None（strict：讀不到、讀不懂丟 OSError）。"""
+    data = web_machine.read(strict)
     if not data:
         return None
     port = data.get("port")
@@ -767,7 +767,11 @@ def _warn_once(state, key, text):
 
 def _check(state):
     """回該退出的原因；不用退出回 None。知識庫不見只從清單略過（srv.vaults），伺服器照跑、排程不刪。"""
-    sw = read_switch()
+    try:
+        sw = read_switch(strict=True)
+    except OSError as e:  # 讀不到不是關：這一輪不退出，下一輪再看（B-901）
+        _log(None, f"網頁開關這一輪讀不到，先照開著：{type(e).__name__}: {e}")
+        return None
     if not sw or not sw["on"]:
         return "off"
     if state.get("port") is not None and sw["port"] != state["port"]:
@@ -788,7 +792,7 @@ def _fill_allow(state, now=None):
     state["allow_tried"] = now
     try:
         sync_allow()
-    except web_access.Refused as e:
+    except (web_access.Refused, NotSaved) as e:
         _log(None, f"手機登入的名單讀不到，先照 Cloudflare 的放行，{ALLOW_RETRY // 60} 分鐘後再試：{e}")
 
 
@@ -839,7 +843,7 @@ def _port_busy(port, now=None):
             return
         since = web_machine.read().get("busy_since")
         if not isinstance(since, (int, float)) or isinstance(since, bool):
-            web_machine.update(lambda d: d.update(busy_since=int(now)))
+            web_machine.update_quiet(lambda d: d.update(busy_since=int(now)))
             return
         if now - since < BUSY_PENDING_SECONDS:
             return
@@ -855,7 +859,7 @@ def _started():
     """起來了：關「連接埠被佔」、清舊伺服器佔埠的起算時間。"""
     try:
         if "busy_since" in web_machine.read():
-            web_machine.update(lambda d: d.pop("busy_since", None))
+            web_machine.update_quiet(lambda d: d.pop("busy_since", None))
         vault = web_machine.first_vault()
         if vault is not None:
             from kb._lib import schedule
@@ -875,7 +879,7 @@ def serve(port=None, task=None, interval=CHECK_SECONDS):
     sw = read_switch()
     if not sw or not sw["on"]:  # 關著（或排程沒刪成）：不起來，免得每分鐘開 60 秒又停
         if "busy_since" in web_machine.read():  # 關著時不再等舊伺服器：之後再開重新算 10 分鐘
-            web_machine.update(lambda d: d.pop("busy_since", None))
+            web_machine.update_quiet(lambda d: d.pop("busy_since", None))
         return 0
     follow = port is None
     if follow:

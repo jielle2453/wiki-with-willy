@@ -12,7 +12,7 @@ from datetime import date
 from pathlib import Path
 
 from kb._lib import vaults
-from kb._lib.io import FileLock, read_json, write_json_atomic
+from kb._lib.io import NotSaved, edit_json, settled, write_json_atomic
 from kb._lib import machine
 
 SCHEMA = 1
@@ -29,24 +29,40 @@ def path():
     return vaults.path().with_name("web.json")
 
 
-def read():
+def read(strict=False):
+    """沒有檔回 {}。讀不到、讀不懂先重讀（io.settled）；還是不行回 {}，strict 時丟 OSError（讀不到不是關，B-901）。"""
     try:
-        data = read_json(path())
-    except (OSError, ValueError):
+        data, bad = settled(path(), lambda d: isinstance(d, dict))
+        if bad:
+            raise OSError(f"{path().name} 讀不懂")
+    except OSError:
+        if strict:
+            raise
         return {}
-    return data if isinstance(data, dict) else {}
+    return data or {}
 
 
 def update(fn):
-    """鎖裡讀、fn(data) 改、寫回；回寫進去的 data。"""
-    p = path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(p.with_name(p.name + ".lock")):
-        data = read()
+    """鎖裡讀、fn(data) 改、寫回；回寫進去的 data。讀不到、寫不進、等不到鎖丟 NotSaved，設定沒動（B-896）。"""
+    def change(data):
+        data = data or {}
         fn(data)
         data["schema"] = SCHEMA
-        write_json_atomic(p, data)
         return data
+    new, kept, day = edit_json(path(), change, lambda d: isinstance(d, dict), lambda: vaults.broken_copy(path()), vaults.lock_of(path()))
+    if kept:
+        from kb._lib import ledger
+        ledger.rebuilt(None, "這台電腦的網頁設定（連接埠、手機網址，可能要重新設）", "web.json", kept, day, "web")
+    return new
+
+
+def update_quiet(fn):
+    """程式自己記的（沒接上的時間、顏色）：這次沒存成只記一行，不擋畫面，下次再記。沒存成回 None。"""
+    try:
+        return update(fn)
+    except NotSaved as e:
+        _log(None, str(e))
+        return None
 
 
 def _log(vault, text):
@@ -59,10 +75,9 @@ def _log(vault, text):
 def vault_switch(vault):
     """庫自己的 web.json（舊的整份或新的 {"on"}）；沒有或讀不懂回 {}。"""
     try:
-        data = read_json(machine.at(vault, VAULT_REL))
-    except (OSError, ValueError):
+        return settled(machine.at(vault, VAULT_REL), lambda d: isinstance(d, dict))[0] or {}
+    except OSError:
         return {}
-    return data if isinstance(data, dict) else {}
 
 
 def vault_on(vault):
@@ -101,9 +116,9 @@ def mcp_vaults():
 
 def is_vault(p):
     """p 本身是知識庫（往上找到外層的庫不算）。"""
-    from kb import guard
+    from kb._lib import vault_find
     try:
-        found = guard.find_vault(str(p))
+        found = vault_find.find_vault(str(p))
     except OSError:
         return False
     return found is not None and os.path.normcase(os.path.realpath(found)) == os.path.normcase(os.path.realpath(p))
@@ -149,7 +164,7 @@ def unreachable(now=None):
     since = since if isinstance(since, dict) else {}
     want = {k: since.get(k, now) for k in gone}
     if want != since:
-        update(lambda d: d.__setitem__("away_since", want))
+        update_quiet(lambda d: d.__setitem__("away_since", want))
     return [p for k, p in gone.items() if now - want[k] <= AWAY_DAYS * 86400]
 
 
@@ -176,8 +191,11 @@ def colors(keys):
                 free = [x for x in PALETTE if x not in used]
                 c[k] = free[0] if free else PALETTE[len(c) % len(PALETTE)]
         data["colors"] = c
-    got = update(fill)["colors"]
-    return {k: got[k] for k in keys}
+    got = update_quiet(fill)
+    if got is None:  # 沒存成：這次先照同一套算法給
+        got = {"colors": dict(have)}
+        fill(got)
+    return {k: got["colors"][k] for k in keys}
 
 
 def set_color(v, color):

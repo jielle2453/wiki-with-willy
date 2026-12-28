@@ -11,7 +11,8 @@ import json
 import os
 from pathlib import Path
 
-from kb import guard, journal_cli
+from kb import journal_cli
+from kb._lib import vault_find
 from kb._lib import source_edit as se
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
@@ -50,7 +51,7 @@ def add_arguments(sub):
 
 
 def _vault(args):
-    found = guard.find_vault(args.vault or os.getcwd())
+    found = vault_find.find_vault(args.vault or os.getcwd())
     return Path(os.path.realpath(str(found))) if found is not None else None
 
 

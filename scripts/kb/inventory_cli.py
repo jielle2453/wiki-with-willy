@@ -11,7 +11,8 @@ import os
 import time
 from pathlib import Path
 
-from kb import guard, journal_cli
+from kb import journal_cli
+from kb._lib import vault_find
 from kb._lib import changes_list, env, inventory, turn
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
@@ -42,7 +43,7 @@ def add_arguments(sub):
 
 
 def find_vault(args):
-    found = guard.find_vault(getattr(args, "vault", None) or os.getcwd())
+    found = vault_find.find_vault(getattr(args, "vault", None) or os.getcwd())
     return Path(os.path.realpath(str(found))) if found is not None else None
 
 

@@ -33,6 +33,8 @@ import threading
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 from kb._lib import machine
+from kb._lib.io import NOT_SAVED, NotSaved
+from kb._lib.paths import bare, reach
 
 KB_TIMEOUT = 60
 KB_PARALLEL = 4
@@ -91,6 +93,8 @@ CHANGED = "情況變了：{}"
 STATUS_SAID = {"done": "已經做完了", "cancelled": "已經取消了", "open": "又打開了"}
 UPLOAD_OK = "已放進暫存區，AI 會接著整理"
 CHAT_UPLOADED = "我從網頁傳了 {n} 個檔到暫存區：{names}"
+UPLOAD_HAVE = "這份之前收過了：{where}"
+CHAT_HAVE = "我從網頁傳了「{name}」，這份之前收過，在 {where}；直接用那一份，不用請我重傳"
 BAD_ZONES = ("Z7", "Z10", "Z10b", "Z11", "Z13")
 INLINE_TYPES = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                 ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp"}  # SVG 不 inline（裡面可以有程式）
@@ -220,6 +224,7 @@ def route(handler, method, path, query):
         return True
     if path in ("/api/vaults/color", "/api/vaults/main"):
         if method != "POST":
+            _drain(handler)
             handler.close_connection = True
             _send(handler, 405, b"", "text/plain; charset=utf-8", {"Allow": "POST"})
         elif path.endswith("/color"):
@@ -239,6 +244,7 @@ def route(handler, method, path, query):
         return True
     if path in gets or path in posts:
         allow = ", ".join(m for m, t in (("GET", gets), ("POST", posts)) if path in t)
+        _drain(handler)  # 沒讀的本文留在連線上，Windows 關連線送 RST，用戶端讀不到 405（B-901）
         handler.close_connection = True
         _send(handler, 405, b"", "text/plain; charset=utf-8", {"Allow": allow})
         return True
@@ -413,10 +419,32 @@ def _agenda(handler, vault, params):
                     links[k] = None
     if isinstance(got.get("conflicts"), list):
         got["conflicts"] = [c for c in got["conflicts"] if not isinstance(c, dict) or c.get("id") in seen]
+    _doc_files(vault, got["items"])
     got["members"] = people.members(vault) if people.multi(vault) else []
     got["unassigned"] = _unassigned(vault) if got["members"] else []
     got["me"] = people.me(vault)  # 「詳細」區塊：自己的進度留言才給拿掉鈕（單人 None＝都是自己的）
     _json(handler, 200, got)
+
+
+def _doc_files(vault, items):
+    """有附件的件多 doc_files：[{id, name, url, closed}]（B-901）——檔名照清冊；線上文件給網址；說過不讀的 closed、不給名字。
+    清冊讀不到就不加，網頁照編號顯示。"""
+    from kb._lib import agenda, inventory
+    mine = {i: [d for d in i_docs if isinstance(d, str) and _FID.match(d)]
+            for i, i_docs in enumerate(x.get("docs") if isinstance(x.get("docs"), list) else [] for x in items)}
+    if not any(mine.values()):
+        return
+    try:
+        by_id = {e.get("id"): e for e in inventory.load(vault)["entries"]}
+    except (OSError, ValueError):
+        return
+    for i, ids in mine.items():
+        rows = [agenda._doc_row(d, "related", by_id, {})[0] for d in ids]
+        if rows:
+            items[i]["doc_files"] = [
+                {"id": r["id"], "closed": r["status"] == "excluded",
+                 "name": agenda.DOC_EXCLUDED_NAME if r["status"] == "excluded" else (r["path"] or "").rsplit("/", 1)[-1] or r["title"],
+                 "url": r["uri"] if re.match(r"https?://", r["uri"] or "") else None} for r in rows]
 
 
 def _pending(handler, vault, params):
@@ -520,11 +548,11 @@ def resolve_page(vault, rel):
         return None
     real_v, vault_n, sources = _guard_ctx(vault)
     text = machine.legacy_to_new(vault, text)  # 系統/日程.md、總目錄.md 是這台夾裡那份（#110）
-    target = os.path.realpath(os.path.join(real_v, text))
+    target = bare(os.path.realpath(reach(os.path.join(real_v, text))))  # 深的路徑也要解開連結再比；比對不帶前綴（D-614）
     target_n = paths.normalize(target, None)
     if not paths.inside(target_n, vault_n) or target_n == vault_n:
         return None
-    if not target.lower().endswith(".md") or not os.path.isfile(target):
+    if not target.lower().endswith(".md") or not os.path.isfile(reach(target)):
         return None
     rel_out = machine.logical(os.path.relpath(target, real_v).replace("\\", "/"))  # 網頁照舊寫法認頁（#110）
     if rel_out.lower() in ROOT_HIDDEN:
@@ -563,6 +591,7 @@ def _page(handler, vault, params):
         _error(handler, 404)
         return
     target, rel = got
+    target = reach(target)
     if os.path.getsize(target) > PAGE_MAX:
         _error(handler, 404)
         return
@@ -1296,7 +1325,11 @@ def _upload(handler, vault, params):
     res = dict(payload) if isinstance(payload, dict) else {}
     items = [i for i in res.get("items") or [] if isinstance(i, dict)]
     res.update(ok=ok, message=UPLOAD_OK if ok else (next((i.get("said") for i in items if i.get("said")), None) or msg))
-    if ok:
+    have = next((i.get("path") for i in items if i.get("result") in ("have", "reading") and i.get("path")), None) if ok else None
+    if have:  # 內容一樣的收過了：沒有放進暫存區，不說送出了（B-901）
+        res.update(have=have, message=UPLOAD_HAVE.format(where=have))
+        _tell_chat(handler, CHAT_HAVE.format(name=name, where=have))
+    elif ok:
         _tell_chat(handler, CHAT_UPLOADED.format(n=1, names=name))
     _json(handler, 200, res)
 
@@ -1333,7 +1366,11 @@ def _vault_color(handler):
     if v not in handler.server.vaults():
         _error(handler, 404, "no_vault")
         return
-    web_machine.set_color(v, color)
+    try:
+        web_machine.set_color(v, color)
+    except NotSaved:
+        _error(handler, 503, NOT_SAVED)
+        return
     _json(handler, 200, {"ok": True})
 
 
@@ -1351,7 +1388,11 @@ def _vault_main(handler):
     if v not in handler.server.vaults():
         _error(handler, 404, "no_vault")
         return
-    web_machine.set_main(v)
+    try:
+        web_machine.set_main(v)
+    except NotSaved:
+        _error(handler, 503, NOT_SAVED)
+        return
     _json(handler, 200, {"ok": True})
 
 

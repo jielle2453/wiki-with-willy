@@ -336,6 +336,19 @@ def _entities_or_none(vault):
 NO_FP = "-"  # link 條目還沒有下載的檔、沒有指紋時卡上寫的（空值會被讀成清單）
 
 
+def _header_fp(entry):
+    """檔頭「指紋」「內容指紋」用哪一筆：做卡讀的是這台那份，新內容還在別台時記較早那筆，檔到了才會再列重做（D-632 裁定 1）。"""
+    from kb._lib import inventory
+    return inventory.older_here(entry) or (entry.get("fingerprints") or [{}])[-1]
+
+
+def _made_from_older(entry, front):
+    """卡是照這台那份較早的內容做的（新內容還在別台）：寫卡時的檢查認這個值，todo 與 card_state 照舊拿現行的比。"""
+    from kb._lib import inventory
+    fp = inventory.older_here(entry)
+    return fp is not None and (front.get("指紋"), front.get("內容指紋")) == (fp.get("sha256"), fp.get("text_sha256"))
+
+
 def current_fp(entry):
     """卡上「指紋」該是的值：現行指紋的 sha256；link 條目還沒有指紋回 -。"""
     fp = (entry.get("fingerprints") or [{}])[-1]
@@ -366,12 +379,12 @@ def header_for(vault, sources, entry, today=None, ent_data=False):
     today 是 YYYY-MM-DD，沒給用今天；ent_data 是 entities.load 的結果（沒給自己讀）。"""
     if ent_data is False:
         ent_data = _entities_or_none(vault)
-    fp = (entry.get("fingerprints") or [{}])[-1]
+    fp = _header_fp(entry)
     front = {
         "編號": entry["id"],
         "出處": ORIGIN_TEXT.get(entry.get("origin"), entry.get("origin", "")),
         "原檔": [loc.get("uri", "") for loc in entry.get("locations") or []],
-        "指紋": current_fp(entry),
+        "指紋": current_fp(dict(entry, fingerprints=[fp])),
     }
     if intake_text(entry) is not None:  # 印的順序照 KEYS：出處的下一行
         front["收件"] = intake_text(entry)
@@ -518,7 +531,7 @@ def problems(vault, rel, front, entries_by_id, sources=None, ent_data=False, pro
         sources = sources_lib.load(vault)
     max_chars = config.get(vault, "card_title_max_chars")
     out = []
-    if front["指紋"] != current_fp(entry) and not inventory.same_content(entry, front):
+    if front["指紋"] != current_fp(entry) and not inventory.same_content(entry, front) and not _made_from_older(entry, front):
         out.append(("fingerprint", "指紋不是現行的，重跑 kb cards todo 拿新檔頭"))
     want = ORIGIN_TEXT.get(entry.get("origin"), entry.get("origin"))
     if front["出處"] != want:
@@ -899,9 +912,9 @@ def seen(vault, sources, fid, turn_id):
     entry = next(e for e in inventory.load(vault)["entries"] if e.get("id") == fid)
     if entry.get("card_mode") != POINTER:
         raise CardRefused("這份不是指路卡，沒有要看的差別")
-    fp = (entry.get("fingerprints") or [{}])[-1]
+    fp = _header_fp(entry)  # 看的是這台那份：別台的新內容還沒到就不能記成看過
     text = _read(vault, card["path"])
-    new = set_front_value(text, "指紋", current_fp(entry))
+    new = set_front_value(text, "指紋", current_fp(dict(entry, fingerprints=[fp])))
     new = set_front_value(new, "內容指紋", fp.get("text_sha256") or None)
     changed = []
     if new != text:
@@ -950,7 +963,7 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
     missing_open = {first_file(i): i for i in opened if i.get("kind") == "missing_file"}
     groups, broken = _scan_groups(vault, deadline)
     out = {"new": [], "stale": [], "moved": [], "duplicates": [], "orphans": [], "unreadable": [], "missing": [],
-           "skipped": dict({k: 0 for k in SKIPPED_READS}, skipped=0), "broken": list(broken), "pdf_restored": restored,
+           "skipped": dict({k: 0 for k in SKIPPED_READS}, behind=0, skipped=0), "broken": list(broken), "pdf_restored": restored,
            "unlinked": [], "missing_types": {}, "unbacked": 0, "pointer_changed": []}
     data, out["profile_missing"] = _profile_or_default(vault)
     out["profile"] = profile.card_types_for_todo(data)
@@ -1026,6 +1039,8 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
             continue  # 原檔在別台、這台讀不到：留給有檔的那台重做（B-932）
         elif entry.get("archived") and ("fingerprint" in names or redo):
             continue  # 封存的：不重做、不算份數（放寬丙 12，D-332）
+        elif inventory.behind(entry) and not redo and card_state(vault, entry, keep) == "changed":
+            out["skipped"]["behind"] += 1  # 新內容在別台、還沒同步到：不拿舊內容重做，檔到了再列（B-942、D-632）
         elif "fingerprint" in names and not redo and entry.get("card_mode") == "pointer":  # 指路卡：不重做，交 AI 看差別（放寬丙 11）
             out["pointer_changed"].append({"id": cid} if light else dict(
                 {"id": cid, "title": _title(keep), "change": change_info(vault, sources, entry, keep, ent_data)},
@@ -1093,7 +1108,7 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
 
 def todo(vault, sources, tell_all=True):
     """讀清冊 active 條目、卡與待處理，分 new、stale、moved、duplicates、broken、orphans、unreadable、missing、skipped（D-104）；
-    skipped 多一鍵 skipped（設定檔說不整理、清冊記了 skip_kind 的份數，D-113），另帶 profile 塊（卡型、段落、個資種類、型別、
+    skipped 多兩鍵：skipped（設定檔說不整理、清冊記了 skip_kind 的份數，D-113）、behind（新內容在別台、還沒同步到這台，D-632），另帶 profile 塊（卡型、段落、個資種類、型別、
     每類段落、關於你）。實體與綜合卡第 4 點：多 unlinked（第一版的卡、待補型別後來進了型別表的卡）、missing_types、
     synthesis_new／stale／broken、entity_drift（後四桶由 synthesis.buckets 給）與 entities（active、removed 的名稱），
     日程第 5 點：多 agenda_recheck（出處卡重做後待重對的日程條目）與 agenda_counts（逾期、今天、接下來）；

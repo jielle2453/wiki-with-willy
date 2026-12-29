@@ -35,7 +35,8 @@ from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
 SKIPPED_TEXT = (("credential", "檔名像密碼或金鑰"), ("placeholder", "只在雲端"), ("too_large", "太大"),
-                ("error", "讀不到"), ("elsewhere", "檔在別台電腦"), ("skipped", "依設定不整理"))
+                ("error", "讀不到"), ("elsewhere", "檔在別台電腦"), ("behind", "新內容在別台、還沒同步到"),
+                ("skipped", "依設定不整理"))
 NOT_SEEN_HERE = "這台電腦沒有過這份檔，檔可能還在別台，不能拿掉卡"
 UNATTENDED_DROP = "現在沒有人在，不拿掉卡，留到有人在的時候再處理"
 PROFILE_MISSING = "客戶設定檔讀不到，卡型用預設"

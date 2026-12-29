@@ -74,6 +74,7 @@ FOLLOW = {"agenda": {"date": "round"}}  # 自動移（同一行把 round 加大�
 SPLIT = ("inventory", "pending", "profile")
 # kb versions overwritten 預設不列、--kind 指名才列的種類（#78 第二輪裁定 2）：每台自己算、自己寫的，兩台來回寫各自的值不是誰蓋掉誰講的話
 OVERWRITTEN_ASK = ("inventory", "card_base", "pending")
+LOCAL_LOC = ("size", "mtime", "fp")  # 清冊位置只記在這台的欄；fp 是這台那份檔對到哪一筆指紋（D-632）
 LOCAL_PROFILE = ("md_sha256",)  # 設定檔 md 這台渲染出的指紋：md 不進 git、每台自己畫（#42），比手改要用這台的
 LOCAL_PENDING_KINDS = ("missing_file", "unreadable")  # 原檔不見、讀不到：看這台的掃描，只開在本機
 RETRACT = {k: v[3] for k, v in KINDS.items()}
@@ -258,9 +259,9 @@ def _split(kind, doc):
         locs, plain = {}, []
         for L in e.get("locations") or []:
             if isinstance(L, dict):
-                if "size" in L or "mtime" in L:
-                    locs[L.get("uri")] = {k: L[k] for k in ("size", "mtime") if k in L}
-                plain.append({k: v for k, v in L.items() if k not in ("size", "mtime")})
+                if any(k in L for k in LOCAL_LOC):
+                    locs[L.get("uri")] = {k: L[k] for k in LOCAL_LOC if k in L}
+                plain.append({k: v for k, v in L.items() if k not in LOCAL_LOC})
             else:
                 plain.append(L)
         if "locations" in e:
@@ -297,7 +298,7 @@ def _join(vault, kind, doc):
             e["status"] = "missing"
         if "locations" in e:
             locs = loc.get("locs") or {}
-            e["locations"] = [{"uri": L.get("uri"), **locs.get(L.get("uri"), {}), **{k: v for k, v in L.items() if k != "uri"}}
+            e["locations"] = [{"uri": L.get("uri"), **locs.get(L.get("uri"), {}), **{k: v for k, v in L.items() if k not in ("uri", "fp")}}
                               if isinstance(L, dict) else L for L in e["locations"]]
     doc[key] = rows
     return doc
@@ -2273,6 +2274,39 @@ def field_writers(vault, kind, rid):
         for k in list(row.get("set") or {}) + list(row.get("unset") or []):
             out[k] = row.get("by")
     return out
+
+
+def location_owners(vault, ids):
+    """清冊這幾筆的每個位置是哪一台登記的：{編號: {位置鍵: 台代號}}。照合併的順序走，看誰的行先帶進這個位置；
+    之後別台改同一欄（多記一個位置）不算它登記的，拿掉過再放回來的算放回來那台（D-632）。"""
+    from kb._lib.inventory import uri_key
+    ids, rows, out = set(ids), [], {}
+    for f in _files(vault, "inventory"):
+        rows += [r for _i, r in _good_rows(vault, f, "inventory") if r.get("id") in ids and r.get("op") != "mask"]
+    for row in sorted(rows, key=lambda r: (_seq(r), str(r.get("by", "")))):
+        locs = (row.get("set") or {}).get("locations")
+        if isinstance(locs, list):
+            was = out.get(row["id"], {})
+            keys = [uri_key(L.get("uri", "")) for L in locs if isinstance(L, dict)]
+            out[row["id"]] = {k: was.get(k, row.get("by")) for k in keys}
+    return out
+
+
+def last_write(vault, machine_id):
+    """那一台最後一次寫流水檔的時間（全部種類，看行裡的 at，不看檔案時間）；沒寫過、讀不懂回 None（D-632）。"""
+    from datetime import datetime
+    last = None
+    for kind in KINDS:
+        path = stream_dir(vault, kind) / f"{machine_id}.jsonl"
+        if not path.is_file():
+            continue
+        for _i, row in _read_file(vault, path):
+            try:
+                at = datetime.fromisoformat(row["at"]).replace(tzinfo=None)
+            except (KeyError, TypeError, ValueError):
+                continue
+            last = at if last is None or at > last else last
+    return last
 
 
 def line_effects(vault, kind, rid, seq, by):

@@ -28,6 +28,8 @@
   "background_scan_minutes": 10,
   "auto_ingest_minutes": 0,
   "auto_ingest_model": "default",
+  "auto_ingest_quiet_minutes": 10,
+  "_why_auto_ingest_quiet_minutes": "自動整理（沒有人在的那種）不做幾分鐘內還改過的檔，等它停下來下一輪再做（D-638）：還在寫的半成品不進卡；0 是關掉；對話裡說整理不受影響",
   "_why_auto_ingest_model": "定時自動整理用的模型（#114、D-594）：default 不帶 --model（跟這台 claude 預設一樣）、sonnet（較省）、opus；kb config set auto_ingest_model 改",
   "_why_auto_ingest_minutes": "定時自動整理（B-821）：電腦排程每幾分鐘看一次，有新檔或改過的檔就在背景跑 claude -p 整理，要問人的留到下次對話；0 是關（預設），kb auto-ingest on [--minutes 10～1440，預設 30]／off 改它並建或刪排程",
   "_why_background_scan_minutes": "電腦排程每幾分鐘在背景比一次資料夾（kb changes --background），每句開頭只讀它的結果、不自己比（D-536）；0 是關，每天第一句會把排程刪掉",

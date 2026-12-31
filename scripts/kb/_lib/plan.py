@@ -90,7 +90,7 @@ UNREADABLE_ADVICE = (
     ("線上文件打不開", "到 claude.ai 確認那份還在、有分享給這個帳號，或跟我說先跳過"),  # B-415：kb cards unreadable 記的
 )
 SKIPPED_TEXT = (("credential", "檔名像密碼或金鑰"), ("placeholder", "只在雲端"), ("too_large", "太大"),
-                ("error", "讀不到"), ("elsewhere", "檔在別台電腦"), ("behind", "新內容在別台、還沒同步到"))
+                ("error", "讀不到"), ("elsewhere", "檔在別台電腦"), ("behind", "新內容在別台、還沒同步到"), ("still_writing", "剛改過、下一輪再整理"))
 CLOUD_SENTENCE = "請在檔案上按右鍵選保留在這台電腦上，我再整理"
 
 

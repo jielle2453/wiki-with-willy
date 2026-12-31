@@ -68,6 +68,29 @@ def changes_count(vault):
     return {k: len(report[k]) for k in CHANGED if report[k]}
 
 
+JUST_TOUCHED = "檔案剛改過，下一輪再整理"
+
+
+def _nothing_but_just_touched(vault):
+    """D-638 裁定 6：新變動全是剛改過、這輪本來就不做的檔，清冊也沒有別的待做；叫了 Claude 也沒事做。
+    還有別的變動、或判斷不出來都回 False（照舊叫，寧可多花一次也不漏做）。"""
+    from kb._lib import cards
+    try:
+        minutes = config.get(vault, "auto_ingest_quiet_minutes")
+        if minutes <= 0:
+            return False
+        src = sources_lib.load(vault)
+        report = inventory.scan(vault, src, quick=True)
+        uris = report["added"] + report["modified"]
+        if report["incomplete"] or report["moved"] or report["missing"] or not uris:
+            return False
+        if not all(cards._still_writing(vault, src, {"locations": [{"uri": u}]}, minutes) for u in uris):
+            return False
+        return not _measure(vault)[0]  # 不記進 seen：這輪沒做事，不能把日程上「上次沒跑完」標成處理好了
+    except Exception:  # noqa: BLE001  判斷不出來照舊叫
+        return False
+
+
 EXTRA_ENV = "WILLY_AUTO_CLAUDE_ARGS"  # 開發測試用：JSON 清單接在 claude 參數後（例如 --plugin-dir 指到工作樹）
 
 
@@ -256,6 +279,8 @@ def _round(vault, seen):
     if batches.busy_any(vault):
         seen["busy"] = True  # 有對話在整理：日程不動（review，不把上一輪記的失敗標完成）
         return dict({"result": "skip", "why": "有對話正在整理"}, **got)
+    if changed and _nothing_but_just_touched(vault):
+        return dict({"result": "skip", "why": JUST_TOUCHED}, **got)
     row = dict(_claude(vault), **got)
     if row.get("result") == "ran":
         row["ver"] = _version()  # 裁定 7：沒進展的基準只認同版記的

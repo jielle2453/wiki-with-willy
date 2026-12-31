@@ -696,6 +696,20 @@ def not_for_card(vault, sources, entry):
     return zone in convert.NOT_CARD_ZONES
 
 
+def _still_writing(vault, sources, entry, minutes):
+    """原檔在這台、minutes 分鐘內還改過（D-638）；時間在未來超過這麼久的（時鐘不準、解壓出來的）不算，免得永遠等不到。"""
+    import time
+    from kb._lib import inventory
+    for loc in entry.get("locations") or []:
+        path = inventory.path_of(vault, sources, loc["uri"]) if inventory.is_file_uri(loc.get("uri") or "") else None
+        try:
+            if path is not None and abs(time.time() - reach(path).stat().st_mtime) < minutes * 60:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _profile_or_default(vault):
     """回 (設定檔, 讀不到嗎)：沒檔或壞了用 profile.defaults，製卡者拿到的 profile 塊永遠有東西（客戶設定檔與型別第 5 點）。"""
     try:
@@ -964,8 +978,17 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
     missing_open = {first_file(i): i for i in opened if i.get("kind") == "missing_file"}
     groups, broken = _scan_groups(vault, deadline)
     out = {"new": [], "stale": [], "moved": [], "duplicates": [], "orphans": [], "unreadable": [], "missing": [],
-           "skipped": dict({k: 0 for k in SKIPPED_READS}, behind=0, skipped=0), "broken": list(broken), "pdf_restored": restored,
+           "skipped": dict({k: 0 for k in SKIPPED_READS}, behind=0, skipped=0, still_writing=0), "broken": list(broken), "pdf_restored": restored,
            "unlinked": [], "missing_types": {}, "unbacked": 0, "pointer_changed": []}
+    from kb._lib import batches
+    quiet = config.get(vault, "auto_ingest_quiet_minutes") if batches.unattended() else 0
+
+    def held(entry):
+        """自動整理這輪不做的新檔、改過的檔：剛改過的等下一輪（D-638）；有人的對話照列。"""
+        if quiet <= 0 or entry.get("kind") == "link" or not _still_writing(vault, sources, entry, quiet):
+            return False
+        out["skipped"]["still_writing"] += 1
+        return True
     data, out["profile_missing"] = _profile_or_default(vault)
     out["profile"] = profile.card_types_for_todo(data)
     have_types = {entities.key(t["name"]) for t in data.get("types") or []}
@@ -1042,6 +1065,8 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
             continue  # 封存的：不重做、不算份數（放寬丙 12，D-332）
         elif inventory.behind(entry) and not redo and card_state(vault, entry, keep) == "changed":
             out["skipped"]["behind"] += 1  # 新內容在別台、還沒同步到：不拿舊內容重做，檔到了再列（B-942、D-632）
+        elif ("fingerprint" in names or redo) and held(entry):
+            continue
         elif "fingerprint" in names and not redo and entry.get("card_mode") == "pointer":  # 指路卡：不重做，交 AI 看差別（放寬丙 11）
             out["pointer_changed"].append({"id": cid} if light else dict(
                 {"id": cid, "title": _title(keep), "change": change_info(vault, sources, entry, keep, ent_data)},
@@ -1100,7 +1125,7 @@ def _sort_files(vault, sources, ent_data, entries, restored=0, light=False, dead
         if any(owner.get(inventory.uri_key(loc.get("uri", ""))) != eid for loc in entry["locations"]):
             continue  # 同一份檔由另一筆代表（B-935）
         if (ok and eid not in carded and eid not in unreadable_skip and not entry.get("archived")
-                and not not_for_card(vault, sources, entry)):
+                and not not_for_card(vault, sources, entry) and not held(entry)):
             out["new"].append(work_item(entry, None))
             if entry.get("unbacked"):
                 out["unbacked"] += 1
@@ -1115,6 +1140,7 @@ def todo(vault, sources, tell_all=True):
     日程第 5 點：多 agenda_recheck（出處卡重做後待重對的日程條目）與 agenda_counts（逾期、今天、接下來）；
     entities 塊的事類條目多 progress 與 asked_evidence；agenda_unscanned（D-140）列還沒抽過日期的卡。
     最後併進 plan、asks、tell 三鍵（plan.build，整理 ingest；tell_all 是 False 時 tell 只帶這一回合做了什麼，D-141，kb asks 用）。
+    skipped 的 still_writing 是幾分鐘內還改過、這輪先不做的份數，只有自動整理會有（D-638）。
     筆記清乾淨（D-639）：多 tidy（可以清的舊卡與一檔兩卡的份數、名字）與 dead_links（「相關檔」有連結點不開的實體名稱，sync 會修）。
     不寫檔、不開原檔（kind 只看副檔名，裁定 28）。"""
     from kb._lib import plan

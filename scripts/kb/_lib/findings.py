@@ -317,3 +317,43 @@ def archive(vault, ids, turn_id):
         data["findings"] = [c for c in data["findings"] if c not in moving]
         return len(moving), True
     return _mutate(vault, turn_id, fn)
+
+
+# ---------- 一檔兩卡收掉一張（D-639） ----------
+
+def fresh_ids(vault):
+    """有效而且沒過期的推算編號。"""
+    data, ctx = load(vault), context(vault)
+    return {c.get("id") for c in data["findings"] if c.get("status") == "active" and not stale(vault, c, ctx)}
+
+
+def swap_cards(vault, swap, turn_id, fresh):
+    """依據是收掉那張的改成留下的（封存檔也換）；fresh（動手前沒過期的）因為少掛一張卡而對不上的 mounts_fp 重算，不會因此過期。
+    要在卡、清冊、裁示都改好之後叫。swap 見 inventory.swap_ids。回有沒有改。"""
+    from kb._lib import inventory
+    if not _path(vault).exists():
+        return False
+    ctx = context(vault)
+
+    def move(items):
+        hit = False
+        for c in items:
+            new = inventory.swap_refs(c.get("basis") or [], swap)
+            if new != (c.get("basis") or []):
+                c["basis"], hit = new, True
+        return hit
+
+    def fn(data):
+        hit = move(data["findings"])
+        for c in data["findings"]:
+            if c.get("id") in fresh:
+                now = _hash(_mount_ids(c.get("entities") or [], ctx))
+                if c.get("mounts_fp") != now:
+                    c["mounts_fp"], hit = now, True
+        arch = load_archive(vault)
+        if move(arch["findings"]):
+            from kb._lib import turn
+            turn.backup(vault, ARCHIVE_POSIX, turn_id)
+            write_json_atomic(machine.at(vault, ARCHIVE_POSIX), arch)
+        return hit, hit
+    return _mutate(vault, turn_id, fn)

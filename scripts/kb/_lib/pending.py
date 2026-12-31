@@ -754,3 +754,35 @@ def set_aside_old(vault, days, turn_id, today=None):
             i["set_aside"] = {"at": today, "by": "lint", "fps": _snapshot(vault, i.get("file_ids") or [])}
         return len(hits)
     return _edit(vault, turn_id, change) or 0
+
+
+def swap_cards(vault, swap, turn_id):
+    """一檔兩卡收掉一張（D-639）：每一條（含已關掉的）記的編號換成留下的；換完跟留下那張同一件、又都開著的關掉一條。
+    swap 見 inventory.swap_ids。回有沒有改。"""
+    from kb._lib import inventory, tidy
+    if not _path(vault).exists():
+        return False
+
+    def change(items):
+        moved = []
+        for n, i in enumerate(items):
+            new = {k: v if k == "id" else inventory.swap_ids(v, swap) for k, v in i.items()}
+            if new != i:
+                items[n] = new
+                moved.append(new)
+
+        def same(i):
+            ids = i.get("file_ids") or []
+            return (i.get("kind"), i.get("key"), sorted(ids) if i.get("kind") == "conflict" else ids, i.get("entity_ids") or [])
+        left = [i for i in items if i.get("status") == "open" and not any(i is m for m in moved)]
+        for i in moved:
+            if i.get("status") != "open":
+                continue
+            if i.get("kind") == "conflict" and len(i.get("file_ids") or []) == 1:  # 兩份寫法不同，現在只剩一份
+                _close(i, "done", tidy.DUP_HOW)
+            elif (i.get("key") or i.get("file_ids")) and any(same(i) == same(x) for x in left):  # 手改那種沒有鍵也沒有檔，不能當同一件
+                _close(i, "done", tidy.DUP_HOW)
+            else:
+                left.append(i)
+        return bool(moved)
+    return bool(_edit(vault, turn_id, change))

@@ -491,3 +491,20 @@ def render(vault, turn_id=None, data=None, base=None, hand=None):
         from kb._lib import turn
         turn.backup(vault, MD_POSIX, turn_id)
     return renders.write_page(vault, MD_POSIX, text, lines=item_lines(data, titles, names))
+
+
+def swap_cards(vault, swap, turn_id):
+    """一檔兩卡收掉一張（D-639）：掛著收掉那張的裁示改掛留下的（cards、files，已收回的也換）。swap 見 inventory.swap_ids。回有沒有改。"""
+    from kb._lib import inventory
+    if not _path(vault).exists():
+        return False
+
+    def fn(data):
+        hit = False
+        for it in data["rulings"]:
+            new = {k: f(it[k], swap) for k, f in (("cards", inventory.swap_refs), ("files", inventory.swap_ids)) if it.get(k)}
+            if any(it[k] != v for k, v in new.items()):
+                it.update(new)
+                hit = True
+        return hit, hit
+    return _mutate(vault, turn_id, fn)

@@ -1,6 +1,7 @@
 """清單 1：引用對不上（原 5、14、15）。綜合卡內文的〔f-…〕〔s-…〕〔r-…〕〔c-…〕指到不存在的、已移除的、不採用的，
 或檔案卡「開原檔」連結打不開的卡 → 那張綜合卡標成要更新（出處點不開），整理時改寫。
-「紀事」段只增不改（S-…、synthesis.BASE_HINTS），那裡引用已收回、不採用、取代掉的照舊合理，只有完全不存在的才算；
+「紀事」段只增不改（S-…、synthesis.BASE_HINTS），那裡引用已收回、不採用、取代掉的、原檔刪了而拿掉的卡（清冊 deleted、superseded，
+D-639）照舊合理，只有完全不存在的才算；
 封存檔裡的口述、推算算存在。另數開原檔點不開的卡幾張（數字）。"""
 import os
 import re
@@ -37,12 +38,15 @@ def _known(ctx):
     finds.update({c["id"]: c for c in ctx.findings_archive()["findings"] if c.get("id") and c["id"] not in finds})
     ruls = {r["id"]: r for r in ctx.rulings()["rulings"] if r.get("id")}
     broken = {cid for cid, c in cards.items() if _open_broken(c["front"])}
-    return cards, ruled_out, stmts, finds, ruls, broken
+    gone = {e.get("id") for e in ctx.inventory() if e.get("status") in ("deleted", "superseded")}
+    return cards, ruled_out, stmts, finds, ruls, broken, gone
 
 
 def _problem(cid, history, known):
-    cards, ruled_out, stmts, finds, ruls, broken = known
+    cards, ruled_out, stmts, finds, ruls, broken, gone = known
     if cid.startswith("f-"):
+        if history and cid in gone:
+            return False
         return cid not in cards or cid in broken or (not history and cid in ruled_out)
     if cid.startswith("s-"):
         s = stmts.get(cid)

@@ -2,7 +2,8 @@
 
 todo：讀清冊、卡與待處理現算該做的事，不寫任何檔、不開回合；--json 全列帶 header，人讀照 --limit（預設 ingest_auto_max）。
 sync：moved 的卡搬到現在該在的夾（檔名不變；同夾只改檔頭），原檔清單與開原檔重算、其他行原樣；舊路徑備成 delete、新路徑備成 create。
-drop <編號>：原檔不見（status missing）才做；先備清冊，卡備成 delete 後刪、條目改 deleted、對應 missing_file 待處理 done。
+tidy [--apply]：清舊筆記（原檔早就刪了還留著的卡）與一檔兩卡（D-639），沒帶 --apply 只列、不寫檔不開回合；本體在 _lib/tidy.py。
+drop <編號>：原檔不見（status missing）才做，清冊已經是 deleted、superseded 還有卡的照 tidy 的判斷收；先備清冊，卡備成 delete 後刪、條目改 deleted、對應 missing_file 待處理 done。
 index：手動重渲染總資料夾根的 總目錄.md。sync、drop、index 都把 總目錄.md 備進回合（實作疑義裁定 4）。
 skip <編號> --kind <種類>：客戶設定檔第三節說不整理的種類，清冊記 skip_kind、有卡的拿掉（客戶設定檔與型別第 6 點，D-113）。
 redo <編號>：客戶說卡讀錯了（D-147 第一種），清冊記 redo，下次 todo 把它列進 stale、帶 reason；
@@ -27,7 +28,7 @@ from datetime import date
 from pathlib import Path
 
 from kb import journal_cli
-from kb._lib import agenda, batches, card_base, card_index, cards, config, credentials, findings, inventory, pending, statements, turn
+from kb._lib import agenda, batches, card_base, card_index, cards, config, credentials, findings, inventory, pending, statements, tidy, turn
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb.inventory_cli import NOT_IN_VAULT, find_vault, name_of
@@ -66,6 +67,8 @@ def add_arguments(sub):
     sy = subs.add_parser("sync", help="原檔搬了，卡跟著搬", description="把 todo 裡 moved 的卡搬到原檔現在的位置。")
     dr = subs.add_parser("drop", help="拿掉原檔已刪的卡", description="原檔不見、客戶說刪了，拿掉它的卡。")
     dr.add_argument("id", help="清冊編號（f-…）")
+    ty = subs.add_parser("tidy", help="清舊筆記與重複的筆記", description="原檔早就刪了還留著的卡、同一份檔的兩張卡：沒帶 --apply 只列。")
+    ty.add_argument("--apply", action="store_true", help="照清單清掉（使用者說好才跑）")
     ix = subs.add_parser("index", help="重寫總目錄", description="重寫總資料夾根的 總目錄.md。")
     sk = subs.add_parser("skip", help="記成依設定不整理", description="客戶設定檔說不整理的種類：這份不做卡，有卡的拿掉。")
     sk.add_argument("id", help="清冊編號（f-…）")
@@ -108,7 +111,7 @@ def add_arguments(sub):
     ur = subs.add_parser("unreadable", help="線上文件讀不到，記進待處理", description="只收線上文件（link 條目）。")
     ur.add_argument("id", help="清冊編號（out-… 或 f-…）")
     ur.add_argument("--reason", required=True, help="讀不到的原因，例：線上文件打不開")
-    for p in (td, sy, dr, ix, sk, rd, mt, ed, ls, dp, bt, st, sp, wp, mo, sn, ur):
+    for p in (td, sy, dr, ty, ix, sk, rd, mt, ed, ls, dp, bt, st, sp, wp, mo, sn, ur):
         p.add_argument("--vault", help="總資料夾；沒給就從目前目錄往上找")
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 輸出")
 
@@ -290,12 +293,16 @@ def _sync(vault, as_json, conversation):
         if rebuilt and not (moved or updated or dropped):
             note = "總目錄不見或壞了，重寫了一份"
         journal_cli.record_program_or_warn(vault, note, changed, "cards sync", conversation)
+    fixed = cards.refresh_synthesis(vault, got["dead_links"], turn_id)  # 「相關檔」點不開的連結（D-639）
+    if fixed:
+        journal_cli.record_program_or_warn(vault, f"{len(fixed)} 張綜合卡有點不開的連結，重寫了相關檔",
+                                           [{"path": r, "action": "modify"} for r in fixed], "cards sync", conversation)
     if as_json:
-        print(json.dumps({"moved": moved, "updated": updated, "dropped": dropped, "skipped": skipped},
+        print(json.dumps({"moved": moved, "updated": updated, "dropped": dropped, "skipped": skipped, "relinked": fixed},
                          ensure_ascii=False))
         return 0
     print(f"搬了 {len(moved)} 張卡、更新 {len(updated)} 張卡的原檔位置"
-          + (f"；刪掉同編號的重複卡 {len(dropped)} 張" if dropped else ""))
+          + (f"；刪掉同編號的重複卡 {len(dropped)} 張" if dropped else "") + (f"；修好 {len(fixed)} 張綜合卡點不開的連結" if fixed else ""))
     for line in skipped:
         print(line)
     return 0
@@ -317,6 +324,11 @@ def _drop(vault, fid, as_json, conversation):
         print(f"清冊沒有 {fid}")
         return 3
     status = entry.get("status")
+    if status == "active" and any(t["drop"]["id"] == fid for t in tidy.plan(vault, sources)["twins"]):
+        print(TWIN_DROP)
+        return 3
+    if status in tidy.GONE and fid in cards._scan_groups(vault)[0]:
+        return _drop_old(vault, sources, fid, as_json, conversation)
     if status == "missing" and inventory.never_here(entry) or status == "active" and entry.get("read") == inventory.ELSEWHERE:
         print(NOT_SEEN_HERE)
         return 3
@@ -377,6 +389,88 @@ def _drop(vault, fid, as_json, conversation):
     if cancelled:
         print(f"從這張卡抽的日程 {len(cancelled)} 條改成取消")
     return 0
+
+
+def _drop_old(vault, sources, fid, as_json, conversation):
+    """清冊已經是 deleted、superseded、卡還在的：照 cards tidy 的判斷收這一張。"""
+    left = [x for x in tidy.plan(vault, sources)["left"] if x["id"] == fid]
+    if left:
+        print(f"不能拿掉「{left[0]['title']}」的卡：{LEFT_TEXT[left[0]['why']]}")
+        return 3
+    got = tidy.apply(vault, sources, turn.current(vault)["turn"], only=fid)
+    if not got["stale"]:  # 列完到動手之間變了
+        print(CHANGED_MEANWHILE)
+        return 3
+    card, cancelled = got["stale"][0], got["agenda_cancelled"]
+    journal_cli.record_program_or_warn(vault, f"拿掉「{card['title']}」的卡（原檔已刪）", got["changed"], "cards drop", conversation)
+    if as_json:
+        print(json.dumps({"id": fid, "card": card["path"], "title": card["title"], "agenda_cancelled": [i["id"] for i in cancelled]},
+                         ensure_ascii=False))
+        return 0
+    print(f"已拿掉「{card['title']}」的卡；說「退回上一版」救得回來")
+    if cancelled:
+        print(f"從這張卡抽的日程 {len(cancelled)} 條改成取消")
+    if got["agenda_alike"]:
+        print(ALIKE.format(n=got["agenda_alike"]))
+    return 0
+
+
+# ---------- tidy（筆記清乾淨，D-639） ----------
+
+TWIN_DROP = "這份檔有兩份筆記，這份是要收掉的那份：不用單獨拿掉，跑 kb cards tidy 看清單，使用者說好再加 --apply"
+CHANGED_MEANWHILE = "剛剛有變，沒有動；請再跑一次"
+NOTHING_TIDY = "沒有要清的舊筆記"
+ALIKE = "有 {n} 件日程可能重複，都留著"
+LEFT_TEXT = {"source_offline": "原檔的資料夾現在讀不到，讀得到再清", "file_exists": "原檔還在，先整理一次",
+             "both_edited": "同一份檔的兩份你都改過，先留著", "other_places": "兩份各有別的位置，先留著",
+             "ruled_out": "你說過其中一份不採用，先留著", "busy": "正在整理，好了再清"}
+
+
+def _tidy(vault, apply, as_json, conversation):
+    """沒帶 --apply 只讀（conversation 是 None）。"""
+    sources = sources_lib.load(vault)
+    if apply:
+        ni = config.not_ingest_machine(vault)
+        if ni or batches.unattended():
+            print(ni["say"] if ni else UNATTENDED_DROP)
+            return 3
+    got = tidy.plan(vault, sources)
+    if apply and (got["stale"] or got["twins"]):
+        got = tidy.apply(vault, sources, turn.current(vault)["turn"])
+        n, m = len(got["stale"]), tidy.groups_n(got)
+        if got["changed"]:
+            journal_cli.record_program_or_warn(vault, f"清掉 {n} 份舊筆記、併好 {m} 組重複的", got["changed"], "cards tidy", conversation)
+        lines = [f"清掉了 {n} 份舊筆記、併好 {m} 組重複的；說「退回上一版」救得回來"]
+        if got["agenda_cancelled"]:
+            lines.append(f"從這些卡抽的日程 {len(got['agenda_cancelled'])} 條改成取消")
+        if got["agenda_alike"]:
+            lines.append(ALIKE.format(n=got["agenda_alike"]))
+    else:
+        lines = _tidy_lines(got)
+    if as_json:
+        out = {k: got[k] for k in ("stale", "twins", "left")}
+        if apply:  # 沒東西可清也帶（空的），格式一致
+            out.update(agenda_cancelled=[i["id"] for i in got.get("agenda_cancelled") or []], agenda_alike=got.get("agenda_alike") or 0)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if got["left"]:
+        lines.append(f"先不動的 {len(got['left'])} 份：")
+        lines += [f"- {x['title']}（{LEFT_TEXT[x['why']]}）" for x in got["left"]]
+    print("\n".join(lines or [NOTHING_TIDY]))
+    return 0
+
+
+def _tidy_lines(got):
+    def row(title, uri, tail=""):
+        return f"- {title}" + (f"（{name_of(uri)}）" if uri else "") + tail
+    lines = []
+    if got["stale"]:
+        lines.append(f"可以清掉的舊筆記 {len(got['stale'])} 份（{tidy.why_old(len(got['stale']), sum(s['replaced'] for s in got['stale'])) or '原檔早就刪了'}）：")
+        lines += [row(s["title"], s["uri"], ("（已經有新的筆記）" if s["replaced"] else "") + ("（你改過）" if s["edited"] else "")) for s in got["stale"]]
+    if got["twins"]:
+        lines.append(f"同一份檔有兩份筆記的 {tidy.groups_n(got)} 組，各留一份：")
+        lines += list(dict.fromkeys(row(t["keep"]["title"], t["uri"]) for t in got["twins"]))
+    return lines
 
 
 # ---------- index ----------
@@ -866,6 +960,8 @@ def run(args):
             batches.custom_done(vault)
             print("記下了：客製化步驟跑過")
             return 0
+        if command == "tidy" and not args.apply:
+            return _tidy(vault, False, as_json, None)  # 只讀：不記回合
         if command == "list":
             with card_index.once(vault):  # 只讀：卡只走一遍（#57）
                 return _list(vault, args, as_json)
@@ -893,6 +989,8 @@ def run(args):
             return _sync(vault, as_json, conversation)
         if command == "drop":
             return _drop(vault, args.id, as_json, conversation)
+        if command == "tidy":
+            return _tidy(vault, True, as_json, conversation)
         if command == "skip":
             return _skip(vault, args.id, (args.kind or "").strip() or None, as_json, conversation)
         if command == "redo":

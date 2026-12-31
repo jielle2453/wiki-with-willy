@@ -38,6 +38,7 @@ from kb._lib import machine
 
 PROFILE_POSIX = ".system/profile.json"
 MD_POSIX = "系統/客戶設定檔.md"
+LOCAL_POSIX = ".system/local/profile.json"  # 這台那一半：md 的指紋（#42）
 SCHEMA_VERSION = 7
 CATEGORIES = {"對象": "party", "事": "matter", "物": "asset", "主題": "topic"}
 SOURCES = {"訪談": "interview", "推測": "inferred", "確認": "confirmed", "糾正": "corrected"}
@@ -1512,6 +1513,67 @@ def render_if_missing(vault):
     return True
 
 
+def _write_page(md, raw):
+    try:
+        write_text_atomic(md, raw.decode("utf-8"))
+    except UnicodeDecodeError:  # 她存成別的編碼：照原樣放回去，開場會說讀不懂
+        md.write_bytes(raw)
+
+
+def put_page(vault, turn_id, page=None, sha=None):
+    """undo 之後的設定頁（D-639 裁定 25）：page 不給就照現在的資料重畫、記這台的 md_sha256；給了（那一回合備的頁，帶著她還沒處理的手改）
+    就換回那一頁和當時的指紋 sha，下次開場照舊問她。動之前把頁與這台那一半備進回合。回有沒有動；寫一半出事就把頁放回去、照丟。"""
+    from kb._lib import turn
+    with lock(vault):
+        data = load(vault)
+        if data is None:
+            return False
+        drawn = render_text(data, card_titles(vault, data), preference_limits(vault)).encode("utf-8")
+        if page is None or page == drawn:
+            page, sha = drawn, hashlib.sha256(drawn).hexdigest()
+        md = machine.at(vault, MD_POSIX)
+        old = md.read_bytes() if md.is_file() else None
+        if old == page and data.get("md_sha256") == sha:
+            return False
+        turn.backup(vault, LOCAL_POSIX, turn_id)
+        turn.backup(vault, MD_POSIX, turn_id)
+        md.parent.mkdir(parents=True, exist_ok=True)
+        _write_page(md, page)
+        try:
+            write_json_atomic(_path(vault), dict(data, md_sha256=sha))
+        except Exception:
+            if old is None:
+                md.unlink(missing_ok=True)
+            else:
+                _write_page(md, old)
+            raise
+        _forget(vault)
+        return True
+
+
+def pending_page(vault):
+    """她手改了設定頁、還沒處理（頁跟這台記的指紋對不上）。沒有設定檔時頁在也算：說不準，當成她的。"""
+    sha = md_sha256(vault)
+    data = load(vault)
+    return sha is not None and (data is None or sha != data.get("md_sha256"))
+
+
+def backed_up_page(vault, turn_id):
+    """那一回合備的設定頁帶著她還沒處理的手改：回 (頁的內容, 當時記的指紋)；沒備到或對得上回 None。"""
+    from kb._lib import streams, turn
+    kept = turn.backup_file_of(vault, turn_id, MD_POSIX)
+    if not kept.is_file():
+        return None
+    page, sha = kept.read_bytes(), None
+    local, whole = (turn.backup_file_of(vault, turn_id, p) for p in (LOCAL_POSIX, PROFILE_POSIX))
+    if local.is_file():
+        sha = ((read_json(local) or {}).get("items") or {}).get("md_sha256")
+    elif whole.is_file():  # 還沒轉成流水檔時整份備的
+        sha = (read_json(whole) or {}).get("md_sha256")
+    sha = sha or (streams.load(vault, "profile").records.get("profile") or {}).get("md_sha256")  # 讀的時候也是這樣補（streams.joined_doc）
+    return None if hashlib.sha256(page).hexdigest() == sha else (page, sha)
+
+
 # ---------- note 改設定檔（D-144） ----------
 
 # (節名, 欄, 主鍵)；欄名同 md 表頭，偏好的主鍵是序號（第幾條，從 1 數）
@@ -2085,3 +2147,41 @@ def no_card_kinds(data):
 
 def now():
     return _now()
+
+
+def swap_cards(vault, swap, turn_id):
+    """一檔兩卡收掉一張（D-639）：第七節範本的底是收掉那張的改成留下的。她改過設定檔 md、還沒套用時只改 JSON，她改的字留著等套用；
+    頁上範本那一列照舊寫著收掉那張的話改成留下的，不然整頁會讀不懂（找不到那張卡）。
+    swap 見 inventory.swap_ids。回有沒有改。"""
+    from kb._lib import inventory, turn
+    if load(vault) is None:
+        return False
+    with lock(vault):
+        data = load(vault)
+        new = [dict(t, card=inventory.swap_ids(t.get("card"), swap)) for t in data.get("templates") or []]
+        if new == (data.get("templates") or []):
+            return False
+        data = dict(data, templates=new)
+        if (machine.at(vault, MD_POSIX)).is_file() and md_sha256(vault) != data.get("md_sha256"):
+            turn.backup(vault, PROFILE_POSIX, turn_id)
+            _swap_page_rows(vault, load(vault).get("templates") or [], new, turn_id)
+            write_json_atomic(_path(vault), data)
+            _forget(vault)
+        else:
+            write_locked(vault, data, turn_id)
+    return True
+
+
+def _swap_page_rows(vault, old, new, turn_id):
+    """她改過的設定頁：只動程式自己寫的「| 文件 | 收掉那張 |」這幾格，她寫的都不碰。"""
+    from kb._lib import turn
+    md = machine.at(vault, MD_POSIX)
+    raw, titles = md.read_bytes(), card_titles(vault, {"templates": old})
+    page = raw
+    for was, now in zip(old, new):
+        if was != now:
+            a, b = (_row([t["doc"], titles.get(t["card"]) or t["card"]]).encode("utf-8") for t in (was, now))
+            page = page.replace(b"\n" + a, b"\n" + b)
+    if page != raw:
+        turn.backup(vault, MD_POSIX, turn_id)
+        _write_page(md, page)

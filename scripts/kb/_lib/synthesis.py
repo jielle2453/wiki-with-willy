@@ -18,12 +18,14 @@ header_for 帶正本（實體清單的 tags，D-505）的標籤行；有卡的�
 retag 只改一行（kb profile tag）。tag_changes 比對正本在那一回合的備份（回答末尾那句）。
 綜合卡檔頭不顯示數字（#65 拿掉數字欄）；舊卡上留著的數字行當她自己加的屬性，照原樣不動。
 """
+import posixpath
 import re
 from datetime import date, datetime
 from pathlib import Path
 
 from kb._lib import config, entities, profile
 from kb._lib.io import NotSaved, write_text_atomic
+from kb._lib.paths import reach
 
 TEMPLATE_VERSION = "2"  # D-523：紀事放最後
 OLD_VERSIONS = ("1",)  # 遷移前的舊版面照舊算有效（遷移見 migrate_layout）
@@ -845,8 +847,16 @@ def _cache_ok(found):
     return all(code == STALE_CODE for code, _r in found)
 
 
+SKIP_SECTION = ("parse", "missing_key", "unknown", "self", "removed")  # 認不出是哪個實體的卡：連「相關檔」都不動
+
+
+def _same_entity(text, e):
+    return read_front(text).get("編號") == e.get("id")
+
+
 def render_cache(vault, entity_names, turn_id):
-    """對這些實體裡已有合法綜合卡的（只差整理到也算），只重寫檔頭的 檔案卡 與 相關實體 兩欄；內容沒變不寫；
+    """對這些實體裡已有合法綜合卡的（只差整理到也算），只重寫檔頭的 檔案卡 與 相關實體 兩欄與「相關檔」那段；內容沒變不寫；
+    卡有別的錯（名字還沒確認、更新日格式錯…）檔頭不動，已經有的「相關檔」照樣重寫，不留點不開的連結（D-639）；
     寫前 turn.backup(by="program")。entity_names 是 None 就全部；名稱可以是別名或合併過的。回重寫了的相對路徑清單。"""
     from kb._lib import ledger, renders, turn
     data = entities.load(vault)
@@ -876,10 +886,14 @@ def render_cache(vault, entity_names, turn_id):
             text = p.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        if not _cache_ok(safe_problems(vault, rel, text, data, mounts, prof, know)):
+        found = safe_problems(vault, rel, text, data, mounts, prof, know)
+        if _cache_ok(found):
+            new = replace_front(text, {"檔案卡": card_lines(mounts.get(e["name"], [])),
+                                       "相關實體": related(data, mounts, e)})
+        elif any(code in SKIP_SECTION for code, _r in found) or _span(text) is None or not _same_entity(text, e):
             continue
-        new = replace_front(text, {"檔案卡": card_lines(mounts.get(e["name"], [])),
-                                   "相關實體": related(data, mounts, e)})
+        else:
+            new = text
         section = file_section(all_mounts.get(e["name"], []), rel)
         try:
             hers = _hers_file_section(vault, rel, new, section)
@@ -909,6 +923,119 @@ def render_cache(vault, entity_names, turn_id):
             renders.record(vault, _file_key(rel), section)
         if need:
             _follow_fixes(vault, e, rel, new != text, *maps)
+    return written
+
+
+_WIKI_LINK = re.compile(r"\[\[([^|\n]+?)(?:\|[^\n]*?)?\]\]")
+
+
+def dead_links(vault, data, card_paths):
+    """「相關檔」那段有 [[…]] 指到不存在的卡檔的實體名稱（D-639）；她自己寫在別段的不管，render_cache 修不了的（SKIP_SECTION）不列。
+    card_paths 是現在的檔案卡（相對路徑），不在裡面的才去磁碟上看。只讀。"""
+    out = []
+    for e in data["entities"]:
+        if entities.is_self(e) or not e.get("type") or e.get("status") != "active":
+            continue
+        rel = card_rel(e, vault)
+        try:
+            text = (Path(vault) / rel).read_text(encoding="utf-8")
+            span = _span(text)
+            front = read_front(text) if span else {}
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        if span is None or front.get("編號") != e.get("id") or any(k not in front for k in KEYS):
+            continue
+        for to in dict.fromkeys(_WIKI_LINK.findall(text[span[0]:span[1]])):
+            here = [posixpath.normpath(posixpath.join(base, to)) + ".md" for base in (posixpath.dirname(rel), "")]  # 舊的寫法從總資料夾算
+            if not any(p in card_paths or not p.startswith("../") and reach(Path(vault) / p).is_file() for p in here):
+                out.append(e["name"])
+                break
+    return out
+
+
+_CITE_RUN = re.compile(r"〔[^〕\n]*〕(?:[ \t]*〔[^〕\n]*〕)*")
+
+
+def _swap_cites(text, swap):
+    """〔…〕裡收掉的編號換成留下的，因此連著兩個一樣的只留一個；其他字原樣。"""
+    from kb._lib import inventory
+
+    def fix(m):
+        new = inventory.swap_ids(m.group(), swap)
+        if new == m.group():
+            return new
+        for keep in {re.escape(x["id"]) for x in swap.values()}:
+            new = re.sub(rf"({keep})(?:\s*[、，,]\s*{keep})+(?![0-9A-Za-z_-])", r"\1", new)
+            new = re.sub(rf"(〔{keep}〕)(?:[ \t]*〔{keep}〕)+", r"\1", new)
+        return new
+    return _CITE_RUN.sub(fix, text)
+
+
+def _swap_front_lines(front, swap):
+    """檔頭 整理到、檔案卡 裡收掉那張的行：已有留下那張的行就拿掉，沒有就換編號；記的指紋原本是現行的才換成留下那張的，
+    原本就對不上的（原檔改過、標了 redo）不動，兩行併成一行時也留對不上的，照舊會更新（裁定 4、8）。"""
+    keeps, late = {}, {}
+    for old, new in swap.items():
+        m = re.search(rf"(?m)^\s*- {re.escape(old)}(?!\S)([^\r\n]*)", _block(front, "整理到"))
+        if m and m.group(1).strip() != new["was"]:
+            late[new["id"]] = m.group(1)
+    out, block = [], None
+    for line in front.splitlines(keepends=True):
+        m = re.match(r"(\s*- )(\S+)([^\r\n]*)(\r?\n?)$", line)
+        if m is None:
+            block = line.partition(":")[0].strip()
+        elif block in BLOCK_KEYS:
+            seen = keeps.setdefault(block, set(re.findall(r"(?m)^\s*- (\S+)", _block(front, block))))
+            new = swap.get(m.group(2))
+            if new is not None:
+                if new["id"] in seen:
+                    continue
+                seen.add(new["id"])
+                rest = m.group(3)
+                if block == "整理到" and new["id"] in late:
+                    rest = late[new["id"]]
+                elif block == "整理到" and rest.strip() == new["was"]:
+                    rest = f" {new['fp']}"
+                line = m.group(1) + new["id"] + rest + m.group(4)
+            elif block == "整理到" and m.group(2) in late:
+                line = m.group(1) + m.group(2) + late[m.group(2)] + m.group(4)
+        out.append(line)
+    return "".join(out)
+
+
+def _block(front, key_):
+    m = re.search(rf"(?m)^{key_}:[^\n]*\n((?:\s*- [^\n]*\n)*)", front)
+    return m.group(1) if m else ""
+
+
+def swap_cards(vault, swap, turn_id, undo):
+    """一檔兩卡收掉一張（D-639）：每張綜合卡引用收掉那張的地方改成留下的（內文的〔〕含紀事、檔頭 整理到 與 檔案卡），其他字不動。
+    「相關檔」那段由 render_cache 重寫。她沒處理的手改不會因此變成別的（基準照同一個換法改）。回改到的相對路徑。"""
+    from kb._lib import card_base, turn
+    maps, written = None, []
+    by_id = {e.get("id"): e for e in entities.load(vault)["entities"]}
+    for eid, rels in sorted(entities.synthesis_files(vault).items()):
+        for rel in rels:
+            p = reach(Path(vault) / rel)
+            try:
+                text = p.read_bytes().decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if not any(old in text for old in swap):
+                continue
+            cut = re.match(r"\ufeff?---[^\n]*\n.*?\n---[^\n]*(?:\n|$)", text, re.S)
+            at = cut.end() if cut else 0
+            new = _swap_front_lines(text[:at], swap) + _swap_cites(text[at:], swap)
+            if new == text:
+                continue
+            maps = maps if maps is not None else _fix_maps(vault)
+            synced = card_base.in_sync(vault, rel)
+            turn.backup(vault, rel, turn_id, by="program")
+            undo.file(rel)
+            write_text_atomic(p, new)
+            card_base.rekey(vault, rel, rel, synced=synced, transform=lambda body: _swap_cites(body, swap))
+            _follow_fixes(vault, by_id.get(eid) or {}, rel, True, *maps)
+            written.append(rel)
     return written
 
 

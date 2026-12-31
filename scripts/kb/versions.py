@@ -35,7 +35,7 @@ from pathlib import Path
 
 from kb import journal_cli
 from kb._lib import vault_find
-from kb._lib import card_base, credentials, inventory, items, ledger, turn
+from kb._lib import card_base, credentials, inventory, items, ledger, profile, turn
 from kb._lib import io as kio
 from kb._lib import sources as sources_lib
 from kb._lib.areas import HOLD_DIR
@@ -453,7 +453,7 @@ def _locked_file(vault, target, delete_outputs, sources):
     for e in target["entries"]:
         rel = back(e.get("path"))
         now = ahead(rel)
-        p = reach(Path(vault) / now)
+        p = reach(machine.at(vault, now))
         if not p.is_file():
             continue
         if e.get("action") == "create":
@@ -956,6 +956,7 @@ def _reconcile(vault, rels, turn_id=None):
     for rel in rels:
         key = inventory.uri_key("file://" + rel)
         same = [e for e in data["entries"] if any(inventory.uri_key(loc.get("uri", "")) == key for loc in e.get("locations", []))]
+        same = [e for e in same if not e.get("duplicate_of")] or same  # 收掉的重複那筆不回頭改 active（D-639）
         if not same:
             continue
         present = (machine.at(vault, rel)).is_file()
@@ -1053,6 +1054,9 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
         return 3
     hits = _overlap(all_turns, target)
     stream_items = [it for it in items.Ledger(vault).items(target["turn"]) if it.get("stream")]         if any(e.get("stream") for e in target["entries"]) else []
+    first = sorted({by for r in items._read_lines(target["dir"] / "undo_of.jsonl") for by in r.get("with") or []})
+    if first:  # 最近一次是補改回清冊：連當初那次改回一起取消，不然只退一半（D-639 裁定 26）
+        return _undo_locked(vault, [*first, target["turn"]], as_json, conversation, all_turns)
     if stream_items and _stream_conflicted(vault, stream_items):  # 流水檔同一欄之後被動過（多人共用 1）：逐項，被動過的列 conflict
         return _undo_locked(vault, [target["turn"]], as_json, conversation, all_turns)
     if hits:  # 放寬丙（D-321(4)）：後來別處也改過同一份，改成逐項：沒被動過的照退，被動過的那一項列 conflict 交 AI 判斷
@@ -1218,7 +1222,7 @@ def _revert_locked(vault, code, delete_outputs, as_json, conversation):
                 inventory.set_status(vault, kept_ids, "turn_reverted")
         else:
             inventory.set_status(vault, [o["id"] for o in outputs], "turn_reverted")
-    gone_intakes = [o["id"] for o in intakes if not (Path(vault) / back(_rel_of(o))).is_file()]
+    gone_intakes = [o["id"] for o in intakes if not machine.at(vault, back(_rel_of(o))).is_file()]
     if gone_intakes:
         inventory.set_status(vault, gone_intakes, "turn_reverted")
     card_base.after_revert(vault, [r for r in restored if not r.startswith("file://")],
@@ -1625,6 +1629,13 @@ def _resolve(led, targets):
 _YES = False  # kb versions undo --yes：別台改過同一欄、她說要退的項目照退（多人共用 2 第 11 點）
 
 
+INVENTORY_KEPT = "檔案清單這次沒有一起改回，其他改回了；等一下再退同一句會補上"
+INVENTORY_FILLED = "檔案清單補改回了"
+PAGE_LEFT = "「客戶設定檔」那一頁有你改過、還沒套用的字，這次沒有動那一頁"
+PAGE_FAILED = "「客戶設定檔」那一頁這次沒有重畫成，設定已經改回；下次改設定時會重畫"
+SCANNED = {"locations", "fingerprints"}  # 清冊裡掃描照磁碟記的欄
+
+
 def _undo_locked(vault, targets, as_json, conversation, all_turns=None):
     led = items.Ledger(vault)
     all_turns = all_turns or turns(vault)
@@ -1641,13 +1652,25 @@ def _undo_locked(vault, targets, as_json, conversation, all_turns=None):
     ctx = {"vault": vault, "sources": sources_lib.load(vault), "rt": rt["turn"], "restored": [], "removed": [],
            "touched_z3": [], "moves": [], "render": set(), "kept": []}
     done, conflict, skipped, not_adopted = [], [], [], False
-    done_ids = set()
-    for it in todo:
+    done_ids, quiet = set(), []  # quiet：標已改回、不列出來的（她改過的設定頁留著沒動）
+    ctx["page"] = _page_before(ctx, todo)
+    for it in sorted(todo, key=_is_page):  # 設定頁排最後：要看資料退完的樣子
         if it.get("why") == "derived":
             continue
         said = _describe(by_turn.get(it["turn"]))
         if it["item"] in led.undone(it["turn"]):
             skipped.append({"item": it["item"], "why": "undone", "said": said})
+            continue
+        if _is_page(it) and ctx["page"] and _setting_stuck(led, todo, it, done_ids):
+            continue  # 那一句的設定一項都沒退成（上面講過了）：頁照舊，不算退了
+        page = _page_plan(ctx, it) if _is_page(it) and it["undoable"] else None
+        if page == "left":
+            quiet.append(it)
+            done_ids.add(it["item"])
+            continue
+        if page == "draw":
+            done.append(it)
+            done_ids.add(it["item"])
             continue
         if not it["undoable"]:
             if it["src"] == "detected" and it["op"] in ("added", "modified") and it["item"] not in targets:
@@ -1666,7 +1689,7 @@ def _undo_locked(vault, targets, as_json, conversation, all_turns=None):
             conflict.append(other)
             continue
         try:
-            status, why, message = _do_item(ctx, led, it)
+            status, why, message = _do_item(ctx, led, it) if page is None else _take_page(ctx, page)
         except _FolderFailed as e:
             status, why, message = "skipped", "failed", e.line
         except _AdoptFailed as e:  # 那一種沒退成，別項照常；exit code 非 0（第二輪裁定 6）
@@ -1680,20 +1703,203 @@ def _undo_locked(vault, targets, as_json, conversation, all_turns=None):
             done_ids.add(it["item"])
         else:
             skipped.append({"item": it["item"], "why": why, "said": said, "message": message})
-    _undo_finish(ctx, led, done)
+    whole = {it["turn"] for it in done} & set(targets)  # 給回合代號而且至少退成一項的；只退某一項不動清冊
+    stuck = {x["item"].partition("#")[0] for x in [*conflict, *(s for s in skipped if s["why"] == "failed")]}
+    again = {tid for tid in {s["item"].partition("#")[0] for s in skipped if s["why"] == "undone"} & set(targets) - whole
+             if tid not in stuck or _pending_by(vault, tid)}  # 別項以前就改回了、或上次說好會補：只補清冊（裁定 26）
+    inv = _undo_inventory(ctx, led, _with_filled(led, whole | again, [it for it in todo if it["turn"] in whole | again]))
+    if INVENTORY_KEPT in ctx["kept"]:
+        for tid in whole:
+            turn._append_line(machine.at(vault, turn.VERSIONS_REL) / tid / "undone.jsonl", {"inventory_pending": True, "by_turn": ctx["rt"]})
+    filled = any(it["turn"] in again for it in inv)
+    _settle_page(ctx, done, quiet)
+    _undo_finish(ctx, led, done, inv, quiet, again)
     _seal(vault, conversation)
     kept = ctx["kept"]
     if as_json:
         print(json.dumps({"done": [it["item"] for it in done], "conflict": conflict, "skipped": skipped, "kept": kept,
-                          "turn": ctx["rt"], "again": AGAIN if done else None, "converted": converted}, ensure_ascii=False))
+                          "inventory_filled": filled, "turn": ctx["rt"], "again": AGAIN if done else None, "converted": converted}, ensure_ascii=False))
     else:
-        _undo_print(vault, done, conflict, skipped, kept, led, unknown, converted)
+        if filled or INVENTORY_KEPT in kept:  # 補清冊的那幾句不用再逐項講「已經改回過了」
+            skipped = [s for s in skipped if s["why"] != "undone" or s["item"].partition("#")[0] not in again]
+        _undo_print(vault, done, conflict, skipped, [INVENTORY_FILLED] * filled + kept, led, unknown, converted)
     if done:
         journal_cli.record_program_or_warn(
             vault, UNDO_HEAD.format(n=len(done)),
             [{"path": r, "action": "modify"} for r in ctx["restored"]] + [{"path": r, "action": "delete"} for r in ctx["removed"]],
             "versions undo", conversation, actions=items.actions_of_turn(vault, ctx["rt"]))
-    return 0 if (done or conflict or kept) and not not_adopted else 3
+    return 0 if (done or conflict or kept or filled) and not not_adopted else 3
+
+
+def _is_page(it):
+    return it.get("src") == "manifest" and (it.get("row") or {}).get("path") == profile.MD_POSIX
+
+
+def _page_before(ctx, todo):
+    """要退的碰到設定檔（資料或那一頁）時，動手前那一頁的狀態：theirs（她有還沒處理的手改）、ours、None（沒碰到，或設定檔讀不懂：照一般的檔退）。"""
+    if not any(_is_page(it) or _is_profile(it) for it in todo):
+        return None
+    try:
+        return "theirs" if profile.pending_page(ctx["vault"]) else "ours"
+    except (OSError, ValueError):
+        return None
+
+
+def _is_profile(it):
+    return profile.PROFILE_POSIX in (it.get("file"), (it.get("row") or {}).get("path"))
+
+
+def _setting_stuck(led, todo, it, done_ids):
+    """跟設定頁同一句的設定：這次要退、卻一項都沒退成。"""
+    rows = [o for o in todo if o["turn"] == it["turn"] and _is_profile(o) and o["undoable"] and o["item"] not in led.undone(o["turn"])]
+    return bool(rows) and not any(o["item"] in done_ids for o in rows)
+
+
+def _page_plan(ctx, it):
+    """設定頁這一項怎麼退（裁定 25）：left（她有還沒處理的手改，不動）、draw（照退完的資料重畫）、(頁, 指紋)（換回備的那一頁，
+    上面有她當時還沒處理的字）、None（照一般的檔退：設定檔整個退掉了、讀不懂、那一頁開著寫不進去）。"""
+    vault = ctx["vault"]
+    if ctx["page"] in (None, "theirs"):
+        return ctx["page"] and "left"
+    try:
+        if profile.load(vault) is None:
+            return None
+        md = machine.at(vault, profile.MD_POSIX)
+        if md.is_file() and not _writable(md):
+            return None
+        return "draw" if ctx.get("page_back") else profile.backed_up_page(vault, it["turn"]) or "draw"
+    except (OSError, ValueError):
+        return None
+
+
+def _take_page(ctx, page):
+    ctx["page_back"] = page
+    return "done", None, None
+
+
+def _settle_page(ctx, done, quiet):
+    """資料都退完之後收設定頁：她有還沒處理的手改就不動、講一句；不然換回備的那一頁，或照資料重畫、記指紋。"""
+    if ctx["page"] is None or not (quiet or any(_is_page(it) or _is_profile(it) for it in done)):
+        return
+    if ctx["page"] == "theirs":
+        ctx["kept"].append(PAGE_LEFT)
+        return
+    try:
+        if profile.put_page(ctx["vault"], ctx["rt"], *ctx.get("page_back", ())):
+            ctx["restored"].append(profile.MD_POSIX)
+    except Exception as e:  # noqa: BLE001  資料已經退好了，不拖累別項
+        ledger.log_error(ctx["vault"], f"undo 重畫設定檔失敗：{type(e).__name__}: {e}", source="versions")
+        ctx["kept"].append(PAGE_FAILED)
+
+
+def _pending_by(vault, tid):
+    """這個回合退的時候清冊沒退成、還沒補：是哪幾次改回（undone.jsonl 沒有 item 的那幾行）。"""
+    return sorted({r["by_turn"] for r in items._read_lines(machine.at(vault, turn.VERSIONS_REL) / tid / "undone.jsonl")
+                   if r.get("inventory_pending") and r.get("by_turn")})
+
+
+def _with_filled(led, turns_, its):
+    """要退的回合裡有「改回」、它的清冊是後來才補的（補的那次記在 undo_of.jsonl 的 with）：補的那幾筆一起退，不然退回再退回只退一半。"""
+    out = list(its)
+    for tid in led.tids:
+        rows = [r for r in items._read_lines(machine.at(led.vault, turn.VERSIONS_REL) / tid / "undo_of.jsonl")
+                if set(r.get("with") or []) & turns_]
+        keys = {(led.find(r["item"]) or {}).get("key") for r in rows}
+        if rows and tid not in turns_:
+            out += [it for it in led.items(tid) if it.get("key") in keys and it.get("why") == "derived"]
+    return sorted(out, key=lambda it: (it["turn"], it["seq"]), reverse=True)
+
+
+def _inventory_lock(vault):
+    return kio.FileLock(machine.at(vault, inventory.INVENTORY_POSIX))
+
+
+def _undo_inventory(ctx, led, its):
+    """整句退回時，那一句改的清冊欄（流水的 set 行）一起改回（D-639 裁定 18）；新登記的（add）不收回。回改回的項目（只拿來標已改回）。
+    不改回的：掃描記的（帶位置或指紋的行：那是磁碟現在的樣子，改回去會認不出她改過的檔；搬回去的檔由 _rescan 對）；
+    之後又被別的一句或別台改過的欄（只記 log）；要改回 active 而檔現在不在的。
+    整批算好寫一次：一次整理可以動到幾百筆，一筆一筆寫每次都要重讀整份流水。its 是新的在前。"""
+    from kb._lib import streams
+    vault = ctx["vault"]
+    its = [it for it in its if it.get("why") == "derived" and (it.get("stream") or {}).get("kind") == "inventory" and it["op"] == "set"
+           and not SCANNED & set(it["stream"]["fields"]) and it["item"] not in led.undone(it["turn"])]
+    if not its:
+        return []
+    out, before, after = [], {}, {}
+    try:
+        with _inventory_lock(vault):
+            now = {e.get("id"): e for e in inventory.load(vault)["entries"]}
+            records = streams.load(vault, "inventory").records
+            keys, lines = {it["key"] for it in its}, {}
+            for f in streams._files(vault, "inventory"):
+                for _i, row in streams._good_rows(vault, f, "inventory"):
+                    if row.get("op") == "set" and row.get("id") in keys:
+                        lines.setdefault(row["id"], []).append(row)
+            for it in its:
+                key, old, fields = it["key"], it["old"] or {}, set(it["stream"]["fields"])
+                if key not in records:
+                    continue
+                new = after.get(key) or dict(records[key])
+                if "status" in fields and old.get("status") == "active" != new.get("status") and _file_gone(ctx, old, now.get(key) or {}):
+                    continue
+                busy = _changed_since(led, it, lines.get(key) or [], {(x["key"], x["stream"]["seq"]) for x in out})
+                if busy:
+                    ledger.log_error(vault, f"undo {it['item']}：清冊「{it['what']}」的 {'、'.join(sorted(busy))} 之後又改過，沒改回",
+                                     source="versions")
+                if fields <= busy:
+                    continue
+                for f in fields - busy:
+                    if f in old:
+                        new[f] = old[f]
+                    else:
+                        new.pop(f, None)
+                before[key], after[key] = records[key], new
+                out.append(it)
+            if out:
+                turn.backup(vault, inventory.INVENTORY_POSIX, ctx["rt"])
+                streams.write(vault, "inventory", before, after, turn_id=ctx["rt"], via="undo")
+                ctx["restored"].append(inventory.INVENTORY_POSIX)
+    except Exception as e:  # noqa: BLE001  清冊出事（含等不到鎖）不拖累已經改回的別項；講出來，不然又是退一半
+        ledger.log_error(vault, f"undo 清冊沒改回：{type(e).__name__}: {e}", source="versions")
+        ctx["kept"].append(INVENTORY_KEPT)
+        return []
+    return out
+
+
+def _changed_since(led, it, lines, taken):
+    """清冊這一行設的欄裡，之後又改過、現在還算數的（同一句後來改的、別台同時改的也算）。lines 是這一筆的 set 行；
+    taken 是這次已經改回的 {(編號, seq)}。不算數的：這次或以前已經改回的行，和退回寫的反向行（它的結果就是「那一行不算」）。"""
+    st, out, cancelled = it["stream"], set(), set()
+    for r in sorted(lines, key=lambda r: r["seq"], reverse=True):
+        mine = r.get("by") == st["by"]
+        if r["seq"] < st["seq"] or mine and r["seq"] == st["seq"]:
+            continue
+        if mine and (r["seq"] in cancelled or (it["key"], r["seq"]) in taken):
+            continue
+        if mine and r.get("reverts"):  # 整句 revert 寫的：指著被改回的那幾行
+            cancelled |= {x.get("seq") for x in r["reverts"] if isinstance(x, dict) and x.get("by") == st["by"]}
+            continue
+        if mine and r.get("via") == "undo":  # 上面這支寫的：被改回的那幾行記在 undone.jsonl
+            continue
+        hit = (set(r.get("set") or {}) | set(r.get("unset") or [])) & set(st["fields"])
+        if not hit - out:
+            continue
+        undone = led.undone(r["turn"]) if mine and r.get("turn") in led.tids else {}
+        if undone and any(x["item"] in undone for x in led.items(r["turn"]) if x.get("key") == it["key"]
+                          and (x.get("stream") or {}).get("kind") == "inventory" and x["stream"]["seq"] == r["seq"]):
+            continue
+        out |= hit
+    return out
+
+
+def _file_gone(ctx, old, now):
+    """這一筆（old 是要改回的樣子）的檔現在確定都不在（資源回收筒、刪了）；沒有檔的位置、這台沒看過（看 now，流水檔的那半沒有這台看過沒）、
+    來源夾讀不到的都不算。"""
+    from kb._lib import tidy
+    if now.get("read") == inventory.ELSEWHERE or inventory.never_here(now):
+        return False
+    uris = [loc["uri"] for loc in old.get("locations") or [] if inventory.is_file_uri(loc.get("uri") or "")]
+    return bool(uris) and all(tidy.spot(ctx["vault"], ctx["sources"], u) == "gone" for u in uris)
 
 
 def _unfixable_message(it):
@@ -1706,8 +1912,9 @@ def _unfixable_message(it):
     return WHY_WORDS.get(why, "")
 
 
-def _undo_finish(ctx, led, done):
-    """做完的收尾：重算（跟 revert 的收尾一樣）、日程等的 md 重畫、標已改回。"""
+def _undo_finish(ctx, led, done, inv=(), quiet=(), again=()):
+    """做完的收尾：重算（跟 revert 的收尾一樣）、日程等的 md 重畫、標已改回（inv 是一起改回的清冊項目，
+    quiet 是沒動的設定頁，也標，退回本身才退得回去）。again 是只補清冊的回合：undo_of 多記當初改回它的回合（with）。"""
     vault, rt = ctx["vault"], ctx["rt"]
     card_base.after_revert(vault, [r for r in ctx["restored"] if not r.startswith("file://")],
                            [r for r in ctx["removed"] if not r.startswith("file://")])
@@ -1718,18 +1925,20 @@ def _undo_finish(ctx, led, done):
         pass  # 清冊讀不到：不對帳，下次整理時再比
     for path in sorted(ctx["render"]):
         _render_record_md(vault, path, rt)
-    if not done:
+    marks = [*done, *quiet, *inv]
+    if not marks:
         return
+    first = {tid: _pending_by(vault, tid) or sorted({by for by in led.undone(tid).values() if by}) for tid in again}
     stamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    for it in done:
+    for it in marks:
         vdir = machine.at(vault, turn.VERSIONS_REL) / it["turn"]
         with kio.FileLock(vdir / "manifest.jsonl"):
             turn._append_line(vdir / "undone.jsonl", {"item": it["item"], "by_turn": rt, "time": stamp})
     undo_of = turn.turn_dir(vault, rt) / "undo_of.jsonl"
-    for it in done:
-        turn._append_line(undo_of, {"item": it["item"]})
+    for it in marks:
+        turn._append_line(undo_of, {"item": it["item"], **({"with": first[it["turn"]]} if it["turn"] in first else {})})
     # 改回的是以前的「改回」本身（那個回合有 undo_of.jsonl）：它改回過的項目撤掉「已改回」記號，可以再改回
-    for tid in {it["turn"] for it in done if (machine.at(vault, turn.VERSIONS_REL) / it["turn"] / "undo_of.jsonl").is_file()}:
+    for tid in {it["turn"] for it in [*done, *inv] if it["turn"] not in first and (machine.at(vault, turn.VERSIONS_REL) / it["turn"] / "undo_of.jsonl").is_file()}:
         _unmark(vault, led, tid)
 
 
@@ -1778,6 +1987,10 @@ def _undo_print(vault, done, conflict, skipped, kept, led, unknown, converted=()
         print(f"{it['what'] if it else s['item']}：{s.get('message') or WHY_WORDS.get(s['why'], s['why'])}")
     for u in unknown:
         print(_not_found(vault, u))
+    said = {s.get("message") for s in skipped}
+    for ln in kept:  # 沒退到的、留著的都要講（裁定 26）；上面逐項講過的不重複
+        if ln not in said:
+            print(ln)
     for ln in converted:  # 同一句的其他項目照退，格式轉換留著（#45-07）
         print(ln)
     if done:
@@ -1864,7 +2077,7 @@ def _undo_file_item(ctx, led, it):
             name = it["row"].get("uri") or it["row"].get("path")
             return "skipped", "failed", BACKUP_CHANGED.format(n=1, names=name)
         for v in it["versions"]:  # 版本檔開著：先擋，免得原檔換回了、版本檔拿不掉
-            path = inventory.path_of(ctx["vault"], ctx["sources"], v["uri"]) if v.get("uri") else Path(ctx["vault"]) / v["path"]
+            path = inventory.path_of(ctx["vault"], ctx["sources"], v["uri"]) if v.get("uri") else machine.at(ctx["vault"], v["path"])
             if path and Path(path).is_file() and not _writable(Path(path)):
                 return "skipped", "failed", FILE_OPEN.format(rel=Path(path).name)
         got = _undo_file_item(ctx, led, dict(it, versions=None))
@@ -1904,7 +2117,7 @@ def _undo_file_item(ctx, led, it):
     root = Path(vault).resolve()
     if not _path_ok(root, recorded):
         return "skipped", "refused", BAD_MANIFEST
-    dst = Path(vault) / recorded
+    dst = machine.at(vault, recorded)  # 總目錄、設定頁每台各一份，在 系統/<這台>/（D-639 裁定 19）
     is_z3 = _is_output(vault, recorded, sources, _output_keys(vault))
     if action in ("modify", "delete"):
         if not backup.is_file():

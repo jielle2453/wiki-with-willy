@@ -845,9 +845,10 @@ def set_front_value(text, key, value):
     return "".join(out)
 
 
-def sync_fronts(vault, turn_id, ids=None, undo=None, groups=None):
+def sync_fronts(vault, turn_id, ids=None, undo=None, groups=None, locked=False):
     """檔案卡檔頭的「卡式」「封存」照清冊補或拿掉（kb cards sync、kb cards mode、kb archive 用）；ids 給了只動那幾張。
-    卡重寫過，redo 記號跟著換。回 changed（給日誌的 [{"path","action"}]）。groups 是呼叫端剛掃好的 _scan_groups 結果（不再掃一次）。"""
+    卡重寫過，redo 記號跟著換。回 changed（給日誌的 [{"path","action"}]）。groups 是呼叫端剛掃好的 _scan_groups 結果（不再掃一次）；
+    locked：呼叫端已持有清冊的鎖。"""
     from kb._lib import inventory, turn
     by_id = {e["id"]: e for e in inventory.load(vault)["entries"] if e.get("id")}
     changed, shas = [], {}
@@ -874,7 +875,7 @@ def sync_fronts(vault, turn_id, ids=None, undo=None, groups=None):
         write_text_atomic(reach(Path(vault) / card["path"]), new)
         shas[cid] = (before, inventory.card_sha(vault, card["path"]))
         changed.append({"path": card["path"], "action": "modify"})
-    if inventory.follow_redo(vault, shas, turn_id, undo):
+    if inventory.follow_redo(vault, shas, turn_id, undo, locked):
         changed.append({"path": inventory.INVENTORY_POSIX, "action": "modify"})
     return changed
 
@@ -1114,6 +1115,7 @@ def todo(vault, sources, tell_all=True):
     日程第 5 點：多 agenda_recheck（出處卡重做後待重對的日程條目）與 agenda_counts（逾期、今天、接下來）；
     entities 塊的事類條目多 progress 與 asked_evidence；agenda_unscanned（D-140）列還沒抽過日期的卡。
     最後併進 plan、asks、tell 三鍵（plan.build，整理 ingest；tell_all 是 False 時 tell 只帶這一回合做了什麼，D-141，kb asks 用）。
+    筆記清乾淨（D-639）：多 tidy（可以清的舊卡與一檔兩卡的份數、名字）與 dead_links（「相關檔」有連結點不開的實體名稱，sync 會修）。
     不寫檔、不開原檔（kind 只看副檔名，裁定 28）。"""
     from kb._lib import plan
     out = collect(vault, sources, _restore_pdf(vault))
@@ -1121,14 +1123,20 @@ def todo(vault, sources, tell_all=True):
     return out
 
 
+def _card_paths(groups, broken):
+    return {c["path"] for g in groups.values() for c in g} | {b["path"] for b in broken}
+
+
 def collect(vault, sources, restored=0):
     """todo 的材料（plan、asks、tell 之外的全部鍵），不寫檔：kb cards dispatch／batch 用同一套項目組法（card-maker，D-197）。"""
-    from kb._lib import agenda, entities, inventory, ledger, plan, synthesis
+    from kb._lib import agenda, entities, inventory, ledger, plan, synthesis, tidy
     ent_data = entities.load(vault)
     entries = inventory.load(vault)["entries"]
     out, groups, data = _sort_files(vault, sources, ent_data, entries, restored)
     out.update(synthesis.buckets(vault, ent_data, entities.mounts(vault, ent_data), data))
     out["purge_pending"] = _purge_pending(vault, sources)
+    out["dead_links"] = synthesis.dead_links(vault, ent_data, _card_paths(groups, out["broken"]))
+    out["tidy"] = tidy.summary(tidy.plan(vault, sources, entries, groups))
     matters = {entities.key(t["name"]) for t in data.get("types") or [] if t.get("category") == "matter"}
     # 狀態只在事類顯示：事類併進別的大類後 progress 留在實體清單、不再顯示（D-143）
     out["entities"] = [dict({"name": e["name"], "type": e.get("type"), "aliases": list(e.get("aliases") or []),
@@ -1593,15 +1601,17 @@ def sync(vault, sources, turn_id, undo=None):
     """kb cards sync 的本體（note 改規則第 2 點開放給型別操作呼叫）：同編號多張留正本、其餘備進回合後刪；moved 的卡搬到原檔
     現在該在的夾（檔名不變；同夾只改檔頭），原檔清單與開原檔重算；舊路徑備成 delete、新路徑備成 create。
     undo（entities._Undo）給了就在每次寫、刪之前記舊內容，呼叫端出錯時還原。總目錄、綜合卡快取、日誌由呼叫端做。
-    回 {"moved","updated","dropped","skipped","changed","touched"（動到的卡掛的實體名稱）}。
-    先只跑分桶（light，sync 只用 moved、duplicates）：兩樣都空就只補卡式、封存後回，不算整理計畫、批次、實體掛載、綜合卡（#71 C-8）。"""
-    from kb._lib import entities, inventory
+    回 {"moved","updated","dropped","skipped","changed","touched"（動到的卡掛的實體名稱）,"dead_links"（「相關檔」有連結點不開的實體，
+    呼叫端叫 refresh_synthesis 重寫，D-639）}。
+    先只跑分桶（light，sync 只用 moved、duplicates）：兩樣都空就只補卡式、封存、找點不開的連結後回，不算整理計畫、批次、實體掛載、綜合卡（#71 C-8）。"""
+    from kb._lib import entities, inventory, synthesis
     _restore_pdf(vault)  # todo 唯一會寫檔的一步，照舊先跑
-    light, groups, _data = _sort_files(vault, sources, entities.load(vault), inventory.load(vault)["entries"], light=True)
+    ent_data = entities.load(vault)
+    light, groups, _data = _sort_files(vault, sources, ent_data, inventory.load(vault)["entries"], light=True)
     if light["moved"] or light["duplicates"]:
         return _sync_all(vault, sources, turn_id, undo)
     return {"moved": [], "updated": [], "dropped": [], "skipped": [], "changed": sync_fronts(vault, turn_id, undo=undo, groups=groups),
-            "touched": []}
+            "touched": [], "dead_links": synthesis.dead_links(vault, ent_data, _card_paths(groups, light["broken"]))}
 
 
 def _sync_all(vault, sources, turn_id, undo=None):
@@ -1672,7 +1682,7 @@ def _sync_all(vault, sources, turn_id, undo=None):
         changed.append({"path": inventory.INVENTORY_POSIX, "action": "modify"})
     changed += sync_fronts(vault, turn_id, undo=undo)  # 卡式、封存照清冊補或拿掉（放寬丙 11、12）
     return {"moved": moved, "updated": updated, "dropped": dropped, "skipped": skipped, "changed": changed,
-            "touched": touched}
+            "touched": touched, "dead_links": data["dead_links"]}
 
 
 def follow_outside(vault, sources, ids, turn_id, undo=None):
@@ -2056,7 +2066,8 @@ def moved_changes(vault, moved):
     if not groups:
         return []
     ent_data = _entities_or_none(vault)
-    by_uri = {inventory.uri_key(loc["uri"]): e["id"] for e in inventory.load(vault)["entries"]
+    by_uri = {inventory.uri_key(loc["uri"]): e["id"]  # 同一個位置有好幾筆時認現行的（收掉的重複那筆也還記著位置，D-639）
+              for e in sorted(inventory.load(vault)["entries"], key=lambda e: e.get("status") == "active")
               for loc in e.get("locations") or []}
     known = [inventory.uri_key(u) for u in by_uri]
     cards_by_id = _scan_groups(vault)[0]

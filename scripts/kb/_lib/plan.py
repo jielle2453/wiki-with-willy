@@ -3,7 +3,7 @@
 plan：照順序要做的事，每步 {"step","items","do","read"}；多量先問時只留 sync。做卡、抽日程、寫綜合卡收成一步 dispatch
       （kb cards dispatch --json，D-196～D-198；誰做照 batches.helper_mode，#85）；link 條目、檔名像密碼的、記過有密碼的留一步 cards 給主對話。
 asks：排好序、編好號的問題，每題 {"id","kind","question","results":[{"n","label","do","strict","fill"}]}；
-      順序：實體夾或綜合卡不見 → 原檔不見 → 裁示遇到原檔改版（ruling_recheck）→ 逾期、日程有出入、結案 → 草稿還在等（draft，
+      順序：實體夾或綜合卡不見 → 原檔不見 → 清舊筆記與一檔兩筆記（tidy，一題問完，D-639）→ 裁示遇到原檔改版（ruling_recheck）→ 逾期、日程有出入、結案 → 草稿還在等（draft，
       produce）→ 收件匣的檔要放哪（inbox_place，收件匣第 5 點）→ 名字確認；
       號碼從 1 一路編下去不管挑哪幾題，do 的指令以 kb 開頭，要客戶給的值寫成 {新名字} 這種空格，fill 列有哪些。
 tell：回答末尾要講的現成句子；兩份寫法不同的（待處理 conflict，不進整理題）件數只由 kb asks 的 others_line 講（lint 題，D-225）。
@@ -146,9 +146,9 @@ def build(out, vault, config, tell_all=True):
     got = _build(out, vault, config, tell_all)
     ni = config.not_ingest_machine(vault)
     if ni:  # 不是整理台（D-603、D-605）：不給做卡、綜合卡、搬卡、清卡的步驟（裁定 4：purge 也不留），不催整理；口述、問答照舊
-        # #116 裁定 7 甲補：names 照留（只寫實體串流）；原檔不見的題拿掉（答了要 cards drop，這台會拒）
+        # #116 裁定 7 甲補：names 照留（只寫實體串流）；原檔不見、清舊筆記的題拿掉（答了要 cards drop、cards tidy，這台會拒）
         # 情境修整 41：誰負責的題也不問；39：tell 只留這一回合做了什麼，不帶整理狀態（不製卡、讀不到、待處理頁）
-        asks = [a for a in got["asks"] if a.get("id") != "batch" and a.get("kind") not in ("missing", "agenda_owner")]
+        asks = [a for a in got["asks"] if a.get("id") != "batch" and a.get("kind") not in ("missing", "tidy", "agenda_owner")]
         names = [{k: v for k, v in s.items() if k != "read"} | {"do": NAMES_DO_NI}
                  for s in got["plan"] if s.get("step") == NAMES]  # 40：判斷寫在 do，不叫讀外掛檔
         got = dict(got, plan=names, asks=_number(asks) if len(asks) != len(got["asks"]) else asks,
@@ -283,7 +283,7 @@ def _plan(out, vault, state=None):
         step = _step(NAMES, len(names), NAMES_DO, f"{CARDING} 第十一節")
         step["names"] = names
         steps.append(step)
-    sync = len(out.get("moved") or []) + len(out.get("duplicates") or [])
+    sync = len(out.get("moved") or []) + len(out.get("duplicates") or []) + len(out.get("dead_links") or [])
     if sync:
         steps.append(_step("sync", sync, SYNC, None))
     if out.get(UNLOCK_STEP):  # 解開才寫得了卡：排在寫卡之前（D-181 第 2 點）
@@ -352,6 +352,7 @@ def _asks(out, vault, config, full_plan, state=None):
     asks.extend(_drift(d, out) for d in drifts if d["kind"] == "missing" and _ask_missing_drift(d))
     asks.extend(_drift(d, out) for d in drifts if d["kind"] != "missing")
     asks.extend(_missing(m) for m in out.get("missing") or [])
+    asks.extend(_tidy(t) for t in [out.get("tidy") or {}] if t.get("stale") or t.get("twins"))
     asks.extend(_credential_asks(vault, out))  # 密碼與守門：排在原檔不見之後、逾期之前
     asks.extend(_ruling_asks(vault))  # 「別信」蓋在新版上會讓綜合卡漏掉新內容，排在逾期之前（note 改知識釐清）
     asks.extend(_agenda_asks(vault))
@@ -439,6 +440,27 @@ def _missing(m):
         _result("沒刪，先留著", [cmd("pending", "resolve", pid, "--how") + ' "{客戶的話}"'],
                 fill=[_fill("客戶的話", FREE_TEXT_RULE)]),
         _result("不用管", [cmd("pending", "dismiss", pid)])])
+
+
+TIDY = ["cards", "tidy"]
+
+
+def _tidy(t):
+    """舊筆記與一檔兩筆記一次問完（D-639）；題號帶收掉的編號清單的代號：清單變了才是新的一題，換標題不算。
+    她改過的講幾份、名字標出來（names 的前 edited 個，裁定 15、21）；原檔還在的不說早就刪了（裁定 20）。"""
+    from kb._lib import tidy
+    edited = t.get("edited") or 0
+    names = [f"{n}（你改過）" if i < edited else n for i, n in enumerate(t["names"])]
+    hers = f"，其中 {edited} 份你改過，你寫的字會一起拿掉" if edited else ""
+    why = tidy.why_old(t["stale"], t.get("replaced") or 0)
+    old = f"{t['stale']} 份舊筆記" + (f"用不到了（{why}）" if why else "的原檔早就刪了")
+    parts = ([old + hers] if t["stale"] else []) + ([f"{t['twins']} 份檔各有兩份筆記"] if t["twins"] else [])
+    more = "等" if t["stale"] + t["twins"] > len(t["names"]) else ""
+    ask_id = f"tidy:{t['key']}"
+    return _ask(ask_id, "tidy", f"有 {'，還有 '.join(parts)}，要清掉嗎？（{'、'.join(names)}{more}）", [
+        _result("清掉", [cmd(*TIDY, "--apply")], strict=True),
+        _result("先看完整清單", [cmd(*TIDY)], note="把清單唸給她聽，再問一次要不要清掉"),
+        _result("先不要", [cmd("asks", "set-aside", ask_id)])])
 
 
 def _name(item):
@@ -828,7 +850,7 @@ SET_ASIDE_POSIX = ".system/set_aside.json"
 PENDING_KEYED = ("missing", "close")  # 這兩種題目住在 pending.json，key 就是 p- 編號
 PENDING_ONLY = ("handedit", "tag_edit", "lint", "unreadable", "script_touched", "conflict", "report")  # 沒有整理題的待處理，照這個順序
 # 急的排前面：有時間性的 → 整理題照 _asks 的順序 → 沒有整理題的待處理
-_ORDER = ("batch", "drift", "missing", "credential_same_kind", "ruling_recheck", "overdue", "agenda_conflict", "close", "draft",
+_ORDER = ("batch", "drift", "missing", "tidy", "credential_same_kind", "ruling_recheck", "overdue", "agenda_conflict", "close", "draft",
           "inbox_place", "name") + tuple(f"pending_{k}" for k in PENDING_ONLY) + ("carried",)
 PENDING_HOW = "{客戶的話}"
 
@@ -946,6 +968,8 @@ def _key_of(vault, ask):
     kind, _sep, target = str(ask["id"]).partition(":")
     if kind in ("missing", "close", "pending", "carried"):
         return target
+    if kind == "tidy":
+        return ask["id"]
     extra = ""
     if kind == "draft":
         try:

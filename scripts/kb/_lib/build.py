@@ -19,6 +19,8 @@ finish 之後的知識庫，facts、report、adopt 也照 status 那句擋（S9�
 終端機（沒有 --session）一律不認領鎖：鎖空著或過期照做、不記成終端機，有對話拿著時 status 照讀、done／redo／set 回 BUSY（R3）。
 桌面版確認 A 段修：接手時把前一個對話記成被接手（batches.release_session 的 by，那個對話之後不准再派）；done adopt 要等剛記的口述、
 裁示讓綜合卡更新完（綜合卡還有要寫的就擋，ADOPT_SYNTHESIS），做完清掉 .system/temp/adopt/ 的段。
+自動整理（D-637）：kb build set auto on|off 記 build.json 的 auto，不當場打開；status 的 auto_ingest 說這台能不能開、她答了什麼；
+done finish 過了才由 kb/build.py 打開。
 env（D-189）只讀、不碰 build.json、哪裡都能跑（建好的知識庫也行，換電腦 D-208 會叫它）；PDF 元件在子行程實跑一頁，
 智慧型應用程式控制讀登錄檔，信任讀 ~/.claude.json，舊 llm-wiki 讀外掛清單與 enabledPlugins。外部的東西都經 _ 開頭的函式，測試換掉。
 facts 只讀：每個來源的份數、格式、第一二層夾、讀不到的原因與估時（D-199 的算法，同 plan）。
@@ -92,6 +94,9 @@ SAMPLE_RUNNING = {True: "抽樣還沒做完，做完再往下", False: "抽樣�
 SET_HELPER = {"on": "記好了：這次建置派製卡助手", "off": "記好了：這次建置不派製卡助手"}
 HELPER_VALUES = tuple(SET_HELPER)
 BAD_HELPER = "helper 只能是 on 或 off"
+SET_AUTO = {"on": "記好了：建置做完會打開自動整理", "off": "記好了：不開自動整理"}
+AUTO_VALUES = tuple(SET_AUTO)
+BAD_AUTO = "auto 只能是 on 或 off"
 NO_HELPER = "還沒問這次建置要不要派製卡助手"
 GIVEN_UP = {True: "- 沒整理成 {n} 份：{names}", False: "- 在背景沒整理成 {n} 份：{names}"}
 TERMINAL = "終端機"  # 沒有守門插的 --session：終端機跑的
@@ -261,6 +266,12 @@ def _arg(value):
     return got if got is not None else '"<路徑>"'
 
 
+def _auto_state(vault, data):
+    """status 的 auto_ingest（D-637）：can 是 false 就不問她。"""
+    from kb import auto_ingest
+    return {"can": auto_ingest.can(vault), "answer": data.get("auto")}
+
+
 def _workspace_report(vault):
     return (machine.at(vault, OFFICE_POSIX) / _turn_id(vault) / "建置報告.md").as_posix()
 
@@ -270,7 +281,7 @@ def view(vault, data):
     step = data["step"]
     do = {
         "env": ["kb build env --json"],
-        "setup": ['kb profile apply --from "<填好的設定檔>"', 'kb folders add "<資料夾>"',
+        "setup": ["kb build set auto on|off", 'kb profile apply --from "<填好的設定檔>"', 'kb folders add "<資料夾>"',
                   'kb folders exclude "<別名/相對路徑>" --kind hidden|unused --reason "<一句>"',
                   "kb profile add <節> <欄>=<值>…", 'kb build set people "<她的話>"',
                   'kb build set adopt "<舊 wiki 的路徑>"'],
@@ -288,7 +299,8 @@ def view(vault, data):
     read = "references/adopt.md" if step == "adopt" else f"references/steps.md {STEP_TEXT[step]}"
     got = {"step": step, "not_empty": False, "do": do, "read": read, "after": f"kb build done {step}",
            "done": data.get("done") or {}, "people": data.get("people"), "adopt": data.get("adopt"),
-           "no_sources": bool(data.get("no_sources")), "helper": data.get("helper")}
+           "no_sources": bool(data.get("no_sources")), "helper": data.get("helper"),
+           "auto_ingest": _auto_state(vault, data)}
     if step == "tags":
         from kb._lib import config
         got["tag_suggest_cards_max"] = config.get(vault, "tag_suggest_cards_max")
@@ -304,7 +316,8 @@ def status(cwd, takeover=False):
     if not (p / ".system").is_dir():
         return {"step": "env", "not_empty": not_empty(p), "do": ["kb build env --json"],
                 "read": f"references/steps.md {STEP_TEXT['env']}", "after": "kb build start", "done": {},
-                "people": None, "adopt": None, "no_sources": False, "helper": None}
+                "people": None, "adopt": None, "no_sources": False, "helper": None,
+                "auto_ingest": _auto_state(None, {})}
     vault, data, _got = _locked(p, lambda v, d, t: None, takeover, readonly=True)
     return view(vault, data)
 
@@ -353,10 +366,11 @@ def done(cwd, step):
             batches.close_ids_job(vault, session_of(vault), tid)
         if step == "adopt":  # 段讀完了：暫存清掉（報告的數字不從這裡算）
             _clear_adopt(vault)
-        if step == "env":
-            data["env"] = {"checked": _stamp(), "items": env_items(vault)}
         if step == "setup":
             data["no_sources"] = not sources_lib.load(vault).entries
+        if step in ("env", "inventory") or (step == "setup" and data["no_sources"]):
+            # PDF 工具在盤點開頭（沒登記資料夾的在 setup 最後）才問要不要裝（D-637），裝好的報告不能還寫缺
+            data["env"] = {"checked": _stamp(), "items": env_items(vault)}
         data["done"][step] = _stamp()
         data["step"] = next_step(data, step)
         if data["step"] == "done":
@@ -402,8 +416,8 @@ def people_number(text):
 
 
 def set_value(cwd, key, value):
-    """kb build set people|adopt|helper "<值>"：people 記她的原話（一句、遮值）；adopt 要是舊 llm-wiki vault，記絕對路徑；
-    helper（這次建置要不要派製卡助手，#85）只收 on、off。"""
+    """kb build set people|adopt|helper|auto "<值>"：people 記她的原話（一句、遮值）；adopt 要是舊 llm-wiki vault，記絕對路徑；
+    helper（這次建置要不要派製卡助手，#85）只收 on、off；auto（做完要不要打開自動整理，D-637）同。"""
     def change(vault, data, tid):
         text = str(value or "").strip()
         if not text:
@@ -413,6 +427,11 @@ def set_value(cwd, key, value):
                 raise Refused(BAD_HELPER)
             data["helper"] = text
             return SET_HELPER[text]
+        if key == "auto":
+            if text not in AUTO_VALUES:
+                raise Refused(BAD_AUTO)
+            data["auto"] = text
+            return SET_AUTO[text]
         if key == "people":
             if len(text) > 200 or "\n" in text:
                 raise Refused(VALUE_LONG)

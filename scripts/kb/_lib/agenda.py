@@ -1909,6 +1909,92 @@ def cancel_from_card(vault, card_id, turn_id, by="program"):
     return _mutate(vault, turn_id, fn)
 
 
+def _untouched(it):
+    """從卡抽出來、她沒動過的：推測的、還開著，沒有子項、留言、文件、單號、關係、註記、優先、改期提議、開不開單，負責人照原檔。重複發生的不算（不能併）。"""
+    if it.get("source") != "inferred" or it.get("status") != "open":
+        return False
+    if any(it.get(k) for k in ("checklist", "comments", "docs", "refs", "links", "note", "priority", "proposal", "repeat", "track")):
+        return False
+    return sorted(it.get("owner") or []) == sorted((it.get("origin") or {}).get("owner") or [])
+
+
+def _same_things(items, old, keep):
+    """([(留下的條目, 要併掉的條目)], 可能重複但都留著的幾件)：兩張卡各抽到同種、同日期、同時間、文字也一樣（正規化後）的才配對，那個時間兩邊的件數也要
+    一樣多（D-639 裁定 7）；同種同時間、沒併成的只數有幾件，講給她聽。"""
+    from kb._lib import entities
+
+    def slot(i):
+        return (i.get("kind"), i.get("start"), i.get("date"), i.get("time"))
+
+    def side(card):
+        out = {}
+        for i in items:
+            if i.get("status") != "cancelled" and isinstance(i.get("origin"), dict) and i["origin"].get("card") == card:
+                out.setdefault((*slot(i), entities.key(i.get("text"))), []).append(i)
+        return out
+
+    def count(by_text, at):
+        return sum(len(v) for k, v in by_text.items() if k[:-1] == at)
+
+    def covered(i, to):
+        """i 有的 to 都有：取消 i 不會少掉實體、負責人、標籤、結束時間、幾天前提醒、誰的事。"""
+        return (all(set(i.get(k) or []) <= set(to.get(k) or []) for k in ("entities", "owner", "tags"))
+                and all(i.get(k) in (None, to.get(k)) for k in ("end_time", "lead_days", "whose")))
+    linked = {e["to"] for i in items for e in _links_of(i)}  # 關係只記在一頭：別件連過來的也算她動過
+    pairs, theirs, ours = [], side(old), side(keep)
+    for k, mine in theirs.items():
+        rest = ours.get(k) or []
+        if len(rest) == len(mine) and count(theirs, k[:-1]) == count(ours, k[:-1]):
+            pairs += [(to, i) for to, i in zip(rest, mine)
+                      if _untouched(i) and i["id"] not in linked and not to.get("repeat") and covered(i, to)]
+    gone, taken = {i["id"] for _to, i in pairs}, {to["id"] for to, _i in pairs}
+    others = {slot(i) for v in ours.values() for i in v if i.get("status") == "open" and i["id"] not in taken}
+    return pairs, sum(1 for v in theirs.values() for i in v if i.get("status") == "open" and i["id"] not in gone and slot(i) in others)
+
+
+def swap_cards(vault, swap, turn_id):
+    """一檔兩卡收掉一張（D-639）：兩張各抽了同一件、她沒動過的併成一件；其他的出處（origin、改期提議、相關文件）改成留下那張，不取消。
+    出處的 fp 原本就對不上的不動，照舊會重對（裁定 4）。swap 見 inventory.swap_ids。回 (有沒有改, 可能重複但都留著的幾件)。"""
+    if not _path(vault).exists():
+        return False, 0
+    apply_hand(vault, turn_id)  # 她在 日程.md 改過還沒處理的先照做，配對才看得到（勾了做完、留了言的不能併）
+    changed, alike = False, 0
+    for old, new in swap.items():  # 一張一張來：前一張的先接到留下那張，後一張才比得到
+        pairs, n = _same_things(load(vault)["items"], old, new["id"])
+        alike += n
+        for keep, drop in pairs:
+            merge_dup(vault, keep["id"], drop["id"], turn_id, by="program")
+        changed = _mutate(vault, turn_id, lambda data, one={old: new}: _point_to(data, one, turn_id)) or bool(pairs) or changed
+    return changed, alike
+
+
+def _point_to(data, swap, turn_id):
+    """swap_cards 的換編號那一步。回 (有沒有改, 有沒有改)。"""
+    from kb._lib import inventory
+    hit = False
+    for it in data["items"]:
+        for f in ("origin", "proposal"):
+            at = it.get(f)
+            new = swap.get(at.get("card")) if isinstance(at, dict) else None
+            if new:
+                at["card"] = new["id"]
+                if at.get("fp") == new["was"]:
+                    at["fp"] = new["fp"]
+                _log(it, "出處換成同一份檔留下的那張卡", "program", turn_id)
+                hit = True
+        docs = it.get("docs")
+        if isinstance(docs, list) and any(d in swap for d in docs if isinstance(d, str)):
+            src = (it.get("origin") or {}).get("card")
+            docs = [d for d in inventory.swap_ids(docs, swap) if d != src]  # 來源卡不放 docs
+            if docs:
+                it["docs"] = docs
+            else:
+                it.pop("docs")
+            _log(it, "文件換成同一份檔留下的那張卡", "program", turn_id)
+            hit = True
+    return hit, hit
+
+
 def rename_entity(vault, mapping, turn_id, undo=None):
     """entities.rename／merge 呼叫：entities 清單裡 key 在 mapping 的名稱換成新名（去重，順序照原樣）。沒有 agenda.json 什麼都不做。
     undo 是 entities._Undo：寫之前先記 agenda.json 與 md 的舊內容，中途出錯一起還原。回動到的條目。"""

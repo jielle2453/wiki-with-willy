@@ -25,6 +25,7 @@ reconcile 給 folders exclude／remove：排除或拿掉的位置從條目拿掉
 開不了的夾、快速模式時間到沒走到的部分，底下已知位置原樣不動，不算不見。
 指紋先用位元組 sha256（B-018），OOXML 另算內容指紋。讀改寫整段包 FileLock（I-080）。
 """
+import contextlib
 import copy
 import fnmatch
 import hashlib
@@ -678,14 +679,15 @@ def set_redo_many(vault, values, turn_id, why=None):
     return hit
 
 
-def follow_redo(vault, changes, turn_id, undo=None):
+def follow_redo(vault, changes, turn_id, undo=None, locked=False):
     """程式自己改寫了卡檔（改掛、改名、搬卡；測試第一輪後裁定 6）：changes 是 {卡編號: (改寫前 sha, 改寫後 sha)}，
-    redo 記號等於改寫前的就換成改寫後的，記號照樣有效。有動到才在鎖裡備份、寫；undo（entities._Undo）給了先記舊內容。回有沒有寫。"""
+    redo 記號等於改寫前的就換成改寫後的，記號照樣有效。有動到才在鎖裡備份、寫；undo（entities._Undo）給了先記舊內容；
+    locked：呼叫端已持有清冊的鎖。回有沒有寫。"""
     changes = {k: v for k, v in changes.items() if v[0] and v[1] and v[0] != v[1]}
     p = _path(vault)
     if not changes or not p.exists():
         return False
-    with FileLock(p):
+    with contextlib.nullcontext() if locked else FileLock(p):
         data = load(vault)
         hits = [e for e in data["entries"] if e.get("id") in changes and e.get("redo") == changes[e["id"]][0]]
         if not hits:
@@ -698,6 +700,42 @@ def follow_redo(vault, changes, turn_id, undo=None):
             e["redo"] = changes[e["id"]][1]
         _write(vault, data["entries"])
     return True
+
+
+def swap_ids(value, swap):
+    """筆記清乾淨（D-639）：value（字串、清單、物件，可以巢狀）裡的清冊編號照 swap（{收掉的編號: {"id": 留下的, …}}）換掉；
+    清單裡因此重複的字串只留第一個，其他原樣。回新的，不改原來的。"""
+    if isinstance(value, str):
+        for old, new in swap.items():
+            if old in value:
+                value = re.sub(rf"(?<![0-9A-Za-z_-]){re.escape(old)}(?![0-9A-Za-z_-])", new["id"], value)
+        return value
+    if isinstance(value, dict):
+        return {swap_ids(k, swap): swap_ids(v, swap) for k, v in value.items()}
+    if not isinstance(value, list):
+        return value
+    out, kept = [], {new["id"] for new in swap.values()}
+    for v in (swap_ids(v, swap) for v in value):
+        if not (isinstance(v, str) and v in kept and v in out):
+            out.append(v)
+    return out
+
+
+def swap_refs(refs, swap):
+    """出處清單 [{"id","fp"}]（裁示的 cards、推算的 basis）換編號，同一張只留一條。fp 原本等於收掉那張現在的（was）才換成留下那張的，
+    原本就對不上的不動；兩條併成一條時留對不上的那條，要重對、要重算的提醒不會消失（裁定 4）。"""
+    out = []
+    for r in refs or []:
+        new = swap.get(r.get("id")) if isinstance(r, dict) else None
+        if new:
+            r = dict(r, id=new["id"], fp=new["fp"] if r.get("fp") == new["was"] else r.get("fp"))
+        now = {x["id"]: x["fp"] for x in swap.values()}.get(r.get("id")) if isinstance(r, dict) else None
+        same = next((n for n, x in enumerate(out) if now is not None and isinstance(x, dict) and x.get("id") == r["id"]), None)
+        if same is None:
+            out.append(r)
+        elif out[same].get("fp") == now:
+            out[same] = r
+    return out
 
 
 def unskip_kinds(vault, kinds, turn_id=None):

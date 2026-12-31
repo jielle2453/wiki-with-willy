@@ -544,21 +544,36 @@ def _run(vault):
     return 0
 
 
-def _switch(vault, minutes):
+def can(vault):
+    """建置要不要問自動整理（D-637）：Windows（排程才建得起來）、這台負責整理、找得到 claude 都符合才 True。
+    vault 還沒建給 None。"""
+    from kb._lib import web_chat
+    return schedule.WINDOWS and (vault is None or config.ingest_here(vault)) and web_chat.find_claude() is not None
+
+
+def switch(vault, minutes):
+    """改 auto_ingest_minutes 並建或刪排程，不印；回 (exit code, 給她看的那句)。建置的 done finish 也用（D-637）。"""
     import contextlib
     import io
     from kb import config_cli, journal_cli
     with contextlib.redirect_stdout(io.StringIO()) as said:
         code = config_cli._set(vault, KEY, str(minutes), False, journal_cli.in_conversation(vault))
     if code:
-        print(said.getvalue().strip())
-        return code
+        return code, said.getvalue().strip()
     got = schedule.ensure_auto(vault)
     if minutes and got == "failed":
-        print(SCHEDULE_FAILED)
-        return 1
-    print(ON_TEXT.format(m=_every(minutes)) if minutes else OFF_TEXT)
-    return 0
+        return 1, SCHEDULE_FAILED
+    return 0, on_text(minutes) if minutes else OFF_TEXT
+
+
+def _switch(vault, minutes):
+    code, line = switch(vault, minutes)
+    print(line)
+    return code
+
+
+def on_text(minutes):
+    return ON_TEXT.format(m=_every(minutes))
 
 
 def _every(minutes):

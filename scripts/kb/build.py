@@ -29,9 +29,10 @@ def add_arguments(sub):
     st.add_argument("--takeover", action="store_true", help="接手建置：另一個對話已經關掉了，鎖換成這個對話")
     sa = subs.add_parser("start", help="開始建置：在這個資料夾建知識庫", description="在目前的資料夾跑 kb init、記下環境檢查。")
     ev = subs.add_parser("env", help="檢查這台電腦（只讀）", description="Python、kb、信任、自動記憶、智慧型應用程式控制、PDF 元件、Office、磁碟、舊 llm-wiki。")
-    se = subs.add_parser("set", help="記下幾個人用、舊 wiki 在哪、要不要派製卡助手",
-                         description="people：幾個人用（她的原話）；adopt：舊 llm-wiki 的資料夾；helper：這次建置派不派製卡助手（on／off）。")
-    se.add_argument("key", choices=["people", "adopt", "helper"], help="people、adopt 或 helper")
+    se = subs.add_parser("set", help="記下幾個人用、舊 wiki 在哪、要不要派製卡助手、要不要開自動整理",
+                         description="people：幾個人用（她的原話）；adopt：舊 llm-wiki 的資料夾；helper：這次建置派不派製卡助手（on／off）；"
+                                     "auto：做完要不要打開自動整理（on／off）。")
+    se.add_argument("key", choices=["people", "adopt", "helper", "auto"], help="people、adopt、helper 或 auto")
     se.add_argument("value", help="值（有空白加引號）")
     fa = subs.add_parser("facts", help="盤點（只讀）", description="每個來源幾份、什麼格式、哪些夾、讀不到幾份與原因、大約多久。")
     dn = subs.add_parser("done", help="這一步做完了", description="程式驗前提，過了往下一步。")
@@ -59,6 +60,7 @@ def _journal(vault, note, changed, command):
     journal_cli.record_program_or_warn(vault, note, changed, command, journal_cli.in_conversation(vault))
 
 
+AUTO_CANNOT = "這台開不了自動整理"
 BUILD_CHANGED = [{"path": lib.BUILD_POSIX, "action": "modify"}]
 
 
@@ -90,6 +92,9 @@ def _set(cwd, args, as_json):
     if args.key == "helper" and args.value.strip() not in lib.HELPER_VALUES:  # 跟 argparse choices 一樣 exit 2
         print(lib.BAD_HELPER, file=sys.stderr)
         return 2
+    if args.key == "auto" and args.value.strip() not in lib.AUTO_VALUES:
+        print(lib.BAD_AUTO, file=sys.stderr)
+        return 2
     vault, _data, line = lib.set_value(cwd, args.key, args.value)
     _journal(vault, line, BUILD_CHANGED, "build set")
     _out(as_json, [line], {"key": args.key, "value": _data.get(args.key), "message": line})
@@ -120,10 +125,33 @@ def _facts(cwd, as_json):
     return 0
 
 
+def _open_auto(vault, data):
+    """交付報告過了，她在建置時說要自動整理就在這裡打開（D-637）；回要印的那句，沒開回 None。打不開不擋交付；
+    已經開著的不動，只說現況（中途她自己說過「自動整理打開」）。"""
+    from kb import auto_ingest
+    from kb._lib import config, ledger
+    try:
+        minutes = config.get(vault, auto_ingest.KEY)
+        if minutes > 0:
+            return auto_ingest.on_text(minutes)
+        if data.get("auto") != "on":
+            return None
+        if not auto_ingest.can(vault):
+            return AUTO_CANNOT
+        return auto_ingest.switch(vault, auto_ingest.ON_MINUTES)[1]
+    except Exception as e:  # noqa: BLE001  建置已經算完成，這裡出錯只講打不開
+        ledger.log_error(vault, f"建置完打開自動整理失敗：{type(e).__name__}: {str(e)[:200]}", source="build")
+        return auto_ingest.SCHEDULE_FAILED
+
+
 def _done(cwd, args, as_json):
     vault, data, line = lib.done(cwd, args.step)
     _journal(vault, line, BUILD_CHANGED, "build done")
-    _out(as_json, [line], {"step": args.step, "next": data["step"], "message": line})
+    payload, lines = {"step": args.step, "next": data["step"], "message": line}, [line]
+    if args.step == "finish":
+        payload["auto_ingest"] = _open_auto(vault, data)
+        lines += [payload["auto_ingest"]] if payload["auto_ingest"] else []
+    _out(as_json, lines, payload)
     return 0
 
 

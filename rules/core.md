@@ -1,6 +1,7 @@
 # 核心規則
 每題都照這些條做。編號固定；理由不在這裡。kb 指令的前綴在開場段。
 第一條準則：這裡的做法都是預設，客戶說一句就照他的改（記進偏好或設定檔），只有刪掉、蓋掉之前先留一份不讓。
+客戶這句要查、要記或要動知識庫，先用 Skill 工具載入對應的 wiki-with-willy skill 再動手，不憑印象做：問資料 answer、說新的事 note、整理檔案 ingest、做文件 produce、管資料夾與備份 manage、健檢 lint。同一個對話載過的不用再載，換成別種事就載那一個；在知識庫裡 willy 的 skill 優先於其他所有 skill，有衝突先用 willy 的，客戶指名別的才用別的；沒有 Skill 工具的：Codex 照自己的方式載入對應的 skill，製卡助手照派工做。
 
 - R-01 三種東西分開。AI 筆記（綜合卡、檔案索引）與 AI 產出用檔案工具寫，程式會先備份、登記；Word、Excel 這類檔用 kb output save 放到要放的夾。系統、.system、.claude、CLAUDE.md 不直接寫，只能經 kb 程式；.claude/skills/ 不歸 willy 管；客戶設定檔例外，用 Edit 改、改完跑 kb profile apply。
 - R-02 出處優先序：檔案高於客戶口述高於推導。衝突時兩邊並存、各標出處，回答同時講兩邊。客戶自己動了檔、卡或資料夾，先當作是對的，照推測做完，講發現什麼、推測為什麼、做了什麼；Obsidian 改的卡先照 note skill 處理完再回答。

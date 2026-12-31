@@ -13,7 +13,7 @@ payload 有 source 且不是 user／sdk。
 payload 的 transcript_path 記進回合檔（收件匣第 3 點，只存路徑）。
 每句開頭的檢查（放寬丙 3b，D-327）：hooks/_checks.py 的 turn_lines 照順序做（這台每天第一句的版本／搬家／日程、檔案比對、
 卡與標籤手改、設定檔手改、找不到的來源、整理提示），時間到就停、下一句接著；跟「整理被停了」那句併成同一個 additionalContext 輸出。
-其餘不輸出。任何例外寫 .system/hook-errors.log，永遠 exit 0，不能擋住客戶提問。
+最後一行提醒先載入對應的 skill、列出這個對話載過的（_skill_line，D-641）。其餘不輸出。任何例外寫 .system/hook-errors.log，永遠 exit 0，不能擋住客戶提問。
 hook 不是從 scripts/ 跑的，所以這裡動 sys.path（hooks/*.py 是唯一例外，CLAUDE.md 三）。
 """
 import json
@@ -43,6 +43,10 @@ NOT_A_PROMPT = ("<task-notification", "<cross-session-message", "<system-reminde
 STOPPED = "上一句的整理被你停了：這個對話不再自動整理，你說整理才做；回答用現有的資料。"
 PAUSED = ("上一句的整理停在一半（{left}；可能是她按了停止，也可能是整理中多說了一句）：先回答她這句；"
           "回答最後問一句「剛才的整理停在一半：{left}，要我接著做嗎？」，她說好才跑 `cards dispatch`。不要說她按了停止。")  # #85 裁定 7
+
+
+SKILL_FIRST = "這句要查、要記或要動知識庫，先載入對應的 wiki-with-willy skill 再動手，它優先於其他所有 skill；無關的不用。"  # D-641
+SKILLS_SEEN = "已載過：{names}。"
 
 
 def main():
@@ -103,6 +107,10 @@ def main():
                 lines += _checks.turn_lines(vault, sid)
             except BaseException as e:  # noqa: BLE001  檢查失敗只少提醒，回合照開
                 _log(e, payload)
+        try:
+            lines += _skill_line(vault, data, prompt, payload)
+        except BaseException as e:  # noqa: BLE001  只少這一行，回合照開
+            _log(e, payload)
         if lines:
             _emit("\n".join(lines))
     except BaseException as e:  # noqa: BLE001  任何例外都要吞掉
@@ -131,6 +139,18 @@ def _ingest_stopped(vault, previous):
         return [PAUSED.format(left=batches.paused_left_text(got["waiting_parts"]))]
     turn.mark(vault, "ingest_stopped")
     return [STOPPED]
+
+
+def _skill_line(vault, data, prompt, payload):
+    """每句最後一行（D-641）：提醒先載入 skill，這個對話載過的接在後面。不印：Codex（沒有 Skill 工具）、`/` 開頭的指令、
+    無人自動整理（它的提示已經寫了先載 ingest）、建置還沒做完。"""
+    from kb._lib import batches, turn
+    if (_codex is not None and _codex.is_codex(payload)) or str(prompt).lstrip().startswith("/"):
+        return []
+    if batches.unattended() or _building(vault):
+        return []
+    seen = turn.skills_seen(data)
+    return [SKILL_FIRST + (SKILLS_SEEN.format(names="、".join(seen)) if seen else "")]
 
 
 def _emit(context):

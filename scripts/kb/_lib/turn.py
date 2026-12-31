@@ -109,6 +109,8 @@ def start(vault, session_id, prompt, inherit=None, transcript=None):
             data[SESSION_FLAG] = True  # 「還有 N 件…」一個對話只說一次（D-225）：跟著每一句帶下去
         if old and isinstance(old.get("checks"), dict):
             data["checks"] = old["checks"]  # 每句開頭的檢查記的上次時間與講過的事（hooks/_checks.py，放寬丙 3b）
+        if skills_seen(old):
+            data["skills_seen"] = skills_seen(old)  # 這個對話載過的 skill（D-641）：跟著每一句帶下去
         _keep(vault, old)
         write_json_atomic(_session_file(vault, session_id), data)
     write_json_atomic(_current_file(vault), data)
@@ -457,8 +459,24 @@ def set_checks(vault, session_id, checks):
         return _set(vault, session_id, checks=dict(checks))
 
 
-def set_done(vault, session_id):
-    return _set(vault, session_id, done=True)
+def skills_seen(data):
+    """回合檔記的「這個對話載過的 skill」（D-641），照載入順序；沒有、壞的回 []。"""
+    got = (data or {}).get("skills_seen")
+    return [s for s in got if isinstance(s, str)] if isinstance(got, list) else []
+
+
+def set_done(vault, session_id, skills=()):
+    """這一句答完。skills（D-641）：這句載入的 skill，併進 skills_seen，下一句開頭提醒時列出來。"""
+    if not skills:
+        return _set(vault, session_id, done=True)
+    seen = skills_seen(_read_turn(_session_file(vault, session_id) if session_id else _now_file(vault)))
+    return _set(vault, session_id, done=True, skills_seen=list(dict.fromkeys([*seen, *skills])))
+
+
+def asked_at(data):
+    """客戶說這一句的時間（當地，YYYY-MM-DDTHH:MM:SS）：退回自己這句時開的新回合算原回合的（日誌也是寫回那一行），D-641。"""
+    t = _turn_time(journal_key(data))
+    return t.strftime("%Y-%m-%dT%H:%M:%S") if t else data.get("started")
 
 
 def set_prompt_head(vault, session_id, text):

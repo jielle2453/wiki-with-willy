@@ -1,6 +1,7 @@
 """Stop 工作日誌入口（D-083）：AI 答完一句話，把這回合那一行補完：結果、做了、改了、done。
 
 結果取 payload 的 last_assistant_message，壓成一行、遮值再截（D-061、D-086）；沒有這個鍵（舊版 Claude Code）寫固定句，不解析 transcript。
+這句載了哪些 skill、有沒有動到知識庫從 transcript 的尾巴算（_lib/usage，D-641），寫進日誌那行、併進回合檔 skills_seen；算不出來記 null。
 回合記了 secret_shown（這句回答給了密碼，密碼與守門）就只記固定句，不碰回答。
 回答裡出現這個知識庫存在憑證管理員的值（4 字以上，一模一樣）也只記固定句；讀不到憑證管理員跳過、寫 log。
 收尾一律刪 .system/temp/*.secret*（「可以讀」的密碼檔的暫存），刪不掉寫 log。
@@ -85,6 +86,7 @@ def _finish(vault, sid, data, message, payload):
     """這一句答完：補完日誌那一行、回合記 done（只收第一次）。"""
     from kb._lib import config, journal, turn
 
+    used = _usage(vault, data, payload)
     if data.get("secret_shown"):
         result, truncated = SECRET_RESULT, False
     elif isinstance(message, str) and _has_saved_value(vault, message, payload):
@@ -94,8 +96,19 @@ def _finish(vault, sid, data, message, payload):
     else:
         result, truncated = NO_MESSAGE, False
     note, note_by, changed = journal.finish_fields(vault, data)
-    journal.complete_turn(vault, data, result, note, note_by, changed, interrupted=False, result_truncated=truncated)
-    turn.set_done(vault, sid)
+    journal.complete_turn(vault, data, result, note, note_by, changed, interrupted=False, result_truncated=truncated, usage=used)
+    turn.set_done(vault, sid, skills=(used or {}).get("skills") or ())
+
+
+def _usage(vault, data, payload):
+    """這一句載了哪些 skill、有沒有動到知識庫（D-641）：讀對話紀錄的尾巴；算不出來回 None，日誌照寫。"""
+    try:
+        from kb._lib import turn, usage
+
+        return usage.of_turn(payload.get("transcript_path") or data.get("transcript"), turn.asked_at(data), vault)
+    except BaseException as e:  # noqa: BLE001
+        _log(e, payload)
+        return None
 
 
 def _jobs(vault, sid, message, payload, here=None):

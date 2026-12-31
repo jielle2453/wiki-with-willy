@@ -10,6 +10,7 @@
 結果先壓成一行再遮再截（值跟關鍵詞隔空行也遮得到，測試後修正 M2）。
 recent 可篩（answer 第 7 點，D-158）：只要有改動的、問／結果／做了裡有某個詞的（NFKC casefold）、某天之後的，可疊加；
 changed_text 把改了的路徑照區分類成白話（綜合卡、檔案卡、AI 產出、系統檔照檔名說），給 kb journal recent 印。
+回合行多記這句載了哪些 skill、之前載過哪些、有沒有動庫、是不是無人自動整理（D-641；md 頁不顯示，統計在 _lib/usage）。
 """
 import contextlib
 import json
@@ -264,7 +265,9 @@ def _clean_changed(changed):
     return [{"path": c.get("path"), "action": c.get("action")} for c in (changed or [])]
 
 
-def _complete_row(turn_data, result, note, note_by, changed, interrupted, result_truncated=None, vault=None, actions=None):
+def _complete_row(turn_data, result, note, note_by, changed, interrupted, result_truncated=None, vault=None, actions=None,
+                  usage=None):
+    """usage（D-641）：usage.of_turn 算的；沒有（中斷、讀不到對話紀錄）skills、used_vault 記 null。"""
     if result_truncated is None:
         result_truncated = str(result or "").endswith(TRUNCATED_TAIL)
     row = _open_row(turn_data, vault)
@@ -278,6 +281,13 @@ def _complete_row(turn_data, result, note, note_by, changed, interrupted, result
         "note_by": note_by,
         "changed": _clean_changed(changed),
     })
+    from kb._lib import batches  # batches 會 import turn，用到才載
+    usage = usage or {}
+    row.update({"skills": usage.get("skills"), "skills_had": turn.skills_seen(turn_data), "used_vault": usage.get("used_vault")})
+    if usage.get("other_skill"):  # 沒載 willy 的、載了別的 skill
+        row["other_skill"] = True
+    if batches.unattended():
+        row["unattended"] = True
     if actions:  # 位置類動作與 JSON 條目的單欄改動（放寬丙）：永久留，回合備份清掉後搬動、改名、建夾還能照這裡改回；舊行沒有這欄照讀
         row["actions"] = actions
     return row
@@ -299,10 +309,10 @@ def actions_for(vault, turn_data):
         return []
 
 
-def complete_turn(vault, turn_data, result, note, note_by, changed, interrupted, result_truncated=None):
-    """回合補完（Stop 或中斷補記）：同一行換成完整的一行，done true。"""
+def complete_turn(vault, turn_data, result, note, note_by, changed, interrupted, result_truncated=None, usage=None):
+    """回合補完（Stop 或中斷補記）：同一行換成完整的一行，done true。usage 是這句載了哪些 skill、有沒有動庫（D-641）。"""
     row = _complete_row(turn_data, result, note, note_by, changed, interrupted, result_truncated, vault,
-                        actions_for(vault, turn_data))
+                        actions_for(vault, turn_data), usage)
     _locked_edit(vault, month_of(row["turn"]), _upsert_rows([row]))  # row["turn"] 是 journal_key：跨月的退回寫回原月（R3-L1）
 
 

@@ -385,20 +385,29 @@ def _periodic(vault, sources, path, to, cwd, from_, name, fname, ext, digest, tu
 
 # ---------- 對話紀錄 ----------
 
-def _lines_backwards(path):
-    """從檔尾往前一行一行給（bytes）；紀錄可能很大，不整份讀。"""
+class TooFar(Exception):
+    """從檔尾往前讀超過 limit 還沒讀完（呼叫端給了 limit 才會丟）。"""
+
+
+def _lines_backwards(path, limit=None):
+    """從檔尾往前一行一行給（bytes）；紀錄可能很大，不整份讀。limit（bytes）：讀滿還要再往前就丟 TooFar（_lib/usage 用）。"""
     with open(path, "rb") as f:
         f.seek(0, os.SEEK_END)
-        pos, buf = f.tell(), b""
+        pos, tail = f.tell(), []  # tail：還沒湊滿一行的片段，後面的在前（一行好幾 MB 的圖也只接一次）
+        stop = None if limit is None else pos - limit
         while pos > 0:
+            if stop is not None and pos <= stop:
+                raise TooFar(limit)
             step = min(READ_CHUNK, pos)
             pos -= step
             f.seek(pos)
-            buf = f.read(step) + buf
-            parts = buf.split(b"\n")
-            buf = parts[0]
-            yield from reversed(parts[1:])
-        yield buf
+            parts = f.read(step).split(b"\n")
+            if len(parts) > 1:
+                yield parts[-1] + b"".join(reversed(tail))
+                yield from reversed(parts[1:-1])
+                tail = []
+            tail.append(parts[0])
+        yield b"".join(reversed(tail))
 
 
 def _blocks(content):
@@ -451,7 +460,7 @@ def read_messages(path, prev=False):
     found, groups = [], []
     chain, want = False, None
     try:
-        for d in _records_backwards(path):
+        for d in records_backwards(path):
             if not found:
                 if _upload_paths(d) is not None:
                     groups.append(_upload_paths(d))
@@ -483,9 +492,9 @@ def read_messages(path, prev=False):
     return found
 
 
-def _records_backwards(path):
-    """從檔尾往前一筆一筆給紀錄（dict）；壞行（寫到一半的最後一行）跳過。"""
-    for raw in _lines_backwards(path):
+def records_backwards(path, limit=None):
+    """從檔尾往前一筆一筆給紀錄（dict）；壞行（寫到一半的最後一行）跳過。limit 同 _lines_backwards。"""
+    for raw in _lines_backwards(path, limit):
         if not raw.strip():
             continue
         try:

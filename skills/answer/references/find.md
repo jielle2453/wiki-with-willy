@@ -13,7 +13,7 @@
 - `read_ranges`：綜合卡要讀的行號範圍 `[[起行, 行數], …]`，檔頭、相關檔、紀事不在裡面。
 - `cards`：掛著的檔案卡，新的在前。每張有 `title`、`card_type`、`date`（沒寫日期的是「未載」）、`entities`、`read`（完整／部分）、
   `path`（卡在哪，給 Read 用）、`stale`（原檔改過還沒重做，或標了要重做；`redo` 是 true 的是後面那種，`redo_reason` 是「客戶說卡讀錯了」或「程式以前讀錯」：後者她沒說過，不要說成她說的，數字跑 `kb convert` 照原檔答）、`ruled_out`（客戶說過別信）、`archived`（封存的，排在後面）、`rulings`（卡上有口述為準的裁示才有）。
-- `statements`：客戶說過、還有效的口述（只看到最新的，被取代或收回的不會出現）。
+- `statements`：客戶說過、還有效的口述（只看到最新的，被取代或收回的不會出現）。名稱沒登記時是文字提到那個字的，用法見第十節。
 - `rulings`：裁示，口述為準（`spoken_wins`）排在前面；`cards` 是它掛的卡，`date` 是客戶說的那天（短標用）。
 - `findings`：之前記下的推算。`stale` 是 false 的直接用（短標〔我算的〕）；true 的沒有 `text`，只有 `redo`（算法），照材料重算，不要提舊結果。
 - `agenda`：掛著它、還沒結束的日程。
@@ -80,8 +80,8 @@
 
 ## 六、名稱沒登記：`mentions`
 
-她說的是簡稱時：lookup 帶 `partial` 是照名稱或別名含有這個字的唯一實體查的，回答講全名；同時帶 `elsewhere`（卡）、`elsewhere_agenda`（日程）、`elsewhere_in_progress`（還沒整理的檔，像的讀原檔）是另外提到這個字、不在它底下的，可能是另一個對象，有 `note` 就照它做；帶 `similar` 挑對得上問題的用全名再 lookup，看不出是哪個就問她。
-lookup 回 `entity: null` 時，`mentions` 列標題或正文出現這個詞的卡（欄位同 `cards`，多 `where` 是標題或正文、`open` 是原檔在哪），`mentions_total` 是全部份數；`agenda` 是內文有這個詞的日程。有 `note` 就照它做。
+她說的是簡稱時：lookup 帶 `partial` 是照名稱或別名含有這個字的唯一實體查的，回答講全名；同時帶 `elsewhere`（卡）、`elsewhere_agenda`（日程）、`elsewhere_statements`（她說過的話，用法見第十節）、`elsewhere_in_progress`（還沒整理的檔，像的讀原檔）是另外提到這個字、不在它底下的，可能是另一個對象，有 `note` 就照它做；帶 `similar` 挑對得上問題的用全名再 lookup，看不出是哪個就問她。
+lookup 回 `entity: null` 時，`mentions` 列標題或正文出現這個詞的卡（欄位同 `cards`，多 `where` 是標題或正文、`open` 是原檔在哪），`mentions_total` 是全部份數；`agenda` 是內文有這個詞的日程，`statements` 是提到這個詞的口述（最多 5 條，用法見第十節）。有 `note` 就照它做。
 升級前做的舊卡（沒有實體欄）也找得到。讀那幾張卡回答，不跟她說「登記」；她要把這個名字建成案子交 note。
 要讀的位置都在這裡，直接讀，不用再跑 `kb find`、`kb cards list` 找卡。`ruled_out`、`stale`、`redo`、`archived`、`rulings` 照第一節的意思用；`entity_rulings` 是她對那張卡的對象說過以她為準的話，不一定講這份，對得上問的事才用。
 最後一招：完全沒提到實體、也不是按卡篩得出來的問題（「誰的報價寫過防水保固」），才用 `kb find "<字>" --json`（比卡標題與內文），它沒帶 `ruled_out`：引用前跑一次 `kb cards list --json`，照編號找那張的 `ruled_out`。
@@ -125,6 +125,7 @@ lookup 回 `entity: null` 時，`mentions` 列標題或正文出現這個詞的�
 
 - 結果：`parsed` 是怎麼拆的，回答第一句講一句「照 實體 王大明、卡型 報價、時間 9/1～9/30 找」；`files` 每筆有卡標題、卡型、日期、掛的實體，`open` 是原檔路徑（link 條目是網址）；`hit` 是 title（標題命中，排前面）、body（內文命中）或 filter（只照條件篩）；`entities` 是認到的實體與綜合卡內文提到的。
 - 她問分析用的原始檔案、原始數據放在哪：`open` 是筆記自己的路徑，不拿來答；讀那份筆記，照 `verify.md` 第五節答（D-643）。
+- `statements`：她說過、提到這些字的話（最多 5 條，`statements_total` 是全部），`entities` 是掛在誰名下。只用跟她問的同一件事的，不相關的不提。跟檔寫的不同就兩邊都講：她說的是「改成」，先講新的，再講「那份檔還寫 3 萬」；檔的日期比她說的晚，就先講檔、再講她說過什麼（檔沒寫日期的照原本）；說「好像」「還在談」的照檔答，可以補一句在談。`files` 的 `rulings` 講的是同一件就只講一次。短標〔你 1/1 說的〕，多人用時照 `said` 寫是誰說的。
 - `more` 為真：只列了前面的（`total` 是全部幾份），說一句加幾個字可以縮小，不自己挑。
 - 不同種類的條件是「而且」；實體、卡型、標籤同一種是「或」（「信義王 大安陳 報價」＝這兩案的報價）；剩下的字要全中。結果有 `some_words: true`：沒有一份每個字都中，列的是中了部分字的，回答說一句「沒有完全對上的，列出有對到部分字的」。
 - 只讀卡與綜合卡、不讀原檔（卡上沒有她要的細節，照 `verify.md` 第六節讀原檔）。

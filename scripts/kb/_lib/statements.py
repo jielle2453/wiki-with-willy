@@ -20,6 +20,7 @@ from kb._lib import machine
 STATEMENTS_POSIX = ".system/statements.json"
 ARCHIVE_POSIX = ".system/statements-archive.json"
 SCHEMA_VERSION = 1
+STATEMENTS_MAX = 5  # 用字找到的口述最多列幾條（D-645）
 STATUSES = ("active", "superseded", "withdrawn")
 TEXT_MAX = 200
 BAD_CHARS = '"$`\\'  # 一句口述會被貼進雙引號的指令（同 plan.FREE_TEXT_RULE）
@@ -80,6 +81,55 @@ def active_for(data, name):
     k = entities.key(name)
     return [s for s in data["statements"] if s.get("status") == "active"
             and any(entities.key(n) == k for n in s.get("entities") or [])]
+
+
+def matching(vault, pieces, without=None):
+    """用字找口述（kb find、kb lookup，D-645）：回 (前 STATEMENTS_MAX 條, 全部條數)，只看有效的。
+    pieces 是 find.parse 的 parsed 那種清單；時間不算，一個字的不算（除非全部都只有一個字，或除了實體只剩一個字的）。字在口述文字裡就算中，
+    實體另外看有沒有掛在它名下；除了實體還有別的字時，至少要中一個不是實體的。
+    有實體時，掛在別的案子或廠商的不列：只留掛在那個實體、客戶自己、沒掛實體、文字裡提到它（名稱或別名）的。中得多的在前，再來新的在前。
+    without 是登記的名稱：掛在它名下的不算（lookup 照簡稱查時另外列的）。每條是 synthesis.statement_brief 加 entities。"""
+    from kb._lib import entities, synthesis
+    parts = {}  # {(字的 key, 實體的 key 或 None)}，照出現的順序、同一塊只算一次
+    for p in pieces:
+        k = entities.key(p.get("text")).strip()
+        if k and p.get("kind") != "time":
+            parts[(k, entities.key(p.get("value")) if p.get("kind") == "entity" else None)] = True
+    need_word = any(owner is None for _k, owner in parts)
+    words = [p for p in parts if p[1] is None]
+    words = [p for p in words if len(p[0]) > 1] or words  # 實體加一個字（「信義王 漆」）：那個字照算，不變成只打名字
+    owners = [p for p in parts if p[1] is not None]
+    if any(len(k) > 1 for k, _owner in parts):
+        owners = [p for p in owners if len(p[0]) > 1]
+    if not owners and not words:
+        return [], 0
+    asked, mine, named = {k for _t, k in owners}, set(), {}  # mine：客戶自己；named：{實體 key: 文字裡的寫法}
+    if owners:
+        for e in entities.load(vault)["entities"]:
+            if entities.is_self(e):
+                mine.add(entities.key(e.get("name")))
+            elif entities.key(e.get("name")) in asked:
+                named[entities.key(e["name"])] = [k for k in map(entities.key, entities.words(e)) if len(k) > 1]
+    for typed, k in owners:
+        named[k] = named.get(k, []) + [typed]
+    skip = entities.key(without) if without else None
+    rows = []
+    for at, s in enumerate(load(vault)["statements"]):
+        if s.get("status") != "active":
+            continue
+        names = {entities.key(n) for n in s.get("entities") or []}
+        if skip is not None and skip in names:
+            continue
+        text = entities.key(s.get("text"))
+        about = sum(1 for k in asked if k in names or any(w in text for w in named[k]))
+        said = sum(1 for k, _none in words if k in text)
+        if asked and not about and names and not names & mine:
+            continue
+        if said or (about and not need_word):
+            rows.append((about + said, str(s.get("date") or ""), at, s))
+    rows.sort(key=lambda r: r[:3], reverse=True)
+    return [dict(synthesis.statement_brief(s, vault), entities=list(s.get("entities") or []))
+            for _n, _d, _at, s in rows[:STATEMENTS_MAX]], len(rows)
 
 
 # ---------- 寫 ----------

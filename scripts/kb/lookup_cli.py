@@ -62,6 +62,22 @@ def _card_line(c):
     return f"- {c['date']} {c['title']}" + (f"（{detail}）" if detail else "") + _marks(c)
 
 
+def ruling_lines(row):
+    """卡上有口述為準的，卡那行下面一條一行（lookup、find 共用）；沒有回 []。"""
+    return [f"  {rulings.KIND_TEXT.get(r['kind'], r['kind'])}（她 {r['date']} 說的，以這句為準）：{r['text']}" for r in row.get("rulings") or []]
+
+
+def said_lines(rows, total, head="她說過的："):
+    """用字找到的口述（lookup、find 共用，D-645）：一條一行，括號裡是掛在誰名下、多人時誰說的；沒有回 []。"""
+    if not rows:
+        return []
+    out = [head]
+    for s in rows:
+        tail = "，".join(x for x in ("、".join(s.get("entities") or []), s.get("said")) if x)
+        out.append(f"- {s['date']} {s['text']}" + (f"（{tail}）" if tail else ""))
+    return out + ([f"還有 {total - len(rows)} 條沒列"] if total > len(rows) else [])
+
+
 def _mention_lines(rows, total):
     """照名字找到的卡，一張一行：帶卡與原檔在哪，不用再查一輪（D-616）。"""
     out = []
@@ -69,7 +85,7 @@ def _mention_lines(rows, total):
         place = m["open"] or {}
         out.append("｜".join([_card_line(m), f"{m['where']}有這個詞"] + (["對象：" + "、".join(m["entities"])] if m["entities"] else [])
                             + [f"卡：{m['path']}", f"原檔：{place.get('path') or place.get('url') or '這台電腦找不到'}"]))
-        out += [f"  {rulings.KIND_TEXT.get(r['kind'], r['kind'])}（她 {r['date']} 說的，以這句為準）：{r['text']}" for r in m.get("rulings") or []]
+        out += ruling_lines(m)
         out += [f"  {r['entity']}另有口述為準（不一定是這份）：{r['text']}" for r in m.get("entity_rulings") or []]
     return out + ([f"……還有 {total - len(rows)} 張"] if total > len(rows) else [])
 
@@ -101,15 +117,17 @@ def _lines(got):
         if got["mentions"]:
             out = [f"沒有登記「{got['query']}」；有 {got['mentions_total']} 張卡提到它"] + similar
             out += _mention_lines(got["mentions"], got["mentions_total"]) + ([got["note"]] if got.get("note") else [])
-        elif got["agenda"]:
-            out = [f"沒有登記「{got['query']}」；沒有卡提到它，有 {len(got['agenda'])} 條日程提到"] + similar
+        elif got["agenda"] or got["statements"]:
+            has = [f"有 {n} 條{what}提到" for n, what in ((len(got["agenda"]), "日程"), (got.get("statements_total", 0), "她說過的話")) if n]
+            out = [f"沒有登記「{got['query']}」；沒有卡提到它，{'、'.join(has)}"] + similar
         else:
             out = [lookup_lib.NOTHING] + similar
+        out += said_lines(got["statements"], got.get("statements_total", 0))
         if got["agenda"]:
             out += [f"日程（{lookup_lib.IN_TEXT}）："] + _agenda_lines(got["agenda"])
         return out + ([got["no_name"]] if got.get("no_name") else []) + wip_lines(got)
     e = got["entity"]
-    apart = any(got.get(k) for k in ("elsewhere", "elsewhere_agenda", "elsewhere_in_progress"))
+    apart = any(got.get(k) for k in ("elsewhere", "elsewhere_statements", "elsewhere_agenda", "elsewhere_in_progress"))
     out = [f"沒有登記「{got['query']}」，照「{got['partial']}」查："] if got.get("partial") else []
     out.append(_summary(got))
     if e["aliases"]:
@@ -152,6 +170,9 @@ def _lines(got):
         where = f"提到「{got['query']}」、不在「{e['name']}」底下"
         if got.get("elsewhere"):
             out += [f"另有 {got['elsewhere_total']} 張{where}："] + _mention_lines(got["elsewhere"], got["elsewhere_total"])
+        if got.get("elsewhere_statements"):
+            n = got["elsewhere_statements_total"]
+            out += said_lines(got["elsewhere_statements"], n, f"另有 {n} 條她說過的話{where}：")
         if got.get("elsewhere_agenda"):
             out += [f"另有 {len(got['elsewhere_agenda'])} 條日程{where}："] + _agenda_lines(got["elsewhere_agenda"])
         if got.get("elsewhere_in_progress"):

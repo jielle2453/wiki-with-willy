@@ -12,7 +12,7 @@ import re
 import unicodedata
 from pathlib import Path
 
-from kb._lib import agenda, card_index, cards, config, entities, home, inventory, lookup, rulings
+from kb._lib import agenda, card_index, cards, config, entities, home, inventory, lookup, rulings, statements
 from kb._lib import sources as sources_lib
 
 KIND_RANK = {"entity": 0, "type": 1, "tag": 2, "time": 3}
@@ -241,10 +241,18 @@ def _type_has_cards(vault, q, parsed, cond, ent_data):
 
 def find(vault, q, today=None):
     """回 {"q","parsed","entities","files","total","more"}（格式見 spec 第 2 節）；第二次才找到的另加 "fallback": true；
-    兩次都 0 筆另加 in_progress、in_progress_total（同 lookup.wip_hint，#37）。"""
+    兩次都 0 筆另加 in_progress、in_progress_total（同 lookup.wip_hint，#37）。
+    statements、statements_total 是她說過的話（statements.matching，D-645），一律帶；照第一次拆的找，不受第二次影響。"""
     ent_data = entities.load(vault)
     prof = cards._profile_or_default(vault)[0]
     parsed, cond = parse(vault, q, today, ent_data, prof)
+    out = _find_files(vault, q, parsed, cond, ent_data)
+    out["statements"], out["statements_total"] = statements.matching(vault, parsed)
+    return out
+
+
+def _find_files(vault, q, parsed, cond, ent_data):
+    """find 的檔那部分：照條件找，0 筆再整串當字找一次，還是 0 筆附製作中的檔。"""
     out = _search(vault, q, parsed, cond, ent_data)
     if out["files"]:
         return out

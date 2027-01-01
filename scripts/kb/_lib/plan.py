@@ -563,9 +563,11 @@ def locked_same_kind(vault, out):
 
 # ---------- 裁示遇到原檔改版（note 改知識第 7 點，D-150） ----------
 
-RULING_QUESTIONS = {
-    "ruled_out": ("「{files}」改過了，你之前說別信，現在可以信了嗎？", "可以了", "還是別信"),
-    "spoken_wins": ("「{files}」改過了，你之前說以你說的為準，現在還是嗎？", "改用新版", "還是以我說的為準"),
+SPOKEN_DROP_NOTE = ("裁示收回後，kb statement list --json 找到講同一件事的口述，也 kb statement withdraw <編號>，不問要不要恢復更舊的；"
+                    "是案子、廠商的事就不收")  # D-645 裁定 9：跟著題目給，不管載入哪個 skill 都看得到
+RULING_QUESTIONS = {  # 問句、收回那個答案、照舊那個答案、收回那個答案的 note
+    "ruled_out": ("「{files}」改過了，你之前說別信，現在可以信了嗎？", "可以了", "還是別信", None),
+    "spoken_wins": ("「{files}」改過了。你之前說「{text}」，現在還是以這句為準嗎？", "改用新版", "還是以我說的為準", SPOKEN_DROP_NOTE),
 }
 
 
@@ -578,10 +580,10 @@ def _ruling_asks(vault):
     out = []
     for hit in rulings.drifted(vault, data):
         r = hit["ruling"]
-        question, yes, no = RULING_QUESTIONS[r["kind"]]
+        question, yes, no, note = RULING_QUESTIONS[r["kind"]]
         files = "」「".join(c["file"] for c in hit["cards"])
-        out.append(_ask(f"ruling:{r['id']}", "ruling_recheck", question.format(files=files), [
-            _result(yes, [cmd("ruling", "remove", r["id"])]), _result(no, [cmd("ruling", "recheck", r["id"])])]))
+        out.append(_ask(f"ruling:{r['id']}", "ruling_recheck", question.format(files=files, text=r.get("text")), [
+            _result(yes, [cmd("ruling", "remove", r["id"])], **({"note": note} if note else {})), _result(no, [cmd("ruling", "recheck", r["id"])])]))
     return out
 
 

@@ -12,6 +12,8 @@ D-616：mentions 每張帶 cards 那幾欄加 where、open（原檔在這台哪�
 放寬丙：cards 每張多 archived（清冊封存的排後面）、卡上有口述為準裁示的多 rulings；實體封存了頂層 archived 是 true。
 tags（標籤字典第四節第 6 點）：實體清單的標籤正本 [{"field","words"}]，照第八節的順序（D-505：沒有綜合卡的也有）；沒標過是空的。
 #65 拿掉記帳：不再回 fields、money、owed_to（數字欄與帳都拿掉了；她講到的錢在口述裡）。
+D-645：沒登記時 statements 是文字提到問的字的口述（statements.matching，每條多 entities），多 statements_total；照簡稱查時不在它名下、
+提到那個字的另放 elsewhere_statements、elsewhere_statements_total，沒有就不帶。
 推算 stale 的那筆 text 是 null、多 redo「依據變了，要用就重算：<how>」（B-100）；findings.brief 不動，綜合卡待辦要原文。
 """
 from pathlib import Path
@@ -166,7 +168,7 @@ def lookup(vault, query):
     """回 {"query","entity","synthesis","read_ranges","cards","statements","rulings","findings","agenda","unsorted","mentions","verify_max",
     "in_progress"（算在這個實體下的製作中檔，同 cards.wip 的欄位，D-525；沒登記也沒卡提到時是全部製作中的檔，檔名有問的詞的在前，#37）}
     （mentions 有兩張以上，或有 elsewhere：多 note，給 AI 的指示 SAME_NAME；沒登記多 mentions_total 與 similar〔名稱或別名含有問的字的實體 {name,type}〕；沒卡提到再多 in_progress_total；
-    similar 只有一個時照它查，多 partial: 全名，query 照舊是問的字，#37 重開；提到問的字、不在它底下的卡多 elsewhere、elsewhere_total，欄位同 mentions，日程多 elsewhere_agenda，製作中的檔多 elsewhere_in_progress，D-616）。verify_max 是要逐份核對的份數上限（answer_verify_max，answer 裁定 6）；裁示帶日期（短標用）。"""
+    similar 只有一個時照它查，多 partial: 全名，query 照舊是問的字，#37 重開；提到問的字、不在它底下的卡多 elsewhere、elsewhere_total，欄位同 mentions，日程多 elsewhere_agenda，口述多 elsewhere_statements（D-645），製作中的檔多 elsewhere_in_progress，D-616）。verify_max 是要逐份核對的份數上限（answer_verify_max，answer 裁定 6）；裁示帶日期（短標用）。"""
     from kb._lib import agenda, cards, findings, inventory, rulings, statements, synthesis
     ent = entities.load(vault)
     sorted_ = cards.light_sort(vault)
@@ -181,6 +183,7 @@ def lookup(vault, query):
         out["partial"] = e["name"]
     if e is None or e.get("status") != "active":
         found = mentions(vault, query)
+        out["statements"], out["statements_total"] = statements.matching(vault, _as_word(query))
         limit = config.get(vault, "lookup_mentions_max")
         out.update(mentions=_listed(vault, found), mentions_total=len(found),
                    similar=[{"name": x["name"], "type": x.get("type")} for x in similar[:limit]],
@@ -244,11 +247,19 @@ def lookup(vault, query):
         dates = [dict(i, match=IN_TEXT) for i in _agenda(vault, query, _in_text(query)) if i["id"] not in listed]
         if dates:
             out["elsewhere_agenda"] = dates
+        said, total = statements.matching(vault, _as_word(query), without=name)
+        if said:
+            out.update(elsewhere_statements=said, elsewhere_statements_total=total)
         listed, k = {r["id"] for r in out["in_progress"]}, entities.key(query)
         files = [r for r in cards.wip(vault, sorted_=sorted_) if r["id"] not in listed and k in entities.key(r["name"])]
         if files:
             out["elsewhere_in_progress"] = files
     return out
+
+
+def _as_word(query):
+    """問的字整串當一個字，給 statements.matching（同 mentions、_in_text 的比法，不拆）。"""
+    return [{"kind": "word", "text": query}]
 
 
 def partial(ent, query):

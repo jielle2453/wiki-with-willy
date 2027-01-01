@@ -1,11 +1,12 @@
 """kb find "<字>" [--json]（Obsidian 智慧搜尋，#22，D-257）：把一串字拆成實體、卡型、標籤、時間詞，剩下的字比卡標題與內文；
-只讀卡與綜合卡，不讀原檔。人讀一行一筆（標題、卡型、日期、原檔所在的夾），給終端機與對話用；--json 給外掛（格式見 spec 第 2 節）。
+只讀卡與綜合卡，不讀原檔。人讀一行一筆（標題、卡型、日期、原檔所在的夾；有口述為準的下面多一行），
+最後列她說過的話（D-645），給終端機與對話用；--json 給外掛（格式見 spec 第 2 節）。
 """
 import argparse
 import json
 
 from kb._lib import card_index, find
-from kb.lookup_cli import wip_lines
+from kb.lookup_cli import ruling_lines, said_lines, wip_lines
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
 
 NOTHING = "沒有找到"
@@ -49,10 +50,14 @@ def run(args):
     for f in out["files"]:
         where = _where(f)
         print(f"{f['title']}（{f['type']}，{f['date']}）" + (f" — {where}" if where else ""))
-    if not out["files"] and not out["entities"]:
+        for line in ruling_lines(f):
+            print(line)
+    if not out["files"] and not out["entities"] and not out["statements"]:
         print(NOTHING)
     elif out["more"]:
         print(f"還有 {out['total'] - len(out['files'])} 份沒列出來，加幾個字縮小範圍")
+    for line in said_lines(out["statements"], out["statements_total"]):
+        print(line)
     for line in wip_lines(out):  # 0 筆時附製作中的檔（#37）
         print(line)
     return 0

@@ -35,6 +35,7 @@ KINDS = ("missing_file", "unreadable", "close", "conflict", "script_touched", "l
 SECTIONS = (("missing_file", "原檔不見"), ("unreadable", "讀不到"), ("close", "要確認結案的"), ("conflict", "兩份寫法不同的"),
             ("script_touched", "程式動到的檔"), ("lint", "健檢查到的"), ("handedit", "你手改過的"), ("tag_edit", "卡上改了標籤的"),
             ("report", "健檢報告"))
+FOLDER_RULE = "folder_rule"  # 同 folder_rules.CHECK：kind 是 lint，頁上另外分一段（D-642）
 ASKS_TITLE = "整理時要問你的"
 ASIDE_TITLE = "先放著的"
 NOT_FOUND = "沒有這件待處理"
@@ -133,6 +134,11 @@ def _edit(vault, turn_id, change, hand_out=None):
             write_json_atomic(p, data)
             if handed != renders.KEEP_FAILED:  # 她那份沒存成就不蓋掉（測試 T-10），下次寫再試
                 render(vault, data, turn_id=turn_id)
+    if result or handed:  # 資料夾規矩的按了不用管：在鎖外寫進規矩頁（D-642）
+        from kb._lib import folder_rules
+        rows = folder_rules.unsettled(data["items"])
+        if rows:
+            folder_rules.settle(vault, rows, turn_id)
     return result
 
 
@@ -437,8 +443,8 @@ def render_text(vault, data, asks=None):
     aside = [i for i in opened if i.get("set_aside")]
     asks = renders.stored_asks(vault) if asks is None else list(asks)
     parts = [HEADER]
-    for kind, title in SECTIONS:
-        rows = _newest_first(i for i in front if i.get("kind") == kind)
+    for kind, title in SECTIONS + ((FOLDER_RULE, "資料夾規矩"),):
+        rows = _newest_first(i for i in front if (FOLDER_RULE if i.get("check") == FOLDER_RULE else i.get("kind")) == kind)
         if rows:
             parts.append(f"\n## {title}（{len(rows)}）\n")
             parts.extend(_row(i) + "\n" for i in rows)

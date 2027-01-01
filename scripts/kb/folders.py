@@ -21,6 +21,8 @@ find <名>（manage 第二版第二輪修）：在登記的根（含知識庫、
 跳過排除的、憑證樣式的、. 開頭與隱藏的夾、連結；走訪上限照 credential_scan_max_entries；只讀。
 relocate <別名> <新路徑>：資料夾搬家只換登記的位置（別名、排除、清冊 uri 不動），新路徑照 add 的拒絕條件查（跟自己不算重疊），
 從清冊抽樣到新位置比對、照實回報；--check 只印，不帶就改 spec、掃描、搬卡、重寫總目錄，先備進回合，退回回到舊位置。
+rule（D-642）：每個夾放什麼、檔名怎麼取、用哪份範本；list、show、set、remove、except、skip、checked、suggest、seen，
+本體在 _lib/folder_rules，頁是 資料夾規矩.md。不是整理台只收 set、remove、except、skip 與看的。
 """
 import argparse
 import contextlib
@@ -36,7 +38,7 @@ from kb._lib import io as kio
 from kb._lib.areas import HOLD_DIR
 from kb._lib import sources as sources_lib
 from kb._lib.io import FileLock, write_json_atomic
-from kb._lib.paths import compress_spec, decode_uri, inside, is_abs_spec, normalize, resolve_spec
+from kb._lib.paths import compress_spec, decode_uri, inside, is_abs_spec, normalize, reach, resolve_spec
 from kb._lib import machine
 
 CLI_LOCK_TIMEOUT = 30
@@ -65,6 +67,18 @@ PATHS_NOTE = "left_paths 帶夾名與卡名，不可以念給使用者"
 ALIAS_BAD_CHARS = '<>:"/\\|?*'
 # Windows 保留裝置名（N7）：當夾名會建不出來或指到裝置
 DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+
+
+RULE_HELP = (("pick", "兩台同時改了同一條：留哪一邊（cards todo --json 的 both）"), ("list", "列出全部規矩、看不懂的段落、找不到的夾"), ("show", "管這個夾的那一條（可能是上層夾的）"),
+             ("set", "定規矩或改規矩；沒帶的欄不動，第一次要帶 --put"), ("remove", "拿掉這個夾的規矩"),
+             ("except", "這幾份留著，不再提醒"), ("skip", "這個夾不用定規矩，不再問"),
+             ("checked", "照規矩對完了，回報哪幾份合、哪幾份放錯"), ("suggest", "提議一條規矩（只開待處理，不寫進規矩）"),
+             ("seen", "看過了、看不出規矩"))
+RULE_INGEST_ONLY = ("checked", "suggest", "seen")  # 不是整理台不整理，這三個不收
+RULE_BUSY = "資料夾規矩那一頁（或待處理）現在讀不到或別的程式正在用，沒有寫入；請稍後再試"
+RULE_BROKEN = "資料夾規矩那一頁或相關的紀錄讀不懂，沒有寫入，要先修好：{why}"
+RULE_NO_FOLDER = "找不到「{name}」這個夾；先跑 kb folders find <夾名>"
+RULE_NOT_REGISTERED = "「{name}」不在登記的資料夾裡，不能定規矩"
 
 
 def add_arguments(sub):
@@ -103,7 +117,33 @@ def add_arguments(sub):
     fd = subs.add_parser("find", help="在登記的資料夾裡找某個夾（只讀）",
                          description="在登記的資料夾底下找夾名，列出「別名/相對路徑」；排除的、檔名像密碼的夾不看。")
     fd.add_argument("name", help="夾名（也可以是「上層/夾名」）")
-    for p in (a, st, lc, e, rm, inc, ls, rl, pg, fd):
+    ru = subs.add_parser("rule", help="資料夾規矩：每個夾放什麼、檔名怎麼取",
+                         description="資料夾規矩（資料夾規矩.md）：每個夾放什麼、檔名怎麼取、用哪份範本。")
+    rules = ru.add_subparsers(dest="rule_command", metavar="<動作>", required=True)
+    more = []
+    for name, text in RULE_HELP:
+        r = rules.add_parser(name, help=text, description=text + "。")
+        more.append(r)
+        if name == "pick":
+            r.add_argument("line", type=int, help="那組記號開始的行號（both 的 line）")
+            r.add_argument("side", type=int, choices=(1, 2), help="1 留上面那邊（ours）、2 留下面那邊（theirs）")
+        elif name != "list":
+            r.add_argument("folder", help="夾：「別名/相對路徑」（kb folders find 印的那種）或路徑")
+        if name in ("set", "suggest"):
+            r.add_argument("--put", required=name == "suggest", help="放什麼")
+            r.add_argument("--name", help="檔名怎麼取" + ("；給空字串是拿掉" if name == "set" else ""))
+            r.add_argument("--template", help="範本是哪一份檔" + ("；給空字串是拿掉" if name == "set" else ""))
+        if name == "set":
+            r.add_argument("--source", help="誰說的、從哪來；第一次沒給寫「你說的」")
+        if name == "suggest":
+            r.add_argument("--because", required=True, help="一句：為什麼覺得有規矩")
+        if name == "except":
+            r.add_argument("files", nargs="+", help="要留著的檔：編號（f-…）或路徑")
+            r.add_argument("--why", default="", help="一句：為什麼留著")
+        if name == "checked":
+            r.add_argument("--ok", nargs="+", action="extend", default=[], help="合規矩（或拿不準）的檔案編號")
+            r.add_argument("--bad", nargs="+", action="extend", default=[], help="放錯的：「<編號>：<原因>」")
+    for p in (a, st, lc, e, rm, inc, ls, rl, pg, fd, *more):
         p.add_argument("--vault", help="總資料夾；沒給就從目前目錄往上找")
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 輸出")
 
@@ -381,6 +421,8 @@ def _purge_sentence(got):
         line += f"\n有 {got['undecodable']} 份備份讀不懂編碼，沒動"
     if got.get("history"):  # 知識庫是同步用的版本庫：已經同步出去的舊版本還在歷史裡（多人共用 1）
         line += "\n已經同步出去的舊版本還留在同步的歷史裡，這一步清不掉"
+    if got.get("rule_mentions"):  # 她自己打的字不替她改（D-642）
+        line += f"\n資料夾規矩那一頁還有 {got['rule_mentions']} 處你自己寫的字提到這個夾，沒有動"
     last = LEFTOVER_LINE + (SNAPSHOTS_LEFT if got.get("snapshots_left") else "") if got.get("leftover") else SNAPSHOT_LINE
     return line + "\n" + _obsidian_line(got.get("obsidian")) + "\n" + last
 
@@ -1135,6 +1177,203 @@ def _vault(args):
     return Path(os.path.realpath(str(found))) if found is not None else None
 
 
+# ---------- 資料夾規矩（D-642） ----------
+
+def _rule_folder(vault, sources, text, known=()):
+    """夾 → uri。known 是頁上已經有的位置：對得到就用它（夾可能已經不在了）；其他要真的在登記的來源或知識庫的客戶夾裡、沒有被排除。"""
+    from kb._lib import folder_rules, source_edit
+    given = str(text).strip()
+    text = decode_uri(given)
+    written = folder_rules._uri_of_text(text)
+    hit = next((u for u in known if written and folder_rules.key(u) == folder_rules.key(written)), None)
+    if hit:
+        return hit
+    try:
+        path = source_edit.resolve_folder(vault, sources, given, os.getcwd(), long=True)  # 它自己會解編碼，解兩次「%20」這種夾名就找不到
+    except source_edit.Refused as e:
+        raise folder_rules.Refused(RULE_NO_FOLDER.format(name=text)) from e
+    uri = source_edit.uri_of(vault, sources, path)
+    alias = inventory.split_uri(uri)[0].casefold() if uri else ""
+    if uri is None or alias in ("", inventory.HOME_ALIAS, HOLD_DIR.casefold()):
+        raise folder_rules.Refused(RULE_NOT_REGISTERED.format(name=path.name))
+    try:
+        source_edit.check_from(vault, sources, path)  # willy 自己的區、不讀的、檔名像密碼的不收
+    except source_edit.Refused as e:
+        raise folder_rules.Refused(f"「{path.name}」不能定規矩：使用者說過不讀，或是 willy 自己的、放密碼的夾") from e
+    return next((u for u in known if folder_rules.key(u) == folder_rules.key(uri)), uri)
+
+
+def _rule_file(vault, sources, text):
+    """檔（編號、uri、路徑）→ uri；要在登記的來源或知識庫裡、沒有被排除。"""
+    from kb._lib import folder_rules, source_edit
+    try:
+        _entry, path = source_edit.resolve(vault, sources, text, os.getcwd(), long=True)
+        if reach(path).is_dir():
+            raise folder_rules.Refused(f"「{path.name}」是資料夾，要給一份檔")
+        source_edit.check_from(vault, sources, path)
+    except source_edit.Refused as e:
+        raise folder_rules.Refused(str(e)) from e
+    uri = source_edit.uri_of(vault, sources, path)
+    if uri is None or inventory.split_uri(uri)[0] in ("", inventory.HOME_ALIAS):
+        raise folder_rules.Refused(RULE_NOT_REGISTERED.format(name=path.name))
+    return uri
+
+
+def _rule_kept(vault, sources, text, folder):
+    """except 給的一份 → uri。給編號的：同一份檔放在好幾個夾，只取 folder 裡的那幾個位置。"""
+    from kb._lib import folder_rules
+    entry = next((e for e in inventory.load(vault)["entries"] if e.get("id") == str(text).strip()), None)
+    inside = [u for u in folder_rules._uris(entry or {}) if folder_rules.key(u).startswith(folder_rules.key(folder) + "/")]
+    return inside or [_rule_file(vault, sources, text)]
+
+
+def _rule_line(r):
+    parts = [f"放 {r['put']}"] + ([f"檔名 {r['name']}"] if r["name"] else []) + (
+        [f"範本 {r['template'].rpartition('/')[2]}"] if r["template"] else [])
+    return f"{r['folder']}：" + "；".join(parts)
+
+
+def _rule_read(vault, sources, args, as_json):
+    from kb._lib import folder_rules
+    rules = folder_rules.rules_of(vault)
+    if args.rule_command == "show":
+        known = [r["uri"] for r in rules.list]
+        uri = _rule_folder(vault, sources, args.folder, known)
+        r = rules.rule_for(uri)
+        name = folder_rules.last_name(uri)
+        line = f"{_rule_line(r)}（出處：{folder_rules.PAGE_POSIX}）" if r else f"「{name}」沒有定規矩" + ("（說過不用定）" if rules.skipped(uri) else "")
+        print(json.dumps({"folder": folder_rules.text_of(uri), "rule": r, "skip": rules.skipped(uri), "page": folder_rules.PAGE_POSIX},
+                         ensure_ascii=False) if as_json else line)
+        return 0
+    lost = folder_rules.lost(vault, sources, rules, inventory.load(vault)["entries"])
+    if as_json:
+        print(json.dumps({"rules": rules.list, "skip": rules.page.skip, "problems": rules.page.problems, "lost": lost}, ensure_ascii=False))
+        return 0
+    lines = [f"- {_rule_line(r)}" for r in rules.list]
+    lines += [f"- 不用定：{folder_rules.text_of(u)}" for u in rules.page.skip]
+    lines += [f"- 第 {p['line']} 行看不懂：{p['text']}" for p in rules.page.problems]
+    lines += [f"- 找不到這個夾：{x['folder']}" + (f"（是不是 {x['maybe']}）" if x["maybe"] else "") for x in lost]
+    print("\n".join(lines) if lines else "還沒有資料夾規矩")
+    return 0
+
+
+def _rule_bad(rows):
+    from kb._lib import folder_rules
+    out = {}
+    for row in rows:
+        fid, sep, why = row.replace("：", ":", 1).partition(":")
+        if not sep or not why.strip():
+            raise folder_rules.Refused("--bad 要寫成「<編號>：<原因>」")
+        out[fid.strip()] = why.strip()
+    return out
+
+
+def _rule(vault, args, as_json):
+    from kb._lib import folder_rules
+    what = args.rule_command
+    ni = config.not_ingest_machine(vault) if what in RULE_INGEST_ONLY else None
+    if ni:
+        return _reject(ni["say"])
+    sources = sources_lib.load(vault)
+    if what in ("list", "show"):
+        return _rule_read(vault, sources, args, as_json)
+    if what == "pick":
+        folder_rules.pick(vault, args.line, args.side, turn.current(vault)["turn"])
+        folder_rules.tidy(vault, turn.current(vault)["turn"])
+        line = "選好了，另一邊的拿掉了"
+        _rule_journal(vault, "資料夾規矩：兩台改得不一樣的那一條選好了", what)
+        print(json.dumps({"message": line}, ensure_ascii=False) if as_json else line)
+        return 0
+    rules = folder_rules.rules_of(vault)
+    known = [s["uri"] for s in rules.page.sections if s["uri"]] if what in ("remove", "except", "checked") else []
+    uri = _rule_folder(vault, sources, args.folder, known)
+    name = folder_rules.last_name(uri)
+    if what == "seen":
+        n = folder_rules.mark_seen(vault, uri)
+        print(json.dumps({"folder": folder_rules.text_of(uri), "n": n}, ensure_ascii=False) if as_json else f"記下了：「{name}」看過了")
+        return 0
+    if what == "checked":
+        bad = _rule_bad(args.bad)
+        if not args.ok and not bad:
+            return _reject("要回報哪幾份：--ok <編號>… 或 --bad \"<編號>：<原因>\"")
+        turn_id = turn.current(vault)["turn"]
+        got = folder_rules.checked(vault, uri, args.ok, bad, turn_id)
+        if got["bad"]:
+            _rule_journal(vault, f"「{name}」有 {got['bad']} 份看起來放錯，記進待處理", what, pending_only=True)
+        tail = f"；{len(got['skipped'])} 份剛改過或搬走了，下次再對" if got["skipped"] else ""
+        print(json.dumps(got, ensure_ascii=False) if as_json else f"對過 {got['checked']} 份，放錯 {got['bad']} 份{tail}")
+        return 0
+    template = args.template if what in ("set", "suggest") else None
+    if template:
+        template = _rule_file(vault, sources, template)
+    turn_id = turn.current(vault)["turn"]
+    extra = {}
+    if what == "suggest":
+        pid, created = folder_rules.suggest(vault, uri, args.put, args.because, turn_id, args.name, template)
+        line = f"記進待處理：問要不要定「{name}」的規矩" if created else ("已經在待處理了" if pid else "這個夾問過了，使用者說不用")
+        if created:
+            _rule_journal(vault, line, what, pending_only=True)
+        extra = {"id": pid, "created": created}
+    elif what == "set":
+        had = rules.page.at(uri) is not None
+        wrote = folder_rules.set_rule(vault, uri, turn_id, args.put, args.name, template, args.source)
+        line = f"{'改好' if had else '記下'}了「{name}」的規矩，放錯我會提醒你" if wrote else f"「{name}」的規矩本來就這樣"
+        rules = folder_rules.rules_of(vault)
+        extra = {"rule": rules.rule_for(uri)}
+        if template and not folder_rules.key(template).startswith(folder_rules.key(uri) + "/"):
+            used = [r["folder"] for r in rules.list if r["template"] and folder_rules.key(r["template"]) == folder_rules.key(template)
+                    and folder_rules.key(r["uri"]) != folder_rules.key(uri)]
+            if used or folder_rules.ask_to_move(vault, uri, template):
+                extra["template_elsewhere"] = {"path": folder_rules.text_of(template), "used_by": used}
+        elif extra["rule"] and not extra["rule"]["template"] and args.template is None:
+            hint = folder_rules.known_template(vault, uri)
+            if hint:
+                extra["template_known"] = folder_rules.text_of(hint)  # 第七節已經有一份就在這個夾裡：拿來提議，不叫她再講一次
+    elif what == "remove":
+        n = folder_rules.count(vault, uri)
+        wrote = folder_rules.remove_rule(vault, uri, turn_id)
+        folder_rules.mark_seen(vault, uri, n)  # 她剛拿掉的，不要馬上又提議
+        line = f"拿掉了「{name}」的規矩"
+    elif what == "except":
+        files = [u for f in args.files for u in _rule_kept(vault, sources, f, uri)]
+        outside = [f for f in files if not folder_rules.key(f).startswith(folder_rules.key(uri) + "/")]
+        if outside:
+            return _reject(f"「{folder_rules.last_name(outside[0])}」不在「{name}」裡")
+        wrote = folder_rules.add_except(vault, uri, files, turn_id, args.why)
+        line = f"記下了：「{name}」裡這 {len(files)} 份留著，不再提醒" if wrote else "本來就記成留著了"
+    else:
+        wrote = folder_rules.skip(vault, uri, turn_id)
+        line = f"記下了：「{name}」不用定規矩，不再問" if wrote else f"「{name}」本來就記成不用定"
+    if what != "suggest":
+        closed = folder_rules.tidy(vault, turn_id)
+        if wrote:
+            _rule_journal(vault, line, what, bool(closed))
+    print(json.dumps(dict({"folder": folder_rules.text_of(uri), "message": line}, **extra), ensure_ascii=False) if as_json else line)
+    if not as_json and extra.get("template_elsewhere"):
+        print(f"- 範本在別的夾：{extra['template_elsewhere']['path']}")
+    return 0
+
+
+def _rule_journal(vault, note, command, with_pending=False, pending_only=False):
+    from kb._lib import folder_rules, pending
+    changed = [] if pending_only else [{"path": folder_rules.PAGE_POSIX, "action": "modify"}]
+    if with_pending or pending_only:
+        changed += [{"path": pending.PENDING_POSIX, "action": "modify"}, {"path": pending.MD_POSIX, "action": "modify"}]
+    journal_cli.record_program_or_warn(vault, note, changed, f"folders rule {command}", journal_cli.in_conversation(vault))
+
+
+def _run_rule(vault, args, as_json):
+    from kb._lib import folder_rules
+    try:
+        return _rule(vault, args, as_json)
+    except folder_rules.Refused as e:
+        return _reject(str(e))
+    except ValueError as e:  # 頁的編碼壞、清冊或待處理壞
+        return _reject(RULE_BROKEN.format(why=e))
+    except OSError:  # 鎖等不到（TimeoutError）、檔被別的程式鎖住、寫不了
+        return _reject(RULE_BUSY)
+
+
 def run(args):
     vault = _vault(args)
     if vault is None:
@@ -1142,6 +1381,8 @@ def run(args):
         return 3
     kio.LOCK_TIMEOUT = CLI_LOCK_TIMEOUT
     as_json = getattr(args, "json", False)
+    if args.folders_command == "rule":
+        return _run_rule(vault, args, as_json)
     if args.folders_command not in ("list", "find", "locate"):
         try:  # 清冊讀不到先擋，sources.json 一行都不改（I-046、清冊審閱裁定 4）
             inventory.load(vault)

@@ -734,6 +734,10 @@ def resolve_conflicts(vault, turn_id, own=True):
             _mark_redo(vault, rel, turn_id)
             git.add(vault, [rel])
             got.append({"path": rel, "kind": "card", "other": other, "copy": None})
+        elif (joined := _join_folder_rules(vault, rel, stages[rel], turn_id)) is None:
+            continue
+        elif joined:
+            git.add(vault, [rel])
         else:
             from kb._lib import turn
             mine = git.show_stage_bytes(vault, rel, 2)
@@ -758,6 +762,24 @@ def resolve_conflicts(vault, turn_id, own=True):
         git.add(vault, [rel for _st, rel in git.status_untracked_and_modified(vault) if rel.startswith(".system/") and not rel.startswith((".system/local/", ".system/機器/"))])
         git.commit_merge(vault)
     return got
+
+
+def _join_folder_rules(vault, rel, stages, turn_id):
+    """資料夾規矩頁（D-642）兩台都改過：各加一條的兩條都留；改到同一行的記號留著，cards todo 會請她選一邊。
+    不是這一頁、有一邊整頁刪掉、讀不懂回 False（照一般的檔收拾）；
+    頁鎖著、git 讀不到回 None（這次不收拾，合併照留、下次再試；其他檔照做照報）。"""
+    from kb._lib import folder_rules
+    if rel != folder_rules.PAGE_POSIX or not {2, 3} <= set(stages):
+        return False
+    try:
+        folder_rules.join_conflict(vault, turn_id)
+    except folder_rules.PageUnreadable as e:
+        _log(vault, f"資料夾規矩合不起來：{e}，照一般的檔收拾")
+        return False
+    except OSError as e:
+        _log(vault, f"資料夾規矩這次收拾不了，下次再試：{type(e).__name__}")
+        return None
+    return True
 
 
 def _record_pending(vault, rel, base, mine_body, turn_id):

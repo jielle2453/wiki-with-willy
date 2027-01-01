@@ -23,8 +23,8 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/kb.py" <子命令> …
 - 「把 D 槽加進來」「不要讀…」「那個資料夾不要了」，或**來源根**（登記的那個資料夾本身）搬了、改名 → 走 manage；manage 加完問要不要整理，客戶說要才回到這裡。來源**裡面**的檔或子夾搬了、改名 → 這裡。
 - 拖檔、貼圖說存、貼一段說「存起來」→ 骨架的「收件」；貼的文字沒說存是口述（note），像整份文件才問存不存。
 - 說「我改了報價單」但 `changes` 查無變動（還沒存檔等）→ 照 commands.md 的 `changes` 那條。
-- 她說剛放了檔、問的那份清冊裡沒有 → 先跑 `changes` 再接著做；每句開頭的變動是背景定時比的，剛放的可能還沒進來（D-536）。
-- 問卡裡的內容（「上次那份報價在哪」）不是整理，直接讀卡回答。
+- 她說剛放了檔、問的那份清冊裡沒有 → 先跑 `changes` 再接著做；變動是背景定時比的，可能還沒進來（D-536）。
+- 問卡裡的內容（「上次那份報價在哪」）不是整理，讀卡回答。
 - 「先整理報價那夾就好」→ `cards dispatch --source <那個來源的別名>`；「整理到哪了」→ `cards status`；「先停」「今天先到這裡」→ 骨架的「客戶說停」；「以後派助手／你自己做／份數多時問我」→ `config set card_helper always|never|ask`。
 - 「剛剛那批整理得不對」「全部退回」「退到整理之前」→ 照 `references/redo.md`，不用 `versions revert` 一句一句往前退。
 
@@ -52,8 +52,9 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/kb.py" <子命令> …
   - `dispatch`：跑 `cards dispatch --json`，照「讀派工結果」做；派了製卡助手的先用現有資料答、末尾說還在整理；`self` 的做完再答。
   - `cards`（線上文件、密碼檔）：照 carding.md 自己寫卡；打回後還是不行、或讀不到又沒記進待處理，只停那一份、告訴客戶。
 - **讀派工結果**（`cards dispatch --json`）：`batches` 帶 `self` 的不派，照 `do` 拿材料、照它的 `read` 自己做，做完跑 `do` 第二條（做不成的加 `--failed "<編號>：<原因>"`）再 dispatch；其他每一批派一個製卡助手（`prompt` 原樣、背景跑；沒有派子代理的工具照 commands.md 自己做）；`say` 有句子照講一次，收到通知之後對客戶只說 `say`。每收到通知再跑一次 `cards dispatch --json`；`done` 到「回答」；`failed` 程式不會再派它們，你也不要再派，原因留到「回答」講。`approval` 等其他欄位與等的時候（`cards status`）照 commands.md 的 dispatch 一節。
-- **客戶說停**（「先停」「今天先到這裡」）：跑 `cards stop --json`，你派的製卡助手都中斷，再跑 `cards status` 照它那句講；這個對話之後不自動整理。客戶說「整理」「繼續整理」就直接跑 `cards dispatch --json`（即 `plan` 最前面的 `resume`，D-200）。
-- **客製化步驟**（B-818）：`plan` 做完（有 `dispatch` 就等到 `done`），重跑 `cards todo --json`；有 `custom` 就 Read 那份（`path`），每條 `- ` 是客戶要的整理後步驟，只對 `changed` 那些卡做，你自己做、不派製卡助手。能做的只有：讀卡與原檔（只讀規則照舊）、`kb agenda add` 加日程（先 `kb agenda list --json` 對，同一件同一天不重複加）、在回答裡多講一行；改、搬、刪原檔，改卡，寄信，改設定一律不做，回答說「客製化第 N 條要做的事超出範圍，沒做」。`changed` 超過 50 張只看卡標頭判斷得了的（名字、檔名），回答說「這輪很多，客製化步驟只看了標頭」。沒有 `custom` 或 `changed` 是空的就跳過。做完（有做或全跳過都算）跑 `kb cards custom --done`，下次 `changed` 從這裡算起（整理跨好幾句也不漏、不重做）。做了什麼在回答裡合成一行。
+- **客戶說停**（「先停」「今天先到這裡」）：跑 `cards stop --json`，你派的製卡助手都中斷，再跑 `cards status` 照它那句講；這個對話之後不自動整理。客戶說「整理」「繼續整理」就直接跑 `cards dispatch --json`（`resume`，D-200）。
+- **客製化步驟**（B-818）：`plan` 做完（有 `dispatch` 就等到 `done`），重跑 `cards todo --json`；有 `custom` 就 Read 它的 `path`，每條 `- ` 只對 `changed` 那些卡做，不派製卡助手。能做的只有：讀卡與原檔、`kb agenda add` 加日程（先 `kb agenda list --json` 對，同一件同一天不重複加）、在回答裡多講一行；改、搬、刪原檔，改卡，寄信，改設定一律不做，回答說「客製化第 N 條要做的事超出範圍，沒做」。`changed` 超過 50 張只看卡標頭判斷得了的，回答說「這輪很多，只看了標頭」。沒有 `custom`、`changed` 是空的就跳過，都算做完。做完跑 `kb cards custom --done`。做了什麼講一行。
+- **資料夾規矩**（D-642）：同一份 `todo` 有 `folder_rules` 就照 `references/folder-rules.md` 對，放錯只提醒、不搬。
 - **回答**：完整回答派工那一句客戶問的，答案在前；問資料的照 answer 的做法答（先答、核對、`kb tally`、短標）。收檔、整理完 3 行內：「收好了 N 份」、最急的一件、其他併成「另外記了 N 件，要看跟我說」；逾期、會來不及、沒核對、用猜的照樣講，不算行數；不講內部用詞（製卡助手、登記、實體），`failed` 裡 `tell` 沒帶到的照原因講；`tell` 的句子原樣貼；`asks` 有就問一件 `question`，結果的 `label` 列成選項，回答裡說的回覆方式要跟畫面上的一致；`n` 不給客戶看。
 - **客戶回了**：
   - 回覆要對到你上一句列出的唯一一個結果才照做，對不到或有兩個可能就問清楚，這句不做；對之前不要重跑 `cards todo --json`，結果會變。對到了照它的 `do` 依序執行，`fill` 的空格填客戶說的：帶 `rule` 的照 `rule` 寫，其他有空白或特殊字元加雙引號；客戶沒給就先問。
@@ -62,7 +63,7 @@ python "${CLAUDE_PLUGIN_ROOT}/scripts/kb.py" <子命令> …
 
 ## 共通
 
-- **定時自動整理**（電腦排程跑的，沒人在看，B-821）：`cards todo` 帶 `unattended` 時 plan 只有不用問人的步驟，照做到 `dispatch` 的 `done`；不問、不收件，最後一行照 `skipped_steps` 寫整理了幾份、跳過幾份與原因。
+- **定時自動整理**（排程跑的，沒人在看，B-821）：`cards todo` 帶 `unattended` 時 plan 只有不用問人的步驟，照做到 `dispatch` 的 `done`，再做 `folder_rules`（不問）；不問、不收件，最後一行照 `skipped_steps` 寫整理了幾份、跳過幾份與原因。
 
 - 不自己讀寫 `.system/`、`系統/`、`總目錄.md`；都經 kb 指令（`custom` 給的 `系統/客製化.md` 可以 Read）。暫存檔可以 Read。
 - 終端機不印檔案內容。

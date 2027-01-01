@@ -1144,7 +1144,7 @@ def todo(vault, sources, tell_all=True):
     筆記清乾淨（D-639）：多 tidy（可以清的舊卡與一檔兩卡的份數、名字）與 dead_links（「相關檔」有連結點不開的實體名稱，sync 會修）。
     不寫檔、不開原檔（kind 只看副檔名，裁定 28）。"""
     from kb._lib import plan
-    out = collect(vault, sources, _restore_pdf(vault))
+    out = collect(vault, sources, _restore_pdf(vault), rules=tell_all)
     out.update(plan.build(out, vault, config, tell_all=tell_all))
     return out
 
@@ -1153,8 +1153,9 @@ def _card_paths(groups, broken):
     return {c["path"] for g in groups.values() for c in g} | {b["path"] for b in broken}
 
 
-def collect(vault, sources, restored=0):
-    """todo 的材料（plan、asks、tell 之外的全部鍵），不寫檔：kb cards dispatch／batch 用同一套項目組法（card-maker，D-197）。"""
+def collect(vault, sources, restored=0, rules=False):
+    """todo 的材料（plan、asks、tell 之外的全部鍵），不寫檔：kb cards dispatch／batch 用同一套項目組法（card-maker，D-197）。
+    rules（todo 才給）：有東西要做時多 folder_rules 與 folder_rule_gone（資料夾規矩，D-642）。"""
     from kb._lib import agenda, entities, inventory, ledger, plan, synthesis, tidy
     ent_data = entities.load(vault)
     entries = inventory.load(vault)["entries"]
@@ -1179,6 +1180,9 @@ def collect(vault, sources, restored=0):
         ledger.log_error(vault, f"日程讀不到，agenda_recheck 與 agenda_unscanned 先給空的：{e}", source="cards")
         out["agenda_recheck"], out["agenda_unscanned"] = [], []
         out["agenda_counts"] = {"overdue": 0, "today": 0, "upcoming": 0}
+    if rules:
+        from kb._lib import folder_rules
+        out.update(folder_rules.todo(vault, sources, out, groups, entries))
     out[plan.UNLOCK_STEP], out["unlock_kinds"] = plan.locked_same_kind(vault, out)  # 密碼與守門 D-181 第 2 點
     return out
 
@@ -1628,16 +1632,21 @@ def sync(vault, sources, turn_id, undo=None):
     現在該在的夾（檔名不變；同夾只改檔頭），原檔清單與開原檔重算；舊路徑備成 delete、新路徑備成 create。
     undo（entities._Undo）給了就在每次寫、刪之前記舊內容，呼叫端出錯時還原。總目錄、綜合卡快取、日誌由呼叫端做。
     回 {"moved","updated","dropped","skipped","changed","touched"（動到的卡掛的實體名稱）,"dead_links"（「相關檔」有連結點不開的實體，
-    呼叫端叫 refresh_synthesis 重寫，D-639）}。
+    呼叫端叫 refresh_synthesis 重寫，D-639）,"folder_rules"（規矩頁跟著搬、收了幾件提醒，D-642）}。
     先只跑分桶（light，sync 只用 moved、duplicates）：兩樣都空就只補卡式、封存、找點不開的連結後回，不算整理計畫、批次、實體掛載、綜合卡（#71 C-8）。"""
-    from kb._lib import entities, inventory, synthesis
+    from kb._lib import entities, folder_rules, inventory, synthesis
     _restore_pdf(vault)  # todo 唯一會寫檔的一步，照舊先跑
     ent_data = entities.load(vault)
-    light, groups, _data = _sort_files(vault, sources, ent_data, inventory.load(vault)["entries"], light=True)
+    entries = inventory.load(vault)["entries"]
+    light, groups, _data = _sort_files(vault, sources, ent_data, entries, light=True)
     if light["moved"] or light["duplicates"]:
-        return _sync_all(vault, sources, turn_id, undo)
-    return {"moved": [], "updated": [], "dropped": [], "skipped": [], "changed": sync_fronts(vault, turn_id, undo=undo, groups=groups),
-            "touched": [], "dead_links": synthesis.dead_links(vault, ent_data, _card_paths(groups, light["broken"]))}
+        got = _sync_all(vault, sources, turn_id, undo)
+    else:
+        got = {"moved": [], "updated": [], "dropped": [], "skipped": [], "changed": sync_fronts(vault, turn_id, undo=undo, groups=groups),
+               "touched": [], "dead_links": synthesis.dead_links(vault, ent_data, _card_paths(groups, light["broken"]))}
+    rules = folder_rules.sync(vault, sources, turn_id, light["moved"], groups, entries, undo)  # 資料夾規矩跟著搬、收掉不成立的（D-642）
+    got["changed"] += rules["changed"]
+    return dict(got, folder_rules=rules)
 
 
 def _sync_all(vault, sources, turn_id, undo=None):

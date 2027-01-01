@@ -186,5 +186,13 @@
   "web_segment_growth_tokens": 50000,
   "_why_web_segment_growth_tokens": "網頁對話這一段開始後多出來的長度超過幾 token，閒置夠久時才開新的一段（D-351）；短的接回比開新的便宜，又不丟上下文",
   "web_chat_keep_days": 30,
-  "_why_web_chat_keep_days": "網頁上的對話紀錄留幾天（D-353）；只給畫面往回捲，事情本身記在工作日誌；她說一句可以改長"
+  "_why_web_chat_keep_days": "網頁上的對話紀錄留幾天（D-353）；只給畫面往回捲，事情本身記在工作日誌；她說一句可以改長",
+  "folder_rule_min_files": 5,
+  "_why_folder_rule_min_files": "一個夾直接放著幾份有卡的檔以上，才看它像不像有規矩（D-642）",
+  "folder_rule_same_share": 0.8,
+  "_why_folder_rule_same_share": "同卡型又同副檔名的占這個比例以上，才當成可能有規矩的夾（D-642）",
+  "folder_rule_check_max": 30,
+  "_why_folder_rule_check_max": "一輪整理最多照資料夾規矩對幾份，多的下一輪再對（D-642）",
+  "folder_rule_look_again": 10,
+  "_why_folder_rule_look_again": "看過、看不出規矩的夾，多了幾份以上才再看一次（D-642）"
 }

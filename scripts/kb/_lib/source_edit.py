@@ -27,6 +27,7 @@ from kb import guard
 from kb._lib import credentials, inventory, turn
 from kb._lib import sources as sources_lib
 from kb._lib.io import FileLock, write_json_atomic
+from kb._lib import paths
 from kb._lib.paths import decode_uri, inside, normalize, resolve_spec
 from kb._lib import machine
 
@@ -208,13 +209,13 @@ def shell_trash(path):
 def _real(path):
     """存在的部分用磁碟上的大小寫，不存在的尾段原樣接回（folders._realcase 同一套，回原生分隔）。"""
     cur, tail = os.path.abspath(str(path)), []
-    while not os.path.exists(cur):
+    while not os.path.exists(paths.reach(cur)):
         head, name = os.path.split(cur)
         if not name or head == cur:
             return os.path.abspath(str(path))
         tail.insert(0, name)
         cur = head
-    real = os.path.realpath(cur)
+    real = paths.bare(os.path.realpath(paths.reach(cur)))
     return os.path.join(real, *tail) if tail else real
 
 
@@ -367,8 +368,13 @@ def _unread_dir(vault, sources, dest, parts):
     return False
 
 
-def resolve(vault, sources, target, cwd):
-    """目標三種寫法（同 kb convert）：清冊編號、uri（% 編碼也收）、路徑。回 (條目或 None, 絕對路徑)；不存在丟 Refused。"""
+def _at(path, long):
+    return paths.reach(path) if long else path
+
+
+def resolve(vault, sources, target, cwd, long=False):
+    """目標三種寫法（同 kb convert）：清冊編號、uri（% 編碼也收）、路徑。回 (條目或 None, 絕對路徑)；不存在丟 Refused。
+    long：超過 260 字的路徑也認（folders rule 用，只看不動）；搬、刪還不會動這麼長的，照舊當找不到（D-642 裁定 15）。"""
     text = decode_uri(str(target).strip())
     entry, path = None, None
     if ID.match(text):
@@ -381,9 +387,9 @@ def resolve(vault, sources, target, cwd):
         path = Path(text)
     else:
         path = _alias_form(vault, sources, text)
-        if path is None or not os.path.exists(path):
+        if path is None or not os.path.exists(_at(path, long)):
             path = Path(cwd) / text
-    if path is None or not os.path.exists(path):
+    if path is None or not os.path.exists(_at(path, long)):
         raise Refused(NOT_FOUND.format(target=text))
     path = Path(_real(path))
     if entry is None:
@@ -392,7 +398,7 @@ def resolve(vault, sources, target, cwd):
     return entry, path
 
 
-def resolve_folder(vault, sources, target, cwd):
+def resolve_folder(vault, sources, target, cwd, long=False):
     text = decode_uri(str(target).strip())
     if text.startswith("file://"):
         path = inventory.path_of(vault, sources, text)
@@ -400,9 +406,9 @@ def resolve_folder(vault, sources, target, cwd):
         path = Path(text)
     else:
         path = _alias_form(vault, sources, text)
-        if path is None or not os.path.isdir(path):
+        if path is None or not os.path.isdir(_at(path, long)):
             path = Path(cwd) / text
-    if path is None or not os.path.isdir(path):
+    if path is None or not os.path.isdir(_at(path, long)):
         raise Refused(NO_FOLDER.format(target=text))
     return Path(_real(path))
 
@@ -949,6 +955,9 @@ def do_move(vault, plan, turn_id, op, replace=False, permanent=False):
             if roots and inventory.has_changes(vault, report):
                 inventory.apply(vault, report, turn_id)
             changed.append({"path": inventory.INVENTORY_POSIX, "action": "modify"})
+        if plan["from_uri"] and to_uri and not plan.get("outside"):  # 資料夾規矩的位置跟著改（D-642）
+            from kb._lib import folder_rules
+            changed += folder_rules.follow_move(vault, plan["from_uri"], to_uri, turn_id, undo)
         got = cards.sync(vault, sources, turn_id, undo)
         if got["moved"] or got["updated"] or got["dropped"]:
             changed += got["changed"]

@@ -283,7 +283,7 @@ def _plan(out, vault, state=None):
         step = _step(NAMES, len(names), NAMES_DO, f"{CARDING} 第十一節")
         step["names"] = names
         steps.append(step)
-    sync = len(out.get("moved") or []) + len(out.get("duplicates") or []) + len(out.get("dead_links") or [])
+    sync = len(out.get("moved") or []) + len(out.get("duplicates") or []) + len(out.get("dead_links") or []) + len(out.get("folder_rule_gone") or []) + (out.get("folder_rule_join") or 0)
     if sync:
         steps.append(_step("sync", sync, SYNC, None))
     if out.get(UNLOCK_STEP):  # 解開才寫得了卡：排在寫卡之前（D-181 第 2 點）
@@ -1046,7 +1046,7 @@ def _pending_results(item):
     if kind in ("lint", "tag_edit"):
         got = [_result(r.get("label", ""), r.get("do") or [], note=r.get("note")) for r in (item.get("data") or {}).get("results") or []
                if isinstance(r, dict) and r.get("label")]
-        return (got or [resolve]) + [drop]
+        return (got or [resolve]) + ([] if got and (item.get("data") or {}).get("own_drop") else [drop])  # 提議自己有「不用」（D-642）
     if kind == "conflict":
         return [_result("說哪個對", note="照 note skill 記下她說的（口述或裁示），記完 kb pending resolve " + pid), drop]
     return [resolve, drop]

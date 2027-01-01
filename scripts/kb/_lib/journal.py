@@ -559,6 +559,7 @@ SYSTEM_WORDS = {
     ".system/inventory.json": "清冊",
     ".system/sources.json": "來源登記",
     "總目錄.md": "總目錄",
+    "資料夾規矩.md": "資料夾規矩",
     # lint 題的新檔（發行前 T-39：背景健檢每週一段，「改了」不能出英文）
     ".system/lint.json": "健檢紀錄", ".system/set_aside.json": "先放著的清單", ".system/renders.json": "手改比對紀錄",
     ".system/statements-archive.json": "口述封存", ".system/findings-archive.json": "推算封存",

@@ -32,7 +32,7 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
-from kb._lib import agenda, card_base, cards, entities, findings, inventory, journal, ledger, pending, rulings, synthesis, turn
+from kb._lib import agenda, card_base, cards, entities, findings, folder_rules, inventory, journal, ledger, pending, rulings, synthesis, turn
 from kb._lib import sources as sources_lib
 from kb._lib.io import FileLock, read_json, write_json_atomic, write_text_atomic
 from kb._lib.paths import bare, decode_uri, long_path, normalize
@@ -480,11 +480,12 @@ def _left(counts, what, rel):
     counts.setdefault("paths", []).append(rel)
 
 
-def _current_state(vault, ids, turn_id, counts):
+def _current_state(vault, ids, turn_id, counts, prefix):
     """第 5 點：目前的狀態檔（各自的鎖、先備進這一回合）；還在的檔案卡也拿掉。"""
     def p_change(items):
+        n = folder_rules.purge_items(items, ids, lambda u: _in_folder(u, prefix))  # 資料夾規矩的先（D-642）：別的夾的提醒只拿掉那幾份
         data = {"items": items}
-        n = drop_pending(data, ids)
+        n += drop_pending(data, ids)
         items[:] = data["items"]
         return n
     def f_change(data):
@@ -526,6 +527,19 @@ def _current_state(vault, ids, turn_id, counts):
             counts["left"]["state"] += 1
 
 
+def _folder_rules(vault, ids, prefix, turn_id, counts):
+    """資料夾規矩（D-642）：規矩頁與這台的紀錄裡那夾的東西拿掉。回頁上她自己打的字還有幾處提到那個夾名（不動，只回報）。"""
+    def inside(uri):
+        return _in_folder(uri, prefix)
+    try:
+        folder_rules.purge_page(vault, inside, turn_id)
+        folder_rules.purge_state_now(vault, ids, inside)
+        return folder_rules.read(vault).mentions(folder_rules.last_name(prefix))
+    except (OSError, ValueError):
+        _left(counts, "state", folder_rules.PAGE_POSIX)
+        return 0
+
+
 def _mask_pending(items, mask, derived=(), gone=()):
     """待處理裡衍生的文字（lint 第二輪 T-25）：handedit 件 diff 的每行、健檢件的 text 照 mask 遮（derived 是從那夾抽出的字：
     日程原文、檔名，也換掉）；diff 裡指到這次拿掉的條目（gone：待處理、日程編號）的那幾行，與遮完只剩「（已排除）」的行拿掉。
@@ -543,6 +557,7 @@ def _mask_pending(items, mask, derived=(), gone=()):
     for it in items:
         if not isinstance(it, dict):
             continue
+        changed = folder_rules.scrub_item(it, scrub) or changed
         if it.get("kind") == "lint" and isinstance(it.get("text"), str):
             new = scrub(it["text"])
             if new != it["text"]:
@@ -952,9 +967,15 @@ def _card_id(path):
     return cid if isinstance(cid, str) else None
 
 
+def _drop_pending_all(data, ids, prefix):
+    n = folder_rules.purge_items(data["items"], ids, lambda u: _in_folder(u, prefix)) if isinstance(data, dict) and isinstance(data.get("items"), list) else 0
+    return bool(n + drop_pending(data, ids))
+
+
 JSON_DROPS = {
     inventory.INVENTORY_POSIX: lambda data, ids, prefix: drop_inventory(data, ids, prefix),
-    pending.PENDING_POSIX: lambda data, ids, prefix: bool(drop_pending(data, ids)),
+    pending.PENDING_POSIX: lambda data, ids, prefix: _drop_pending_all(data, ids, prefix),
+    folder_rules.STATE_POSIX: lambda data, ids, prefix: isinstance(data, dict) and folder_rules.purge_state(data, ids, lambda u: _in_folder(u, prefix)),
     agenda.AGENDA_POSIX: lambda data, ids, prefix: drop_agenda(data, ids),
     rulings.RULINGS_POSIX: lambda data, ids, prefix: drop_rulings(data, ids),
     findings.FINDINGS_POSIX: lambda data, ids, prefix: bool(drop_findings(data, ids)),
@@ -1236,6 +1257,16 @@ def _scrub_row(row, rel, f, ids, prefix, counts, shorts, datas, state, mask=None
             dropped = _mask_pending(data.get("items") or [], mask) or dropped
         if dropped:
             write_json_atomic(f, data)
+            counts["backups"] += 1
+    elif rel == folder_rules.PAGE_POSIX:
+        text, enc = _read_any(f)
+        if text is None:
+            counts["undecodable"] += 1
+            return
+        new = folder_rules.Page(text).purge(lambda u: _in_folder(u, prefix)).text()
+        new = mask(new) if mask is not None else new  # 舊版裡她自己打的字，寫到那夾路徑的照別的檔一樣遮
+        if new != text:
+            _write_enc(f, new, enc)
             counts["backups"] += 1
     elif rel == cards.INDEX_POSIX:
         text = f.read_text(encoding="utf-8")
@@ -1629,7 +1660,8 @@ def _purge(vault, alias, spec, root, turn_id, keep_snapshots=()):
     derived, gone = _derived(vault, ids)  # 拿掉之前先記：健檢件的文字、手改的差異裡列了它們（T-25）
     derived = sorted(set(derived) | recorded(vault, alias, spec, "words"))  # exclude 那一刻記下的（T-33：那時清冊還有檔名）
     gone = set(gone) | recorded(vault, alias, spec, "gone")
-    _current_state(vault, ids, turn_id, counts)
+    _current_state(vault, ids, turn_id, counts, prefix)
+    mentions = _folder_rules(vault, ids, prefix, turn_id, counts)
     try:
         card_base.scrub(vault, lambda text: words(text) != text)  # 手改卡的基準存卡全文，提到那夾的洗掉（D-270 裁定 5 #6）
     except (OSError, ValueError):
@@ -1665,7 +1697,7 @@ def _purge(vault, alias, spec, root, turn_id, keep_snapshots=()):
             "snapshots_left": snapshot_names(vault) if leftover else [], "left_paths": counts.get("paths", []),
             "backups": counts["backups"], "temp": counts["temp"],
             "journal": counts["journal"], "findings": counts["findings"], "undecodable": counts["undecodable"],
-            "obsidian": counts["obsidian"], "snapshots": snapshots, "history": (Path(vault) / ".git").exists(),
+            "obsidian": counts["obsidian"], "rule_mentions": mentions, "snapshots": snapshots, "history": (Path(vault) / ".git").exists(),
             "remaining": {k: v for k, v in counts["left"].items() if v},
             "local_left": machine.stranded(vault), "local_dir": str(machine.local_dir(vault))}  # 沒抄回庫裡的本機檔：這裡清不到（B-869）
 

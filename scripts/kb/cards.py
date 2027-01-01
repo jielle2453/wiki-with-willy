@@ -148,6 +148,13 @@ def _todo_lines(vault, data, limit):
         lines.append(data["not_ingest_machine"]["say"])
     if data.get("skipped_steps"):  # 無人模式（D-596）
         lines.append("無人模式先跳過：" + "、".join(f"{s['why']} {s['n']}" for s in data["skipped_steps"]))
+    rules = data.get("folder_rules")
+    if rules:
+        n = sum(len(c["files"]) for c in rules["check"]) + rules["more"]
+        bits = ([f"{n} 份要對"] if n else []) + ([f"找不到的夾 {len(rules['lost'])} 個"] if rules["lost"] else []) + (
+            [rules["error"]] if rules.get("error") else []) + ([f"兩台改得不一樣 {len(rules['both'])} 處，要選一邊"] if rules.get("both") else [])
+        if bits:  # look 只給 AI 看（--json）
+            lines.append("資料夾規矩：" + "、".join(bits))
     work = [("新", i) for i in data["new"]] + [("重做", i) for i in data["stale"]]
     for label, item in work[:limit]:
         target = item["existing_card"] or f"{item['dir']}/{item['filename_pattern']}"
@@ -297,9 +304,13 @@ def _sync(vault, as_json, conversation):
     if fixed:
         journal_cli.record_program_or_warn(vault, f"{len(fixed)} 張綜合卡有點不開的連結，重寫了相關檔",
                                            [{"path": r, "action": "modify"} for r in fixed], "cards sync", conversation)
+    rules = got["folder_rules"]
+    if rules["changed"]:
+        journal_cli.record_program_or_warn(vault, "資料夾規矩跟上了" + (f"，收掉或更新 {rules['closed']} 件提醒" if rules["closed"] else ""),
+                                           rules["changed"], "cards sync", conversation)
     if as_json:
-        print(json.dumps({"moved": moved, "updated": updated, "dropped": dropped, "skipped": skipped, "relinked": fixed},
-                         ensure_ascii=False))
+        print(json.dumps(dict({"moved": moved, "updated": updated, "dropped": dropped, "skipped": skipped, "relinked": fixed},
+                              **({"folder_rules": rules["closed"]} if rules["changed"] else {})), ensure_ascii=False))
         return 0
     print(f"搬了 {len(moved)} 張卡、更新 {len(updated)} 張卡的原檔位置"
           + (f"；刪掉同編號的重複卡 {len(dropped)} 張" if dropped else "") + (f"；修好 {len(fixed)} 張綜合卡點不開的連結" if fixed else ""))

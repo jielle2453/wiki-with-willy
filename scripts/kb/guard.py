@@ -87,11 +87,13 @@ WILLY_ZONES = ("Z1", "Z5", "Z6", "Z7")  # willy 自己的檔：指令寫一律 w
 PROFILE_MD = "系統/客戶設定檔.md"
 CUSTOM_MD = "系統/客製化.md"  # B-818 整理後步驟：客戶與 note 用檔案工具改，全庫一份（不進這台的夾）
 INDEX_MD = "總目錄.md"
+FOLDER_RULES_MD = "資料夾規矩.md"  # D-642：同 folder_rules.PAGE_POSIX（那支太重，守門不載）；全庫一份，只有她自己與 kb folders rule 改
 WILLY_REASON = "「{name}」是 willy 自己的檔：{hint}。" + AI_TAIL
 HINT_EDIT = "用 Edit 或 Write 改"
 HINT_PROFILE = "用 Edit 改，改完跑 kb profile apply"
 HINT_CUSTOM = "用 Edit 改"
 HINT_RENDERED = "是程式產生的，從源頭的 kb 指令改"
+HINT_FOLDER_RULES = "用 kb folders rule 改"
 HINT_KB = "用對應的 kb 指令改"
 DELETE_REASON = ("這會刪掉「{name}」，刪了救不回來：改用 kb source-edit trash <路徑>（可以一次給多個、整個夾也收），"
                  "會先進資源回收筒。" + AI_TAIL)
@@ -1321,14 +1323,14 @@ def _profile_path(vault_n):
 
 
 def is_willy_file(zone, path, vault_n):
-    """這個路徑是 willy 自己的檔（不給檔案工具寫以外的人改）：Z7、Z6 除客戶設定檔、知識庫根本身與總目錄（Z8）。
+    """這個路徑是 willy 自己的檔（不給檔案工具寫以外的人改）：Z7、Z6 除客戶設定檔、知識庫根本身、總目錄與資料夾規矩（Z8）。
     Z1 綜合卡、Z5 檔案索引檔案工具可以寫，但指令寫仍是 willy（_willy_shell_zone）。"""
     if zone == "Z7":
         return True
     if zone == "Z6":
         return path not in (_profile_path(vault_n), vault_n.rstrip("/") + "/" + CUSTOM_MD)
     if zone == "Z8":
-        return path == vault_n or path == vault_n.rstrip("/") + "/" + INDEX_MD
+        return path == vault_n or path in (vault_n.rstrip("/") + "/" + INDEX_MD, vault_n.rstrip("/") + "/" + FOLDER_RULES_MD)
     return False
 
 
@@ -1344,6 +1346,8 @@ def willy_hint(zone, path, vault_n):
         return HINT_PROFILE
     if zone == "Z6" and path == vault_n.rstrip("/") + "/" + CUSTOM_MD:
         return HINT_CUSTOM
+    if zone == "Z8" and path == vault_n.rstrip("/") + "/" + FOLDER_RULES_MD:
+        return HINT_FOLDER_RULES
     if zone == "Z7":
         return HINT_KB
     return HINT_RENDERED

@@ -67,6 +67,11 @@ WITHDRAWN_NO_SNAPSHOT = "這一版 {plugin} 撤回了，清單指回 {latest}；
 
 FINISH_LINE = "已換到 {version}：先跑 kb upgrade --finish 再做別的。"
 STALE_SESSION_LINE = "這個對話還在用舊版 {version}（新版已經裝好）：請客戶關掉這個對話、重開一個，才會用新版；先不要跑 --finish。"
+OLD_SESSION_LINE = ("這個對話還是舊版 {mine}，知識庫已經是 {vault}：先跟客戶說一句「willy 已經更新了，請開一個新對話」，再回答。"
+                    "這個對話只查不改，不要跑 --finish，也不要跑 kb asks。")  # D-647：給 AI 的提醒，開場與每句開頭共用
+OLD_SESSION_SPLIT = "這個對話還是舊版，只能查：把這個 kb 指令單獨再跑一次，不要串別的指令。"  # 守門拆不出裡面的 kb 呼叫
+OLD_SESSION_BLOCKED = ("沒有寫入：這個對話還是舊版 {mine}，知識庫已經是 {vault}。不要重試，也不要換別的做法；"
+                       "跟客戶說：「willy 已經更新了，請開一個新對話再說一次；這個對話還可以查資料。」")  # D-647：守門、kb、--finish 共用
 NEW_VERSION_LINE = "有新版 {version}：{note}；客戶說「升級」再帶他做，這行只講一次。"
 NEW_VERSION_LINE_NO_NOTE = "有新版 {version}；客戶說「升級」再帶他做，這行只講一次。"
 WITHDRAWN_OPENING = "這一版 {version} 撤回了；用起來有問題的話說「退回舊版」。"
@@ -579,15 +584,55 @@ def _same_path(a, b):
     return norm(a) == norm(b)
 
 
-def stale_session():
+def stale_session(vault=None):
     """這個對話跑的外掛夾已經不是安裝紀錄裡的那份（對話開著時升級了，hook 還綁在舊版夾，CLAUDE_PLUGIN_ROOT 開對話時定）。
-    不是從市集裝的、讀不到紀錄、紀錄裡沒有這個市集都回 False（不確定就照舊）。"""
+    只看這個庫用得到的幾筆：使用者層級的、projectPath 是這個庫或它的上層夾、是 CLAUDE_PROJECT_DIR（沒有就目前目錄）的（B-1042：別的庫自己裝著
+    舊版，不能當成這個對話沒過期）；一筆都沒有才看全部。
+    不是從市集裝的、外掛夾不在這份安裝紀錄的 plugins 夾底下（Codex、別的設定位置）、讀不到紀錄、紀錄裡沒有這個市集
+    都回 False（不確定就照舊）。"""
     root = Path(_plugin_root())
     if root.parent.name != PLUGIN_NAME or root.parent.parent.parent.name != "cache":
         return False
+    if not _same_path(root.parent.parent.parent.parent, installed_plugins_path().parent):
+        return False
     recs = (_read_installed() or {}).get(f"{PLUGIN_NAME}@{root.parent.parent.name}") or []
-    paths_ = [r["installPath"] for r in recs if isinstance(r, dict) and r.get("installPath")]
-    return bool(paths_) and not any(_same_path(p, root) for p in paths_)
+    recs = [r for r in recs if isinstance(r, dict) and r.get("installPath")]
+    opened = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()  # 只有 hook 有這個變數，Bash 跑的 kb 沒有
+
+    def real(p):
+        return paths.normalize(os.path.realpath(str(p)), None)  # 庫可能是從捷徑（junction）開的
+
+    def usable(r):
+        project = r.get("projectPath")
+        if (r.get("scope") or "user") == "user" or not project:
+            return True
+        return vault is not None and paths.inside(real(vault), real(project)) or _same_path(project, opened)
+    mine = [r for r in recs if usable(r)] or recs
+    return bool(mine) and not any(_same_path(r["installPath"], root) for r in mine)
+
+
+_OLD = {}  # (庫, 外掛夾, 版本) → old_conversation 的結果；同一個行程只算一次
+
+
+def old_conversation(vault):
+    """這個對話是不是舊對話（D-647）：不是回 None；是回 {"mine": 這個對話的版本, "vault": 版本紀錄的 current, "block": 前兩位不同}。
+    沒有紀錄、紀錄讀不懂、兩邊相同都回 None；版本號看不懂 block 是 False。只讀，不寫檔。"""
+    mine = plugin_version()
+    key = (str(vault), str(_plugin_root()), mine)
+    if key not in _OLD:
+        _OLD[key] = _old_conversation(vault, mine)
+    return _OLD[key]
+
+
+def _old_conversation(vault, mine):
+    try:
+        hist = load_history(vault)
+    except (OSError, ValueError):
+        return None
+    if hist is None or hist["current"] == mine or not stale_session(vault):
+        return None
+    a, b = parse_version(mine), parse_version(hist["current"])
+    return {"mine": mine, "vault": hist["current"], "block": bool(a and b and a[:2] != b[:2])}
 
 
 def plugin_identity(vault=None):
@@ -1125,7 +1170,11 @@ def finish(vault, turn_id, skip_unreadable=False):
     """kb upgrade --finish。回 {"already": True, "to": X}（一樣版本、第一次記錄）或
     {"already": False, "from","to","kind","snapshot","migrated","migrate_skipped","migrate_notes","cards_migrated",
     "skeleton_created","skeleton_replaced","skeleton_ask","note","by"}。鎖被占丟 backup.Refused，什麼都沒動。
-    已裝的版本不比 update_check 記的驗不過那一版舊時，那筆清掉（裁定 13：例如她在外面換上了那一版）。"""
+    已裝的版本不比 update_check 記的驗不過那一版舊時，那筆清掉（裁定 13：例如她在外面換上了那一版）。
+    舊對話（old_conversation，差最後一位也算）丟 backup.Refused、什麼都不寫，不把版本紀錄寫回舊版（D-647）；新版替別的庫收尾的不判。"""
+    old = None if os.environ.get(FINISH_BY_ENV) == "others" else old_conversation(vault)
+    if old:
+        raise backup.Refused(OLD_SESSION_BLOCKED.format(mine=old["mine"], vault=old["vault"]))
     plugin = plugin_version()
     moved_snapshot = _relocate(vault, turn_id, skip_unreadable)  # 每台一個夾（#110）：先把舊位置搬進這台的夾，升級紀錄才讀得到
     _clear_verify_failed(vault, plugin)
@@ -1319,7 +1368,7 @@ def _mark_told(vault, chk, value):
 def opening(vault):
     """開場判斷，不連網、不等背景。回 {"finish": 要不要 --finish, "line": 開場那句或 None}。
     沒有 upgrade-history.json 就記成現在版本、不印換版那行（第一次跑這版的既有知識庫）；壞檔丟 ValueError（那行不印、寫 log）。
-    優先序：換了版要 --finish > 升級記了卻還沒換成 > 有她可以拿的大升級 > 清單被指回舊版（撤回）。"""
+    優先序：舊對話（D-647，不叫 --finish、不查新版）> 換了版要 --finish > 升級記了卻還沒換成 > 有她可以拿的大升級 > 清單被指回舊版（撤回）。"""
     plugin = plugin_version()
     try:
         from kb._lib import vaults
@@ -1327,6 +1376,10 @@ def opening(vault):
     except Exception as e:  # noqa: BLE001  清單寫不了不擋開場（D-580）
         from kb._lib import ledger
         ledger.log_error(vault, f"更新知識庫清單出錯：{type(e).__name__}: {e}", source="upgrade")
+    old = old_conversation(vault)
+    if old:
+        return {"finish": False, "line": OLD_SESSION_LINE.format(mine=old["mine"], vault=old["vault"]) if old["block"]
+                else STALE_SESSION_LINE.format(version=plugin)}  # 0.64.0 映彤庫：舊對話說「已換到 0.63.1」
     if migrate.needs_relocate(vault) or not skeleton.machine_ignored(vault):  # 還沒搬、.gitignore 沒擋住這台的夾：要跑 finish（裁定 17、20）
         return {"finish": True, "line": FINISH_LINE.format(version=plugin)}
     hist = ensure_history(vault)
@@ -1337,8 +1390,6 @@ def opening(vault):
     pending_to = pending.get("to") if isinstance(pending.get("to"), str) and parse_version(pending.get("to")) else None
     if pending_to and kind(plugin, pending_to) not in ("minor", "major"):
         pending_to = None  # 只有比現在新的大升級才講「還沒換好」（本機檔被改過也不印怪字）
-    if finish_needed and stale_session():
-        return {"finish": False, "line": STALE_SESSION_LINE.format(version=plugin)}  # 0.64.0 映彤庫：舊對話說「已換到 0.63.1」
     if finish_needed:
         line = FINISH_LINE.format(version=plugin)
     elif pending_to and pending_to != plugin:

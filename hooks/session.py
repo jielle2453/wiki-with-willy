@@ -83,8 +83,7 @@ def status_lines(vault, source, session_id=None):
             first = _checks.line_first(vault)  # 要在 daily_lines 記 daily_done 之前
         except Exception as e:  # noqa: BLE001
             _log_vault(vault, e)
-    if _checks.daily_pending(vault):
-        out += _checks.daily_lines(vault)
+    out += _checks.with_finish(vault, _checks.daily_lines(vault) if _checks.daily_pending(vault) else [])  # 換了版沒收尾每次都講（D-647）
     if first:
         out.append(first)
     try:
@@ -234,7 +233,10 @@ def _sync_local(vault):
 
 def _finish_index(vault):
     """總目錄待重產（寫卡後沒重產成、這台第一次跑這版）：背景 kb cards index（#110 裁定 28、29）；平常只多一次 stat。
-    這台的網頁還是別版：背景 kb web restart（裁定 29；沒開網頁只讀一個小檔）。"""
+    這台的網頁還是別版：背景 kb web restart（裁定 29；沒開網頁只讀一個小檔）。
+    前兩位不同的舊對話整段不做，留給新對話（D-647）：背景跑的是舊版，又沒有 --session，兩道都擋不到。"""
+    if _checks.old_block(vault):
+        return
     try:
         from kb._lib import cards
         if cards.index_pending(vault):

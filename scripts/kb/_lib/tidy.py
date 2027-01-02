@@ -73,13 +73,11 @@ def _busy(vault):
     return keys
 
 
-def _edited(vault, group):
-    """她手改過：內文跟基準不同，或改過之後 Claude 又寫了、還沒處理（基準的 pending）。"""
-    recs = None
+def _edited(vault, group, recs):
+    """她手改過：內文跟基準不同，或改過之後 Claude 又寫了、還沒處理（基準的 pending）。recs 是整份基準，plan 整趟只讀一次（B-1043）。"""
     for c in group:
-        if not card_base.in_sync(vault, c["path"]):
+        if not card_base.in_sync(vault, c["path"], recs):
             return True
-        recs = card_base.load(vault) if recs is None else recs
         pend = (recs.get(c["path"]) or {}).get("pending")
         if isinstance(pend, dict) and card_base.hunks(pend.get("before") or "", pend.get("after") or ""):  # 改回原樣的不算，同 card_base.edits
             return True
@@ -120,6 +118,13 @@ def plan(vault, sources, entries=None, groups=None):
         card = groups[e["id"]][0]
         return {"id": e["id"], "path": card["path"], "title": cards._title(card)}
 
+    recs = None
+
+    def edited(e):
+        nonlocal recs
+        recs = card_base.load(vault) if recs is None else recs  # 有要判斷的卡才讀
+        return _edited(vault, groups[e["id"]], recs)
+
     def leave(e, why):
         out["left"].append(dict(brief(e), why=why))
 
@@ -136,11 +141,11 @@ def plan(vault, sources, entries=None, groups=None):
         elif any(s == "there" and inventory.uri_key(u) not in carded for s, u in zip(spots, uris)):
             leave(e, "file_exists")  # 可能是誤標刪除：先整理一次，有新卡代表它了才收
         else:
-            out["stale"].append(dict(brief(e), uri=uris[0] if uris else "", why=e["status"], edited=_edited(vault, groups[e["id"]]),
+            out["stale"].append(dict(brief(e), uri=uris[0] if uris else "", why=e["status"], edited=edited(e),
                                      replaced="there" in spots))  # 檔還在的走到這裡，一定有新的筆記代表它
     ruled = cards.ruled_out_ids(rulings.load(vault)) if pairs else set()
     for comp in pairs:
-        hers = {e["id"] for e in comp if _edited(vault, groups[e["id"]])}
+        hers = {e["id"] for e in comp if edited(e)}
         every = set().union(*(_keys(e) for e in comp))
         can = [e for e in comp if _keys(e) == every]
         why = ("busy" if at_work(comp) else "both_edited" if len(hers) > 1

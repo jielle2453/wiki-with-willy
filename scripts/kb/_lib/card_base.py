@@ -196,10 +196,11 @@ def record_safe(vault, rel):
         return False
 
 
-def in_sync(vault, rel):
-    """這張卡現在的內文就是基準（或根本沒紀錄）：此時程式改它，基準可以跟著換；她有沒處理的手改就不換。"""
+def in_sync(vault, rel, recs=None):
+    """這張卡現在的內文就是基準（或根本沒紀錄）：此時程式改它，基準可以跟著換；她有沒處理的手改就不換。
+    recs 是已經讀好的整份基準（load 回的）：一次要看很多張的給它，不每張重讀（B-1043）；沒給就現在讀。"""
     try:
-        got = load(vault).get(rel)
+        got = (load(vault) if recs is None else recs).get(rel)
         return got is None or got["sha256"] == sha(_read_body(vault, rel))
     except (OSError, UnicodeDecodeError):
         return True

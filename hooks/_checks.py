@@ -4,6 +4,7 @@
 開場只留 kb 行、核心規則、偏好、摺疊行與「這台今天第一次」那批（daily）；其他每句開頭做（turn_lines）：
   daily（env.json 的 daily_done 不是今天才做）→ 讀背景比對的清單（file_compare，D-536）→ line_card_edits → line_tags
   → line_profile → line_missing_sources → 搬動、變動（change_lines）、實體夾有變（line_drift）。
+只能查的舊對話（old_block，D-647）以上都不做，只請她開新對話、講一次。
 新放、改過的檔先算製作中，不叫 AI 整理；md 也一樣（D-525、D-551）。
 時間到（TURN_BUDGET 秒，從 hook 開始算）就停，沒做完的下一句接著做。各檢查先比修改時間（記在 session 的回合檔 checks，
 上次檢查的時間），沒變不讀；同一件同一個對話講過就不再印（checks 的 told）。全部只讀（卡的基準與 env.json 的記號例外，照舊）。
@@ -99,6 +100,72 @@ def line_version(vault):
     """升級打包（D-060、D-215、D-217）：換了版要 --finish、上次查到可以拿的大升級、清單被指回舊版；其他不印。"""
     state = upgrade_state(vault)
     return state["line"] if state else None
+
+
+def _versions(vault):
+    """(版本紀錄的 current, 這個對話的外掛版本)；沒有紀錄或不是字回 None。只讀兩個小檔，不載 upgrade。"""
+    from kb._lib import machine, paths
+    from kb._lib.io import read_json
+
+    hist = read_json(machine.at(vault, ".system/upgrade-history.json"), None)
+    current = hist.get("current") if isinstance(hist, dict) else None
+    return (current, str((paths.read_manifest() or {}).get("version"))) if isinstance(current, str) else None
+
+
+def old_block(vault):
+    """這個對話是前兩位不同的舊版、只能查不能改（D-647）：回 {"mine", "vault", "block"}，不是回 None；出錯當不是。
+    平常兩邊前兩位一樣，只讀升級紀錄就回，不載 upgrade（守門每次寫檔都問，載它要二十毫秒）。"""
+    try:
+        got = _versions(vault)
+        if got is None or got[0].split(".")[:2] == got[1].split(".")[:2]:
+            return None
+        from kb._lib import upgrade
+
+        old = upgrade.old_conversation(vault)
+        return old if old and old["block"] else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def line_finish(vault):
+    """換了版還沒收尾（D-647 裁定 16）：不受每天一次限制，收尾前開場與每句都給，不然今天開過對話才換版的要等明天，
+    舊對話整天照樣寫得進去。只有這個對話比紀錄新才給：同一個庫兩個版本都在用時，兩邊才不會輪流被叫收尾；比紀錄舊的照舊一天一次
+    （裁定 17）。舊對話、沒有紀錄或讀不懂、無人在場回 None；版本相同不載 upgrade。"""
+    try:
+        got = _versions(vault)
+        if got is None or got[0] == got[1]:
+            return None
+        from kb._lib import batches, upgrade
+
+        current, mine = (upgrade.parse_version(v) for v in got)
+        if batches.unattended() or not (current and mine and mine > current):
+            return None
+        return None if upgrade.old_conversation(vault) else upgrade.FINISH_LINE.format(version=got[1])
+    except Exception:  # noqa: BLE001  讀不懂：每日那批會記 log
+        return None
+
+
+def with_finish(vault, lines):
+    """收尾那句放最前面；今天那批已經帶了同一句就不再加。"""
+    line = line_finish(vault)
+    return lines if line is None or any(line in x for x in lines) else [line] + lines
+
+
+def _fresh_bg(vault, lines):
+    """背景算好的那幾行拿掉過時的收尾那句：這句已經直接算了、收尾過了、或是別的版本的對話算的（裁定 16）。
+    版本相同但還沒搬到這台的夾、.gitignore 沒擋住的，照舊要收尾；比紀錄舊又不是舊對話的，留著自己版本那句（裁定 17）。"""
+    if not any("--finish" in x for x in lines):
+        return lines
+    from kb._lib import migrate, skeleton, upgrade
+
+    head, tail = upgrade.FINISH_LINE.split("{version}")
+    got = _versions(vault)
+    if got and got[0] == got[1]:
+        keep = migrate.needs_relocate(vault) or not skeleton.machine_ignored(vault)
+    else:
+        keep = not (line_finish(vault) or upgrade.old_conversation(vault))
+    own = upgrade.FINISH_LINE.format(version=got[1]) if got else None
+    return [x for x in lines if not (x.startswith(head) and x.endswith(tail)) or keep and own in (None, x)]
 
 
 _MOVED = {}  # vault → state（moved｜new_machine｜same｜first）或 None（出錯）
@@ -544,7 +611,9 @@ def _today():
 
 
 def daily_pending(vault):
-    """這台今天的那批還沒做嗎。讀不到 env.json 當還沒做。"""
+    """這台今天的那批還沒做嗎。讀不到 env.json 當還沒做。只能查的舊對話不做（背景健檢也在那批裡），留給新對話（D-647）。"""
+    if old_block(vault):
+        return False
     try:
         from kb._lib import env
 
@@ -648,7 +717,7 @@ def take_daily_bg(vault):
     lines = env.daily_bg(vault) or []
     if lines:
         _save_daily_bg(vault, [])
-    return lines
+    return _fresh_bg(vault, lines)
 
 
 def daily_lines(vault):
@@ -821,9 +890,16 @@ def turn_lines(vault, session_id):
             log_vault(vault, e)
             return None
 
-    if daily_pending(vault):
-        for line in guarded(daily_lines, vault) or []:
-            tell(line)
+    old = old_block(vault)
+    if old:  # 只能查的舊對話（D-647）：請她開新對話，只講一次；對帳、比對、整理提示、健檢都不做
+        from kb._lib import upgrade
+
+        tell(upgrade.OLD_SESSION_LINE.format(mine=old["mine"], vault=old["vault"]), once=True)
+        if out:
+            guarded(turn.set_checks, vault, session_id, dict(checks, told=told[-TOLD_KEEP:]))
+        return out
+    for line in with_finish(vault, (guarded(daily_lines, vault) or []) if daily_pending(vault) else []):
+        tell(line)
     for line in guarded(saved_notes, vault) or []:  # 狀態檔壞了重建過、她改的還沒存進去（B-896）
         tell(line)
     for line in guarded(take_daily_bg, vault) or []:  # 背景算好的版本、排程行（B-816）

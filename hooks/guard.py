@@ -4,6 +4,7 @@
 密碼與守門 D-186 第 4 點），知識庫外不表態。
 判斷一出錯就不再信 kb.guard（B-858；整支載不進來、只剩前半、要用的東西缺了都一樣）：用這支自己的 _climb 往上找，在知識庫裡、確認不了、或叫這個外掛的 kb.py 都 deny。hook 本身起不來或逾時由 hooks.json 的 onFailure: block 擋。
 事務層：檔案工具寫 Z1／Z4／Z5（與 BACKUP_ZONES 其他區；Z13 skill 夾 willy 不管、不備份，D-538）放行後先 kb._lib.turn.before_write 備份；大改動（big_change）或備份失敗（backup_failed）改印 deny。
+只能查的舊對話（D-647）：寫庫裡的檔、殼指令動到庫裡的檔、不在 cli.OLD_OK 上或拆不出來的 kb 呼叫，在備份之前印 deny。
 殼指令放行的也一樣（D-620）：guard 列出會蓋到、換掉、刪掉的既有檔（d.touch），先 turn.before_shell 逐檔留一份；無人執行時要問她的那幾種擋改成跳過、留一件待處理。
 子代理（card-maker，D-195）：payload 帶 agent_id、batches.json 的 agents 有它 → 檔案工具寫入的備份與大改動計數算它記的回合；
 放行的單一 kb 呼叫回 allow 加 updatedInput（整個 tool_input 照抄、只換 command：kb.py 路徑後面插 --turn <回合> --agent <id>）。
@@ -219,6 +220,12 @@ def _judge(payload, tool):
         decision, reason = "deny", AGENT_DENY  # 守門沒意見或要詢問的 shell 指令：子代理一律不准（第二輪修 R3）
         rows.append({"tool": tool, "decision": "deny", "zone": d.zone, "reason_code": "agent_scope",
                      "head": str((payload.get("tool_input") or {}).get("command") or "")})
+    why = _old_conversation(payload, tool, d) if d.vault is not None and decision != "deny" else None
+    if why:  # 只能查的舊對話（D-647）：在留回合備份、跳允許詢問之前擋
+        decision, reason = "deny", why
+        ti = payload.get("tool_input") or {}
+        head = ti.get("file_path") or ti.get("notebook_path") or _without_secret(ti.get("command"), tool)
+        rows.append({"tool": tool, "decision": "deny", "zone": d.zone, "reason_code": "old_conversation", "head": str(head or "")})
     if decision == "allow" and d.vault is not None:
         why, updated = scope(payload, tool, d, agent_turn)
         if why:
@@ -271,6 +278,91 @@ def _judge(payload, tool):
         except BaseException as e:  # noqa: BLE001  留痕失敗不改決定
             ledger.log_error(d.vault, f"{type(e).__name__}: {str(e)[:200]}")
     return decision, reason, updated, d.vault
+
+
+def _old_conversation(payload, tool, d):
+    """這個對話是前兩位不同的舊版（_checks.old_block）又要改知識庫：回擋下那句，其他回 None。看三種：檔案工具寫到庫裡；
+    殼指令會蓋到、刪到庫裡的既有檔（d.touch）；殼指令裡有 kb 呼叫不在 cli.OLD_OK 上，或有 kb.py 卻拆不出來（另一句）。kb 在這裡也判，因為
+    帶密碼值的、一般子代理的、串起來的都沒有插 --session，cli.main 認不出是對話來的。出錯當沒有，照原本的判斷。"""
+    try:
+        command = str((payload.get("tool_input") or {}).get("command") or "")
+        kb_call = False
+        if tool in WRITE_TOOLS:
+            if _outside(payload, tool, d.vault):
+                return None
+        elif tool not in SHELL_TOOLS:
+            return None
+        elif not _touches_vault(d):
+            kb_call = KB_NAME in command.casefold()
+            if not kb_call:
+                return None
+        import _checks
+        old = _checks.old_block(d.vault)
+        if old is None:
+            return None
+        from kb._lib import upgrade
+        if kb_call:
+            ok = _old_calls(command, tool, payload.get("cwd"))
+            if ok is not False:
+                return None if ok else upgrade.OLD_SESSION_SPLIT
+        return upgrade.OLD_SESSION_BLOCKED.format(mine=old["mine"], vault=old["vault"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _touches_vault(d):
+    """殼指令會動到的既有檔有沒有在庫裡的；登記的來源夾在庫外的不算（跟檔案工具一樣）。"""
+    from kb._lib.paths import inside, normalize
+    root = normalize(str(d.vault), None)
+    return any(inside(normalize(str(path), None), root) for path, _zone in d.touch)
+
+
+def _old_calls(command, tool, cwd):
+    """整句裡的 kb 呼叫舊對話能不能跑：都在表上 True、有一個不在 False、有 kb.py 但拆不出來 None。
+    參數解析不了的當可以（kb 自己印用法錯誤、不會跑）；但整句原文有殼會處理的字時，kb 收到的可能不是這樣，當拆不出來
+    （D-647 裁定 14：segments 會把反引號、PowerShell 括號裡的字拆到別段，只看那一段看不到）。"""
+    from kb._lib import cmdparse
+    root, unclear = os.path.dirname(HERE), False
+    bare = cmdparse.outside_quotes(command, tool != "Bash")
+    expands = bool(set("`$#{}*?[") & set(command)) or bare is None or "(" in bare  # 括號只看引號外：外掛的路徑可能有
+    for seg in cmdparse.segments(cmdparse.DISCARD_OUTPUT.sub(" ", command), tool != "Bash") or [command]:
+        if KB_NAME not in seg.casefold():
+            continue
+        call = seg[cmdparse.env_prefix(seg, tool):]
+        if not cmdparse.is_single_plugin_call(call, root, cwd, tool):
+            unclear = True
+            continue
+        words = cmdparse.kb_argv(call, tool)
+        ok = None if words is None else _old_ok([w for w, _unsure in words])
+        if ok is False:
+            return False
+        if ok is None and (expands or words is None or any(unsure for _w, unsure in words)):
+            unclear = True
+    return None if unclear else True
+
+
+def _old_ok(tokens):
+    """kb 的參數在不在舊對話可以做的表上；解析不了的（打錯、--help）回 None。argparse 的用法說明不印出來（會帶到值）。"""
+    import contextlib
+    import io
+
+    from kb import cli
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            return cli.old_ok(cli.parse(tokens))
+        except SystemExit:
+            return None
+
+
+def _without_secret(command, tool):
+    """留痕用的指令：帶密碼值的只留子命令（後面的字可能就是那個值）；拆不開的整句不記。"""
+    text = str(command or "")
+    if not _has_flag(re.split(r"[\s;&|()]+", re.sub(r"[\"'`\\]", "", text)), SECRET_FLAGS):  # 縮寫與 = 寫法也算
+        return text
+    tokens = kb_args(text, tool)
+    from kb import cli
+    name = split_global(tokens)[1] if tokens else ""
+    return "kb " + name if name in cli.COMMANDS else "（帶密碼的指令，沒記）"
 
 
 def _size(files):

@@ -6,10 +6,12 @@
 這個 session 的目前回合或 job 回合）的 exit 3（第一輪修 S4）。--session <sid>：守門替主對話插的，每個單一 kb 呼叫都插（帶 --turn 與 selftest 除外）。
 --via obsidian（#22，D-255）：只有 Obsidian 外掛帶，這次呼叫永遠開自己的回合（不讀 current.json、不併進對話）；--via web（#74 網頁首頁與看卡）
 網頁小伺服器替她按的動作帶，比照 obsidian；值只收 turn.VIA_SOURCES 的（obsidian、web），其他 exit 3。
+舊對話（D-647）：帶 --session／--agent 的，這個對話的版本跟知識庫差到前兩位時只准 OLD_OK 表上的，其他印一句、exit 3。
 """
 import argparse
 import contextlib
 import importlib
+import json
 import os
 import sys
 
@@ -166,6 +168,42 @@ def _touch(vault, agent_id):
         ledger.log_error(vault, f"批次 last_seen 沒記到：{type(e).__name__}: {e}", source="kb")
 
 
+# 舊對話（D-647）還可以做的：查與回合自己的記錄；新指令沒列就是擋。逐個看過，不寫共用資料才放：
+# kb build status 會在 build.json 記是哪個對話在建，不放；kb convert 會順手記或關一件待處理，是規格裁定的例外（查原檔一定要用）。
+OLD_OK = {
+    "version", "find", "lookup", "tally", "changes", "convert", "home", "turn", "journal", "guard",
+    "versions list", "unlock get", "unlock list", "source-edit where", "source-edit open", "restore list",
+    "statement list", "statement sum", "agenda list", "cards list", "cards status", "cards stop", "entity list", "finding list", "ruling list",
+    "pending list", "profile show", "config show", "folders list", "folders rule list", "folders rule show", "tools list",
+    "schedule list", "auto-ingest status", "google status", "obsidian status", "web status", "web access list", "web mcp status",
+}
+
+
+def old_ok(args):
+    """解析好的參數在不在 OLD_OK：整個子命令都可以，或「子命令 子子命令 …」剛好列在表上；upgrade 只有 --check。"""
+    if args.command in OLD_OK:
+        return True
+    if args.command == "upgrade":
+        return bool(args.check)  # 跟別的模式一起給，upgrade_cli 自己會拒絕
+    words = [args.command] + [v for k, v in vars(args).items() if v and (
+        k.endswith("_command") or k == "action" and args.command in ("auto-ingest", "schedule"))]
+    return " ".join(words) in OLD_OK
+
+
+def _old_conversation(args):
+    """從對話來的（守門插了 --session 或 --agent）、這個對話是前兩位不同的舊版、又不在 OLD_OK 上：回擋下那句；其他回 None。
+    判斷出錯當不是舊對話。"""
+    if args.session is None and args.agent is None or old_ok(args):
+        return None
+    try:
+        from kb._lib import upgrade, vault_find
+        vault = vault_find.find_vault(getattr(args, "vault", None) or os.getcwd())
+        old = upgrade.old_conversation(vault) if vault is not None else None
+        return upgrade.OLD_SESSION_BLOCKED.format(mine=old["mine"], vault=old["vault"]) if old and old["block"] else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def main(argv=None, watch=False):
     raw = sys.argv[1:] if argv is None else list(argv)
     if raw[:1] == ["selftest"] and all(a == "--json" for a in raw[1:]):
@@ -173,6 +211,10 @@ def main(argv=None, watch=False):
         from kb import selftest_cli
         return selftest_cli.run(argparse.Namespace(json=bool(raw[1:])))
     args = parse(raw)
+    blocked = _old_conversation(args)
+    if blocked:
+        print(json.dumps({"ok": False, "message": blocked}, ensure_ascii=False) if getattr(args, "json", False) else blocked)
+        return 3
     if args.session is not None:
         from kb._lib import turn
         turn.SESSION = args.session

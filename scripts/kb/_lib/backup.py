@@ -1,6 +1,7 @@
 """備份與快照（備份還原與換電腦 要做的事 1，D-203、D-204、D-211）：整個知識庫寫成一個 zip，AI 在對話裡直接跑。
 
-內容：知識庫整個，排除 .system/temp/、.system/snapshots/、鎖檔（*.lock）；空夾也記（型別夾）；zip 根目錄多一個
+內容：知識庫整個，排除 .system/temp/、.system/snapshots/、鎖檔（*.lock）、.claude/worktrees/（Claude 開對話時另外複製的
+一整份庫；還在那裡、沒合併回來的修改不會備份到，D-646）；空夾也記（型別夾）；zip 根目錄多一個
 wiki-with-willy-backup.json（schema 1：kind、reason、created、plugin_version、machine、vault_name、vault_id、files、bytes）。
 先寫成同目錄的 .tmp、寫完驗一次（testzip、zip slip、meta）再改名；失敗不留 .tmp。長路徑照 paths.long_path。
 放哪：env.json 這台電腦的 backup_dir；沒有回 need_to，AI 問客戶，帶 --to 再跑、程式記住。網路位置（\\ 或 // 開頭）不收：
@@ -36,7 +37,8 @@ META_NAME = "wiki-with-willy-backup.json"
 SNAPSHOT_REL = ".system/snapshots"
 LOCK_TRY = 0.2  # 跟 versions.REVERT_LOCK_TRY 同一個，搶不到不排隊
 LOCK_REL = ".system/revert"  # 同 versions.revert_lock_path（鎖檔是 .system/revert.lock）
-EXCLUDED_DIRS = (".system/temp", ".system/snapshots", ".system/local/cache")  # 快取可重算（多人共用 1）
+WORKTREES = ".claude/worktrees"  # D-646
+EXCLUDED_DIRS = (".system/temp", ".system/snapshots", ".system/local/cache", WORKTREES)  # 快取可重算（多人共用 1）
 BACKUP_NAME = re.compile(r"^.+備份 (\d{4}-\d{2}-\d{2})(?: \((\d+)\))?\.zip$")
 SNAPSHOT_NAME = re.compile(r"^快照 (\d{4}-\d{2}-\d{2}) (\d{4})（(還原前|升級前)）(?: \((\d+)\))?\.zip$")
 REASON_TEXT = {"restore": "還原前", "upgrade": "升級前"}
@@ -197,7 +199,9 @@ def whole(meta):
 
 
 def _excluded(rel):
-    return any(rel == d or rel.startswith(d + "/") for d in EXCLUDED_DIRS) \
+    low = rel.casefold()  # 工作副本不分大小寫（D-646）
+    return low == WORKTREES or low.startswith(WORKTREES + "/") \
+        or any(rel == d or rel.startswith(d + "/") for d in EXCLUDED_DIRS) \
         or rel.endswith(".lock") and rel.startswith(machine.SYSTEM + "/") \
         or any(machine.logical(rel) == d or machine.logical(rel).startswith(d + "/") for d in EXCLUDED_DIRS)  # 各台夾裡的（#110）
 

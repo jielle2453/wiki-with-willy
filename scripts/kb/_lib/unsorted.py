@@ -11,7 +11,7 @@ import time
 import unicodedata
 from datetime import datetime
 
-NOTE = "這幾份還沒整理，上面的資料不含它們；像是她問的那件事就照 verify.md 第九節講一句，都不像就不提。"
+NOTE = "這幾份還沒整理，上面的資料不含它們；像是她問的那件事就照 verify.md 第九節，第一句先講（算份數、加總的放後面），都不像就不提。"
 LISTED_MAX = 5
 CARDS_MAX = 10  # find、cards list 給前幾張卡
 FOLDERS_MAX = 3  # 當場列幾個夾

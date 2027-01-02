@@ -12,7 +12,7 @@ import re
 import unicodedata
 from pathlib import Path
 
-from kb._lib import agenda, card_index, cards, config, entities, home, inventory, lookup, rulings, statements
+from kb._lib import agenda, card_index, cards, config, entities, home, inventory, lookup, rulings, statements, unsorted
 from kb._lib import sources as sources_lib
 
 KIND_RANK = {"entity": 0, "type": 1, "tag": 2, "time": 3}
@@ -242,11 +242,18 @@ def _type_has_cards(vault, q, parsed, cond, ent_data):
 def find(vault, q, today=None):
     """回 {"q","parsed","entities","files","total","more"}（格式見 spec 第 2 節）；第二次才找到的另加 "fallback": true；
     兩次都 0 筆另加 in_progress、in_progress_total（同 lookup.wip_hint，#37）。
+    有檔時多 unsorted_files（像是同一件事、還沒整理的檔，D-648），沒有就不帶。
     statements、statements_total 是她說過的話（statements.matching，D-645），一律帶；照第一次拆的找，不受第二次影響。"""
     ent_data = entities.load(vault)
     prof = cards._profile_or_default(vault)[0]
     parsed, cond = parse(vault, q, today, ent_data, prof)
     out = _find_files(vault, q, parsed, cond, ent_data)
+    if out["files"]:
+        used = [p for p in out["parsed"] if p["kind"] != "time"]
+        names = list(dict.fromkeys(p["value"] for p in parsed + used if p["kind"] == "entity"))
+        new = unsorted.related(vault, [p["text"] for p in used], names, [f["card"] for f in out["files"][:unsorted.CARDS_MAX]])
+        if new:
+            out["unsorted_files"] = new
     out["statements"], out["statements_total"] = statements.matching(vault, parsed)
     return out
 

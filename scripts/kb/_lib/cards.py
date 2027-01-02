@@ -1359,10 +1359,10 @@ def listing(vault, types=(), year=None, names=(), source=None):
     別名與合併過的照登記的名稱認）、原檔來源別名。回 {"cards", "types", "undated", "verify_max"}：verify_max 是要逐份核對的
     份數上限（answer_verify_max，客戶端可覆寫，answer 裁定 6）；types 是卡型以外的篩法篩完後
     實際出現的卡型與份數（in_profile 是設定檔第二節有沒有這個卡型）；undated 是文件日期未載的份數（給了年就不列進 cards）。
-    實體沒登記丟 CardRefused。只讀。"""
-    from kb._lib import entities, rulings
+    有卡時多 unsorted_files（還沒整理、可能少算的檔，D-648），沒有就不帶。實體沒登記丟 CardRefused。只讀。"""
+    from kb._lib import entities, rulings, unsorted
     ent = entities.load(vault)
-    want_ids = None
+    want_ids, known_names = None, []
     if names:
         mounts = entities.mounts(vault, ent)
         want_ids = set()
@@ -1371,6 +1371,7 @@ def listing(vault, types=(), year=None, names=(), source=None):
             if e is None or e.get("status") != "active":
                 raise CardRefused(f"實體清單沒有「{name}」，先 kb entity add")
             want_ids |= {m["id"] for m in mounts.get(e["name"], [])}
+            known_names.append(e["name"])
     ruled_out = ruled_out_ids(rulings.load(vault))
     pool = []
     for entry, card in active_cards(vault):
@@ -1393,8 +1394,12 @@ def listing(vault, types=(), year=None, names=(), source=None):
     if types:
         pool = [(b, d) for b, d in pool if b["card_type"] in types]
     undated = sum(1 for _b, dated in pool if not dated)
-    return {"cards": newest_first([b for b, dated in pool if dated or not year]), "types": type_rows, "undated": undated,
-            "verify_max": config.get(vault, "answer_verify_max")}
+    out = {"cards": newest_first([b for b, dated in pool if dated or not year]), "types": type_rows, "undated": undated,
+           "verify_max": config.get(vault, "answer_verify_max")}
+    new = unsorted.related(vault, types, known_names, [c["id"] for c in out["cards"][:unsorted.CARDS_MAX]], source=source) if out["cards"] else None
+    if new:
+        out["unsorted_files"] = new
+    return out
 
 
 # ---------- 重做與改掛（note 改知識第 5 點） ----------

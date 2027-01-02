@@ -7,6 +7,8 @@ asks 跟 kb cards todo --json 裡的同一支（plan.build，跑一次 cards.tod
 在對話裡記的 touched）與有時間性的，照急的排、最多 ASKS_MAX（1）題；later 是跟這一句無關、最急的一題（沒有 null），給 AI 在一段事說完時帶一句；
 others 是其餘的件數（不含先放著）。同一個 session（--session）回過的題（asks、later）記進 .system/asks_seen.json
 （{key: {first, sessions}}，寫前不備進回合，跟 set_aside.json 同一把鎖），之後同 session 不再回傳；終端機沒有 session 不記。答了（題目自己消失）就從 asks_seen 拿掉。
+跟這一句無關的（D-649）：急的同一題一天只帶一次，不急的一天只帶一件；記在 asks_seen 每題的 aside_on（最後一次當無關帶出來的日期）與
+_later_on（{"date"}，今天帶過不急的沒有）。沒有 session 不記也不擋。
 first 超過 ask_expire_days 還在的題不再回傳並關掉：p- 開頭的交 pending 標 closed（reason「沒回，照推測」）、其他的記進 set_aside.json（by expired）；
 逾期日程的那筆資料不動。--json 的 expired 是這次關掉的鍵。
 --all（「看待處理」「有沒有要我確認的」，answer）：全部照急的排（同 session 回過的照列），set_aside 是先放著的件數，沒有 later、others。
@@ -95,6 +97,19 @@ def _pick(asks, ents, files):
     return chosen, (rest[0] if rest else None), len(rest)
 
 
+LATER_ON = "_later_on"  # asks_seen.json 裡不是題目的鍵：這台哪一天帶過一件不急、無關的
+
+
+def _brought_today(ask, ents, files, seen):
+    """跟這一句無關、今天在這台已經帶過的（D-649）：急的看同一題，不急的看今天帶過任何一件沒有。"""
+    if _related(ask, ents, files):
+        return False
+    today = date.today().isoformat()
+    if ask.get("urgent"):
+        return (seen.get(ask["key"]) or {}).get("aside_on") == today
+    return (seen.get(LATER_ON) or {}).get("date") == today
+
+
 def _seen_path(vault):
     return machine.at(vault, ASKS_SEEN_POSIX)
 
@@ -159,17 +174,21 @@ def _expire(vault, asks, seen):
     return keep, [a["key"] for a in gone]
 
 
-def _record_seen(vault, shown, current_keys, sid):
-    """回過的題記進 asks_seen（沒 session 不記）；題目已不在（答了）的拿掉。寫前不備進回合。"""
+def _record_seen(vault, shown, current_keys, sid, aside=()):
+    """回過的題記進 asks_seen（沒 session 不記）；題目已不在（答了）的拿掉。aside 是 shown 裡跟這一句無關的。寫前不備進回合。"""
     with _seen_lock(vault):
         seen = _read_seen(vault)
-        new = {k: json.loads(json.dumps(v)) for k, v in seen.items() if k in current_keys}
+        new = {k: json.loads(json.dumps(v)) for k, v in seen.items() if k in current_keys or k == LATER_ON}
         if sid:
             today = date.today().isoformat()
             for a in shown:
                 row = new.setdefault(a["key"], {"first": today, "sessions": []})
                 if sid not in row.setdefault("sessions", []):
                     row["sessions"].append(sid)
+                if a in aside:
+                    row["aside_on"] = today
+                    if not a.get("urgent"):
+                        new[LATER_ON] = {"date": today}
         if new != seen:
             kio.write_json_atomic(_seen_path(vault), new)
 
@@ -247,12 +266,14 @@ def about(vault, names):
         skip.update(NOT_HERE)
     asks = [a for a in asks if a.get("kind") not in skip]
     pool = [a for a in asks if a["key"] not in told]
-    chosen, later, others = _pick(pool, ents, files)
+    fresh = [a for a in pool if not (sid and _brought_today(a, ents, files, seen))]
+    chosen, later, _rest = _pick(fresh, ents, files)
+    others = len(pool) - len(chosen)  # 今天帶過、這句不帶的照算
     if later and later.get("kind") in NOT_LATER:  # 情境修整 38：維護題不當 later，換下一題不是的
-        later = next((a for a in pool if a not in chosen and a.get("kind") not in NOT_LATER), None)
+        later = next((a for a in fresh if a not in chosen and a.get("kind") not in NOT_LATER), None)
     shown = chosen + ([later] if later else [])
     plan.renumber(shown)
-    _record_seen(vault, shown, current_keys - set(expired), sid)
+    _record_seen(vault, shown, current_keys - set(expired), sid, [a for a in shown if not _related(a, ents, files)])
     out = {"asks": chosen, "later": later, "others": others, "tell": tell, "order": ORDER}
     if expired:
         out["expired"] = expired

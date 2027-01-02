@@ -14,6 +14,7 @@ tags（標籤字典第四節第 6 點）：實體清單的標籤正本 [{"field"
 #65 拿掉記帳：不再回 fields、money、owed_to（數字欄與帳都拿掉了；她講到的錢在口述裡）。
 D-645：沒登記時 statements 是文字提到問的字的口述（statements.matching，每條多 entities），多 statements_total；照簡稱查時不在它名下、
 提到那個字的另放 elsewhere_statements、elsewhere_statements_total，沒有就不帶。
+D-648：有 cards、mentions 或 elsewhere 時多 unsorted_files（像是同一件事、還沒整理的檔，unsorted.related），沒有就不帶。
 推算 stale 的那筆 text 是 null、多 redo「依據變了，要用就重算：<how>」（B-100）；findings.brief 不動，綜合卡待辦要原文。
 """
 from pathlib import Path
@@ -195,7 +196,7 @@ def lookup(vault, query):
             out["no_name"] = no_name
         if not found:  # 還沒整理的檔沒有卡，可能就在裡面（#37）
             out["in_progress"], out["in_progress_total"] = wip_hint(vault, [query], sorted_=sorted_)
-        return out
+        return _with_unsorted(vault, out, query, [], sorted_)
     prof = entities._profile(vault)
     name = e["name"]
     groups = cards._scan_groups(vault)[0]
@@ -254,6 +255,16 @@ def lookup(vault, query):
         files = [r for r in cards.wip(vault, sorted_=sorted_) if r["id"] not in listed and k in entities.key(r["name"])]
         if files:
             out["elsewhere_in_progress"] = files
+    return _with_unsorted(vault, out, query, [name, *(e.get("aliases") or [])], sorted_)
+
+
+def _with_unsorted(vault, out, query, names, sorted_):
+    """有卡可答時加 unsorted_files（D-648）：卡照列出來的順序，夾照這個順序看。"""
+    from kb._lib import unsorted
+    hits = [c["id"] for key in ("cards", "mentions", "elsewhere") for c in out.get(key) or []]
+    got = unsorted.related(vault, [query], names, hits, sorted_=sorted_) if hits else None
+    if got:
+        out["unsorted_files"] = got
     return out
 
 

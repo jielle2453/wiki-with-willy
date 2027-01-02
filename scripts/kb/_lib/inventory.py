@@ -765,6 +765,50 @@ def _skipped_name(name):
     return any(fnmatch.fnmatchcase(low, pat.lower()) for pat in SKIP_NAMES)
 
 
+def _skip_path(name, full, skip):
+    """看路徑就知道不走訪的：. 開頭、skip（_fs_key 的集合）裡的。"""
+    return name.startswith(".") or bool(skip and _fs_key(full) in skip)
+
+
+def _item_kind(name, st, is_link):
+    """一項是 "dir"（往下走）、"file"（列出來）還是 None（略過：連結、隱藏或系統屬性、重解析點、暫存名、特殊檔）。"""
+    attrs = getattr(st, "st_file_attributes", 0)
+    if is_link or attrs & HIDDEN_OR_SYSTEM:
+        return None
+    if stat_lib.S_ISDIR(st.st_mode):
+        return None if attrs & REPARSE_POINT else "dir"
+    if stat_lib.S_ISREG(st.st_mode):
+        if attrs & REPARSE_POINT and not attrs & PLACEHOLDER_ATTRS:
+            return None
+        return None if _skipped_name(name) else "file"
+    return None
+
+
+def _items(base, rel_dir):
+    """一個夾那一層的 DirEntry，照名字排；夾開不了丟 OSError。"""
+    with os.scandir(long_path(f"{base}/{rel_dir}" if rel_dir else base)) as it:
+        return sorted(it, key=lambda item: item.name)
+
+
+def _level(base, rel_dir, items, skip):
+    """_items 的一層篩過：回 (kind, 相對路徑, stat, 錯誤一句)，kind 是 "dir"、"file"、"error"，略過的不回。
+    walk 與 list_folder 共用，哪些檔要略過只寫在這裡。"""
+    for item in items:
+        name = item.name
+        rel = f"{rel_dir}/{name}" if rel_dir else name
+        if _skip_path(name, f"{base}/{rel}", skip):
+            continue
+        try:
+            st = item.stat(follow_symlinks=False)
+            is_link = item.is_symlink()
+        except OSError as e:
+            yield "error", rel, None, f"無法讀取：{e.strerror or e}"
+            continue
+        kind = _item_kind(name, st, is_link)
+        if kind is not None:
+            yield kind, rel, st, None
+
+
 def walk(root, skip_roots=(), should_stop=None):
     """os.scandir 迭代（不遞迴呼叫）、經 long_path，回 (相對路徑, stat, None) 或 (相對路徑, None, 錯誤一句)。
     跳過 . 開頭、隱藏或系統屬性、重解析點（不跟不列，I-021；帶占位屬性的檔例外，交給 read_kind 判 placeholder）、
@@ -775,38 +819,17 @@ def walk(root, skip_roots=(), should_stop=None):
     stack = [""]
     while stack:
         rel_dir = stack.pop()
-        here = f"{base}/{rel_dir}" if rel_dir else base
         try:
-            with os.scandir(long_path(here)) as it:
-                items = sorted(it, key=lambda item: item.name)
+            items = _items(base, rel_dir)
         except OSError as e:
             yield rel_dir, None, f"無法開啟資料夾：{e.strerror or e}"
             continue
         subdirs = []
-        for item in items:
-            name = item.name
-            if name.startswith("."):
-                continue
-            rel = f"{rel_dir}/{name}" if rel_dir else name
-            if skip and _fs_key(f"{base}/{rel}") in skip:
-                continue
-            try:
-                st = item.stat(follow_symlinks=False)
-                is_link = item.is_symlink()
-            except OSError as e:
-                yield rel, None, f"無法讀取：{e.strerror or e}"
-                continue
-            attrs = getattr(st, "st_file_attributes", 0)
-            if is_link or attrs & HIDDEN_OR_SYSTEM:
-                continue
-            if stat_lib.S_ISDIR(st.st_mode):
-                if not attrs & REPARSE_POINT:
-                    subdirs.append(rel)
-            elif stat_lib.S_ISREG(st.st_mode):
-                if attrs & REPARSE_POINT and not attrs & PLACEHOLDER_ATTRS:
-                    continue
-                if not _skipped_name(name):
-                    yield rel, st, None
+        for kind, rel, st, err in _level(base, rel_dir, items, skip):
+            if kind == "dir":
+                subdirs.append(rel)
+            else:
+                yield rel, st, err
         stack.extend(reversed(subdirs))
         if should_stop is not None and should_stop():
             return
@@ -890,6 +913,72 @@ def _is_card(rel, base=None):
     return bool(eid and eid.startswith("e-"))
 
 
+def _vault_top_skipped(name):
+    """知識庫根第一層不當型別夾的：隱藏夾與保留夾。"""
+    return name.startswith(".") or name.casefold() in VAULT_RESERVED_DIRS
+
+
+def _walked_dir(root, rel_dir):
+    """走訪會不會走到 root（roots() 的一個根）底下的這個夾：每一段照 walk、_iter_root 的規則看。"""
+    parts = rel_dir.split("/") if rel_dir else []
+    if root["kind"] == "knowledge" and (not parts or _vault_top_skipped(parts[0])):
+        return False  # 知識庫根直接放的檔不掃
+    base, skip, here = str(root["path"]).replace("\\", "/").rstrip("/"), {_fs_key(s) for s in root["skip"]}, ""
+    for name in parts:
+        here = f"{here}/{name}" if here else name
+        if _skip_path(name, f"{base}/{here}", skip):
+            return False
+        try:
+            st = os.lstat(long_path(f"{base}/{here}"))
+        except OSError:
+            return False
+        if _item_kind(name, st, stat_lib.S_ISLNK(st.st_mode)) != "dir":
+            return False
+    return True
+
+
+def excluded_in(root, rel):
+    """這個位置在不在不讀的夾裡、或就是不讀的檔；只比字串，不碰磁碟（每句開頭用，D-648）。"""
+    full, skip = str(root["path"]).replace("\\", "/").rstrip("/"), {_fs_key(s) for s in root["skip"]}
+    for name in rel.split("/") if skip else ():
+        full = f"{full}/{name}"
+        if _fs_key(full) in skip:
+            return True
+    return False
+
+
+def list_folder(root, rel_dir):
+    """只列一個夾那一層，scan 會列的檔才回 (相對路徑, stat)（D-648）。走訪不到的夾回空的；開不了丟 OSError。"""
+    if not _walked_dir(root, rel_dir):
+        return
+    base = str(root["path"]).replace("\\", "/").rstrip("/")
+    for kind, rel, st, _err in _level(base, rel_dir, _items(base, rel_dir), {_fs_key(s) for s in root["skip"]}):
+        if kind == "file" and not (root["kind"] == "knowledge" and _is_card(rel, root["path"])):
+            yield rel, st
+
+
+def seen_file(root, rel, walked=None):
+    """這個檔現在在、而且 scan 會列：回 stat，不然 None（D-648，規則同 list_folder）。
+    walked：一次看很多檔時給同一個 dict，同一個夾只看一次。"""
+    walked = {} if walked is None else walked
+    rel_dir, _, name = rel.rpartition("/")
+    full = f"{str(root['path']).replace(chr(92), '/').rstrip('/')}/{rel}"
+    if _skip_path(name, full, {_fs_key(s) for s in root["skip"]}):
+        return None
+    try:
+        st = os.lstat(long_path(full))
+    except OSError:
+        return None
+    if _item_kind(name, st, stat_lib.S_ISLNK(st.st_mode)) != "file":
+        return None
+    key = (root["alias"], rel_dir)
+    if key not in walked:
+        walked[key] = _walked_dir(root, rel_dir)
+    if not walked[key]:
+        return None
+    return None if root["kind"] == "knowledge" and _is_card(rel, root["path"]) else st
+
+
 def _iter_root(root, stopper):
     if root["kind"] != "knowledge":
         yield from walk(root["path"], root["skip"], stopper)
@@ -905,7 +994,7 @@ def _iter_root(root, stopper):
         if stopper.stopped:
             return
         name = item.name
-        if name.startswith(".") or name.casefold() in VAULT_RESERVED_DIRS:
+        if _vault_top_skipped(name):
             continue
         try:
             st = item.stat(follow_symlinks=False)

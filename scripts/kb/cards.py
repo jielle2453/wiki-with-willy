@@ -266,6 +266,7 @@ def _list(vault, args, as_json):
 
 
 def _list_lines(got, year):
+    from kb._lib import unsorted
     rows = got["cards"]
     kinds = "、".join(f"{t['card_type'] or '（沒寫卡型）'} {t['count']}" + ("" if t["in_profile"] else "（設定檔沒有）")
                      for t in got["types"])
@@ -276,7 +277,7 @@ def _list_lines(got, year):
         detail = "，".join(x for x in [c["card_type"]] + c["entities"] if x)
         mark = ("〔要重做〕" if c["redo"] else "〔原檔改過〕" if c["stale"] else "") + ("〔你說別信〕" if c["ruled_out"] else "")
         lines.append(f"- {c['date']} {c['title']}" + (f"（{detail}）" if detail else "") + mark)
-    return lines
+    return lines + unsorted.lines(got)
 
 
 # ---------- sync ----------

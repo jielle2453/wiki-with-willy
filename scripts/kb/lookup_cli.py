@@ -8,7 +8,7 @@
 import argparse
 import json
 
-from kb._lib import agenda, card_index, cards, entities, rulings
+from kb._lib import agenda, card_index, cards, entities, rulings, unsorted
 from kb._lib import lookup as lookup_lib
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
 
@@ -117,6 +117,7 @@ def _lines(got):
         if got["mentions"]:
             out = [f"沒有登記「{got['query']}」；有 {got['mentions_total']} 張卡提到它"] + similar
             out += _mention_lines(got["mentions"], got["mentions_total"]) + ([got["note"]] if got.get("note") else [])
+            out += unsorted.lines(got)
         elif got["agenda"] or got["statements"]:
             has = [f"有 {n} 條{what}提到" for n, what in ((len(got["agenda"]), "日程"), (got.get("statements_total", 0), "她說過的話")) if n]
             out = [f"沒有登記「{got['query']}」；沒有卡提到它，{'、'.join(has)}"] + similar
@@ -145,6 +146,8 @@ def _lines(got):
         out += _mention_lines(got["mentions"], got["mentions_total"])
         if got.get("note") and not apart:
             out.append(got["note"])
+    if got["cards"] or got.get("unlinked"):
+        out += unsorted.lines(got)
     if got["statements"]:
         out += ["口述："] + [f"- {s['date']} {s['text']}" + (f"（{s['said']}）" if s.get("said") else "")  # 多人帶誰說的（#43）
                            for s in got["statements"]]
@@ -163,13 +166,15 @@ def _lines(got):
     if got.get("no_name"):
         out.append(got["no_name"])
     if "in_progress_total" in got:  # 沒卡也沒卡提到：可能還在整理（情境測試第 5 項，同沒登記那條）
-        out += wip_lines(got)
-    elif got.get("in_progress"):  # 製作中（D-525）：還沒整理，問到讀原檔
+        out += [] if got.get("unsorted_files") else wip_lines(got)  # 別處有卡可答：照還沒整理那幾行，不叫讀原檔（D-648）
+    elif got.get("in_progress") and not got.get("unsorted_files"):  # 製作中（D-525）；上面列過的不再列一次（D-648）
         out.append("製作中：" + "、".join(cards.wip_label(r) for r in got["in_progress"]))
     if apart:  # 可能是另一個對象的：放最後，上面的口述、裁示、日程才不會被當成它的（D-616）
         where = f"提到「{got['query']}」、不在「{e['name']}」底下"
         if got.get("elsewhere"):
             out += [f"另有 {got['elsewhere_total']} 張{where}："] + _mention_lines(got["elsewhere"], got["elsewhere_total"])
+            if not (got["cards"] or got.get("unlinked")):
+                out += unsorted.lines(got)
         if got.get("elsewhere_statements"):
             n = got["elsewhere_statements_total"]
             out += said_lines(got["elsewhere_statements"], n, f"另有 {n} 條她說過的話{where}：")
@@ -177,7 +182,8 @@ def _lines(got):
             out += [f"另有 {len(got['elsewhere_agenda'])} 條日程{where}："] + _agenda_lines(got["elsewhere_agenda"])
         if got.get("elsewhere_in_progress"):
             rows = got["elsewhere_in_progress"]
-            out.append(f"另有 {len(rows)} 份還沒整理的檔{where}（像的讀原檔答，標「還沒整理，照原檔」）：" + "、".join(cards.wip_label(r) for r in rows))
+            how = "照 verify.md 第九節" if got.get("unsorted_files") else "像的讀原檔答，標「還沒整理，照原檔」"  # 有舊資料就不讀新檔（D-648）
+            out.append(f"另有 {len(rows)} 份還沒整理的檔{where}（{how}）：" + "、".join(cards.wip_label(r) for r in rows))
         if got.get("note"):
             out.append(got["note"])
     return out

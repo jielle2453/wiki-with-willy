@@ -25,9 +25,10 @@ TURN_BUDGET = 1.5  # 秒，每句開頭所有檢查共用；turn_lines 開頭換
 DETECTED_SEEN_KEEP = 300  # session 檔 checks.detected 最多留幾條（已記過的偵測鍵）
 SOURCE = "session"  # log 的 source；turn.py 改成 "turn"
 
-WIP_LINE = "有 {n} 份新放或改過（製作中）：不整理、不跟客戶提；先回答她這句，回答完再跑 kb inventory scan 記進清冊；問到這幾份讀原檔答。"  # D-525
+WIP_LINE = ("有 {n} 份新放或改過（製作中）：{names}。先回答她這句，不整理；她問的像是其中哪份講的事，照 answer 的 references/verify.md 第九節做，"
+            "都不像就不提；回答完再跑 kb inventory scan 記進清冊。")  # D-525、D-648
 COLLEAGUE = "（可能是同事動的，不是這台使用者的意思，別從中推測他的偏好）"  # 多人共用 2 第 10 點（D-334(3)）
-WIP_LINE_NI = "有 {n} 份新放或改過，整理台會做：不整理、不跟客戶提；問到這幾份讀原檔答。"  # 非整理台不叫掃（情境測試第 29、35 項）
+WIP_LINE_NI = "有 {n} 份新放或改過，整理台會做：{names}。不整理；她問的像是其中哪份講的事，照 answer 的 references/verify.md 第九節做，都不像就不提。"  # 非整理台不叫掃（情境測試第 29、35 項）
 MISSING_LINE = "有 {n} 份不見：先回答她這句，回答完再跑 kb inventory scan、kb cards sync 拿掉卡；不派整理、不做卡。"
 NAMES_SHOWN = 3
 WIP_DAILY = "製作中 {n} 份：{names}；跟客戶說一句還有這幾份沒整理、要整理說一聲，不問、不追。"  # D-525 第 5 點
@@ -254,7 +255,8 @@ def _stamp(vault, sources, uri):
 
 
 def change_lines(vault, told_files=()):
-    """每句開頭的變動（D-525）：回 (行清單, 更新後的 told_files)。新增、修改（md 也是，D-551）→ WIP_LINE（製作中，不叫整理）；
+    """每句開頭的變動（D-525）：回 (行清單, 更新後的 told_files)。新增、修改（md 也是，D-551）→ WIP_LINE（製作中，不叫整理），
+    帶最新的 NAMES_SHOWN 個檔名（D-648，只放檔名、一行、截短）；
     不見 → MISSING_LINE。同一份同一個內容一個對話只講一次，又改了再講（裁定 18：
     鍵「wip|uri|大小:修改時間」，記新鍵時同一份的舊鍵拿掉（含升級前的「md|uri|…」，不另遷移）；不見的鍵「missing|uri」在檔回來後拿掉（missing、
     still_missing 都不算回來），又不見再講）。清冊裡記成指路卡、封存、照設定不整理、讀不了的不算（cards.not_wip，裁定 8）。搬動、重複、之前就不見的不算；要先補位置或
@@ -290,9 +292,24 @@ def change_lines(vault, told_files=()):
             stamps[uri] = _stamp(vault, sources, uri)
         return f"{kind}|{uri}|{stamps[uri]}"
 
+    def names(uris):
+        from kb._lib import unsorted
+        newest = sorted(uris, key=lambda u: int(stamps[u].rpartition(":")[2] or 0), reverse=True)  # stamps 是記鍵時 stat 的，不多 stat
+        edited = set(report["modified"])
+        return "、".join(unsorted.short_name(u.rpartition("/")[2]) + ("（改過）" if u in edited else "")
+                         for u in newest[:NAMES_SHOWN]) + ("等" if len(uris) > NAMES_SHOWN else "")
+
     def fresh(kind, uris):
         return [u for u in dict.fromkeys(uris) if key(kind, u) not in seen]
     changed = [u for u in report["added"] + report["modified"] if inventory.uri_key(u) not in skip]
+    if changed:  # 清單寫好之後才設成不讀的、刪掉的：檔名不能再給 AI 看（D-648）
+        roots = {r["alias"].casefold(): r for r in reversed(inventory.roots(vault, sources)[0])}
+
+        def showable(uri):
+            alias, rel = inventory.split_uri(uri)
+            root = roots.get(alias.casefold())
+            return root is not None and not inventory.excluded_in(root, rel) and not key("wip", uri).endswith("|")
+        changed = [u for u in changed if showable(u)]
     from kb._lib import config
     here = config.ingest_here(vault)  # 非整理台：不見的留給整理台、不提；製作中不叫掃（情境測試第 29、35 項）
     groups = (("wip", fresh("wip", changed)), ("missing", fresh("missing", report["missing"]) if here else []))
@@ -300,7 +317,7 @@ def change_lines(vault, told_files=()):
     for kind, uris in groups:
         if not uris:
             continue
-        line = (WIP_LINE if here else WIP_LINE_NI).format(n=len(uris)) if kind == "wip" else MISSING_LINE.format(n=len(uris))
+        line = (WIP_LINE if here else WIP_LINE_NI).format(n=len(uris), names=names(uris)) if kind == "wip" else MISSING_LINE.format(n=len(uris))
         if any(_colleague_uri(vault, sources, u) for u in uris):  # 多人時共用夾裡的變動：不說「你」、不掛這台的人
             line += COLLEAGUE
         lines.append(line)

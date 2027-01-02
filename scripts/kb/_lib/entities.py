@@ -41,6 +41,8 @@ HEAD_BYTES = 4096
 NOT_FOUND = "實體清單沒有「{}」"
 AI_JUDGED = "ai_judged"  # D-202：AI 判斷有把握直接登記；synthesis、batches 只把 inferred 當沒確認，所以它算確認
 ACCEPT_NOT_FOUND = "實體清單沒有：{}"
+UNSURE_EMPTY = "沒說猜什麼"
+UNSURE_LONG = "太長了，一句話 200 字內"
 
 
 class EntityRefused(ValueError):
@@ -683,31 +685,71 @@ def confirm(vault, ref, turn_id):
         entry, _hit = _need(data, ref)
         entry["source"] = "confirmed"
         entry["date"] = _today()
+        _clear_unsure(entry)
         _save(vault, data, turn_id)
     _export_agenda(vault)
     return entry
 
 
-def accept(vault, ref, turn_id):
+UNSURE_MAX = 200
+
+
+def _unsure_text(vault, text):
+    """猜什麼、為什麼：一句、遮值；空的或太長丟 EntityRefused。"""
+    from kb._lib import credentials
+    line = " ".join(str(text).split())
+    if not line:
+        raise EntityRefused(UNSURE_EMPTY)
+    if len(line) > UNSURE_MAX:
+        raise EntityRefused(UNSURE_LONG)
+    return credentials.mask_secrets(line, credentials.known_names(vault))
+
+
+def accept(vault, ref, turn_id, unsure=None):
     """AI 判斷有把握（D-202）：source 從 inferred 改 ai_judged、記 judged_turn。回 (條目, 怎樣)：
     "accepted" 改了；"judged" 本來就是 AI 判斷（不寫）；"confirmed" 客戶確認過或訪談來的（不寫）。
+    unsure（D-650，建置時沒把握的）：猜什麼、為什麼，記在條目的 unsure；已經是 AI 判斷的補記或換掉它（"accepted"）。
+    她確認、改名、合併後清掉（_clear_unsure）；沒把握的再 accept 一次不帶 unsure 不會清。
     沒登記丟 EntityRefused（ACCEPT_NOT_FOUND）；已移除的照 _need_plain 拒絕。"""
+    note = _unsure_text(vault, unsure) if unsure is not None else None
     with lock(vault):
         data = load(vault)
         entry, _hit = find(data, ref)
         if entry is None:
             raise EntityRefused(ACCEPT_NOT_FOUND.format(ref))
-        if entry.get("source") == AI_JUDGED:
+        if entry.get("source") == AI_JUDGED and (note is None or entry.get("unsure") == note):
             return entry, "judged"
-        if entry.get("source") != "inferred":
+        if entry.get("source") not in ("inferred", AI_JUDGED):
             return entry, "confirmed"
         _need_plain(entry, "登記")
-        entry["source"] = AI_JUDGED
-        entry["date"] = _today()
-        entry["judged_turn"] = turn_id
+        if entry["source"] != AI_JUDGED:
+            entry["source"] = AI_JUDGED
+            entry["date"] = _today()
+            entry["judged_turn"] = turn_id
+        if note is not None:
+            entry["unsure"] = note
         _save(vault, data, turn_id)
     _export_agenda(vault)
     return entry, "accepted"
+
+
+def _clear_unsure(entry):
+    """她說過了：沒把握的註記拿掉。"""
+    entry.pop("unsure", None)
+
+
+def unsure_of(data, names):
+    """names 裡名字還沒跟她確認的（unsure）：[{"name","unsure"}]，照 names 的順序、不重複（lookup、find 帶出，D-650）。"""
+    if not any(e.get("unsure") for e in data["entities"]):
+        return []
+    hits = [find(data, n)[0] for n in dict.fromkeys(names)]  # 卡上可能是別名、合併前的名字
+    got = {e["name"]: e["unsure"] for e in hits if e is not None and e.get("status") == "active" and e.get("unsure")}
+    return [{"name": k, "unsure": v} for k, v in got.items()]
+
+
+def unsure_line(rows):
+    """人讀的那一行；沒有回 []。"""
+    return ["名字還沒跟你確認：" + "；".join(f"{r['name']}（{r['unsure']}）" for r in rows)] if rows else []
 
 
 def judged_in(vault, turn_id):
@@ -717,7 +759,7 @@ def judged_in(vault, turn_id):
     except ValueError:
         return []
     return [e["name"] for e in data["entities"] if e.get("status") == "active" and e.get("source") == AI_JUDGED
-            and e.get("judged_turn") == turn_id]
+            and e.get("judged_turn") == turn_id and not e.get("unsure")]
 
 
 def set_card(vault, entity_id, value, turn_id):
@@ -1189,6 +1231,8 @@ def rename(vault, ref, new_name, new_type, turn_id, undo=None):
             entry["aliases"].append(old_name)
         if row is not None:
             entry["type"] = row["name"]
+        if undo is None:  # 一次換很多個型別（kb profile type merge）的不算她說過這個名字
+            _clear_unsure(entry)
         target = card_rel(entry, vault)
         _occupied(vault, loc, target)
 
@@ -1334,6 +1378,8 @@ def merge(vault, src_ref, dst_ref, turn_id):
                 dst.setdefault("aliases", []).append(w)
         src["status"] = "merged"
         src["merged_into"] = dst["id"]
+        _clear_unsure(src)
+        _clear_unsure(dst)
         merge_tags(dst, src)
 
         def act(undo):

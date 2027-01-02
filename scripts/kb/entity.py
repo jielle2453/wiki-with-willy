@@ -7,6 +7,7 @@ progress 改事類實體的進行中／結案／擱置（結案連帶結束它�
 alias 加或拿掉別名：別名撞到另一個已登記的實體就不寫、exit 3，--json 帶問題與結果清單（同 asks 的形狀）改問合併；
 拿掉時列出內文提到那個別名的檔案卡（suspect_cards）。
 accept：AI 看掛的卡有把握的新名字直接登記成「AI 判斷」（source ai_judged，D-202；build 第 5 點），算確認、不出名字題。
+    --unsure "<猜什麼、為什麼>"（D-650）：沒把握的先照猜的記，查的時候帶出來；confirm、rename、merge 之後清掉。
 list --tag 欄=詞[,詞]（標籤字典第四節，D-235）：照實體清單的標籤正本篩，照型別一段、第一句幾個符合與幾個還沒標過，只列符合的。
 tag <名稱> 欄=詞[,詞] …（D-505）：寫標籤正本（欄= 後面空著是看過、沒有）；--said 是她親口說的，那一欄之後 AI 不重判；
 有綜合卡就把那幾行照正本寫回卡上（備份 by program）。tag --from-card [<名稱>…]（裁定 6）：她在 Obsidian 手改了綜合卡的標籤行，
@@ -42,6 +43,7 @@ def add_arguments(sub):
     cf.add_argument("ref", help="名稱或編號（e-…）")
     ac = subs.add_parser("accept", help="AI 判斷名字有把握，直接登記", description="AI 看掛的卡有把握：記成 AI 判斷，算確認、不問名字。")
     ac.add_argument("ref", help="名稱或編號（e-…）")
+    ac.add_argument("--unsure", help="沒把握：猜什麼、為什麼，一句話（建置時用；先照猜的記，做完再問她）")
     rn = subs.add_parser("rename", help="改名或換型別", description="改名（舊名記成別名）、換型別；檔案卡與綜合卡一起改。")
     rn.add_argument("ref", help="名稱或編號（e-…）")
     rn.add_argument("--to", required=True, help="新名稱")
@@ -99,6 +101,8 @@ STATE_TEXT = {"inferred": "待確認", entities.AI_JUDGED: "AI 判斷"}
 
 
 def _state(entry):
+    if entry.get("unsure"):
+        return f"還沒跟你確認：{entry['unsure']}"
     return STATE_TEXT.get(entry.get("source"), "確認")
 
 
@@ -147,11 +151,11 @@ def _confirm(vault, args, as_json, conversation, turn_id):
 
 
 def _accept(vault, args, as_json, conversation, turn_id):
-    entry, how = entities.accept(vault, args.ref, turn_id)
+    entry, how = entities.accept(vault, args.ref, turn_id, args.unsure)
     if how == "confirmed":
         _out(as_json, [f"已經確認過了：{entry['name']}"], {"entity": entry, "accepted": False})
         return 0
-    line = f"已登記：{entry['name']}（AI 判斷）"
+    line = f"已登記：{entry['name']}（AI 判斷{'，還沒跟你確認' if entry.get('unsure') else ''}）"
     if how == "accepted":
         journal_cli.record_program_or_warn(vault, line, [{"path": entities.ENTITIES_POSIX, "action": "modify"}],
                                            "entity accept", conversation)

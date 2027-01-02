@@ -123,6 +123,7 @@ def _lines(got):
             out = [f"沒有登記「{got['query']}」；沒有卡提到它，{'、'.join(has)}"] + similar
         else:
             out = [lookup_lib.NOTHING] + similar
+        out[1:1] = entities.unsure_line(got.get("unsure"))
         out += said_lines(got["statements"], got.get("statements_total", 0))
         if got["agenda"]:
             out += [f"日程（{lookup_lib.IN_TEXT}）："] + _agenda_lines(got["agenda"])
@@ -131,6 +132,7 @@ def _lines(got):
     apart = any(got.get(k) for k in ("elsewhere", "elsewhere_statements", "elsewhere_agenda", "elsewhere_in_progress"))
     out = [f"沒有登記「{got['query']}」，照「{got['partial']}」查："] if got.get("partial") else []
     out.append(_summary(got))
+    out += entities.unsure_line(got.get("unsure"))
     if e["aliases"]:
         out.append("別名：" + "、".join(e["aliases"]))
     if got["synthesis"]:

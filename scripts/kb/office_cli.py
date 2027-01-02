@@ -113,6 +113,9 @@ def _setup(as_json):
     if res["skipped_node"]:
         lines.append("這台沒有 npm（Node.js 裝得不完整），只裝了 python 那組；新做 Word 或簡報要重裝 Node.js"
                      if res.get("has_node") else "這台沒有 Node.js，只裝了 python 那組；" + office.NO_NODE)
+    if res["failed"]:
+        lines += res["why"]
+        lines.append(office.lack_line(res["failed"]))
     _out(as_json, lines, dict({"ok": True}, **res))
     return 0
 

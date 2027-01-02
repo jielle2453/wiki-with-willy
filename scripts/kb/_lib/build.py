@@ -1,26 +1,29 @@
 """建置（build 第 2 點，D-189～D-194、D-201、D-202）：.system/build.json schema 1 與 kb build 九個子子命令的本體。
 
-建置在 cwd 建（桌面版開對話時選的那個資料夾，hook 才管得到）。步驟照 STEPS：env → setup → inventory → sample → cards → names
-→ synthesis → adopt（記了舊 wiki 才有）→ tags（設定檔第八節的標籤字典，D-238）→ obsidian（Obsidian 首頁外掛放好、替她打開，#22，D-259）→ finish → done；setup 做完時沒登記任何資料夾（no_sources）
-就跳過 inventory～synthesis 與 tags（D-044）。tags 做完的前提：補標籤的批次不在跑、沒有只差補標籤的綜合卡（第八節空的照過）；
-view 在 tags 這步多 tag_suggest_cards_max（提候選時一個型別最多讀幾張綜合卡）。
+建置在 cwd 建（桌面版開對話時選的那個資料夾，hook 才管得到）。步驟照 STEPS：env → setup → inventory → cards → names
+→ synthesis → adopt（記了舊 wiki 才有）→ finish → done；setup 做完時沒登記任何資料夾（no_sources）
+就跳過 inventory～synthesis（D-044）。
+人只在開頭（D-650）：拿掉抽樣、標籤、Obsidian 三步（GONE_STEPS），舊的 build.json 停在那裡的 load 時接到下一步。開頭多記 wants
+（以後最想問什麼，原話）與 later（先不讀的夾，檔很多時先做最常用的夾）：later 的夾在 batches.split 濾掉，不是排除，她設的不讀不受影響；
+done finish 放回來、記 continuing（接著讀的那個對話，進度照建置的說法講）。env 多 tools（缺哪幾樣工具、要不要問）。
+active：建置的對話 30 分鐘內還有動靜，定時自動整理就跳過那輪。
 認知識庫只看 .system/（D-190 再補）：cwd 有 .system/ 但沒有 build.json、或建置做完了 → 擋（ALREADY）；cwd 在別的知識庫裡面也擋。
 build.json 讀改寫都在它的鎖裡、寫前備進回合（by program）；壞檔丟 Unreadable 帶檔名。同時兩個建置（D-194）：記著的 session
-不是這一個、lock_until 還沒到 → BUSY（說最後動作的時間；那個對話關掉了就說「接手建置」）；這個 session 每打一次 kb build
+不是這一個、lock_until 還沒到 → BUSY（問她那個對話還開著嗎，關了就 status --takeover）；這個 session 每打一次 kb build
 就把 last_action 記成現在、lock_until 往後推 LOCK_MINUTES。status --takeover：鎖換成這個 session、takeovers 記一行，其他不動。
 session 取守門插的 --session（build 每個子子命令都插）；沒有就是終端機（TERMINAL），不拿 current.json 當自己（第一輪修 S10）。
 接手時把前一個對話的 job 與 open 批次放掉（batches.release_session，S1）；done 判「還在跑」跟 cards status 同一支
-（batches.running，只數這個對話的）。done sample 收掉抽樣的 ids job、抽樣批次還在跑擋（S3）。start 在 init 前先拿鎖（S10）。
+（batches.running，只數這個對話的）。start 在 init 前先拿鎖（S10）。
 finish 之後的知識庫，facts、report、adopt 也照 status 那句擋（S9）。adopt：檔名像密碼的頁跳過、記進 skipped（跟 convert 同一套樣式，S2）；
 讀 hot.md、log.md、agenda.md、CLAUDE.md 前先看是不是連結。report --facts 多 given_up（沒做成的，S7；帶 self 分誰做的）。
-誰做卡（#85，D-561）：盤點那步一定問這次要不要派製卡助手，kb build set helper on|off 記 build.json 的 helper（沒答 done inventory 擋）；
+誰做卡（#85，D-561）：不問，一律派製卡助手（D-650：done inventory 沒記就記 on；她自己說要主對話做的 kb build set helper off）；
 建置沒做完時 batches.helper_mode 照它。還在跑擋下的那幾句照「主對話自己做／派製卡助手」分兩種說法（RUNNING 等是兩句的表）。
 第二輪修：走訪舊 wiki 不跟目錄連結（symlink、junction、reparse point、realpath 對不上），跳過的列進 skipped（R2）；
 終端機（沒有 --session）一律不認領鎖：鎖空著或過期照做、不記成終端機，有對話拿著時 status 照讀、done／redo／set 回 BUSY（R3）。
 桌面版確認 A 段修：接手時把前一個對話記成被接手（batches.release_session 的 by，那個對話之後不准再派）；done adopt 要等剛記的口述、
 裁示讓綜合卡更新完（綜合卡還有要寫的就擋，ADOPT_SYNTHESIS），做完清掉 .system/temp/adopt/ 的段。
-自動整理（D-637）：kb build set auto on|off 記 build.json 的 auto，不當場打開；status 的 auto_ingest 說這台能不能開、她答了什麼；
-done finish 過了才由 kb/build.py 打開。
+自動整理（D-637）：kb build set auto on|off 記 build.json 的 auto；status 的 auto_ingest 說這台能不能開、她答了什麼；
+done setup 過了由 kb/build.py 打開（D-650，原本是 done finish），之後再改答案當場開關。
 env（D-189）只讀、不碰 build.json、哪裡都能跑（建好的知識庫也行，換電腦 D-208 會叫它）；PDF 元件在子行程實跑一頁，
 智慧型應用程式控制讀登錄檔，信任讀 ~/.claude.json，舊 llm-wiki 讀外掛清單與 enabledPlugins。外部的東西都經 _ 開頭的函式，測試換掉。
 facts 只讀：每個來源的份數、格式、第一二層夾、讀不到的原因與估時（D-199 的算法，同 plan）。
@@ -47,10 +50,11 @@ from kb._lib import machine, streams
 
 BUILD_POSIX = ".system/build.json"
 SCHEMA_VERSION = 1
-STEPS = ("env", "setup", "inventory", "sample", "cards", "names", "synthesis", "adopt", "tags", "obsidian", "finish", "done")
-STEP_TEXT = {"env": "環境", "setup": "訪談", "inventory": "盤點", "sample": "抽樣", "cards": "全量整理", "names": "確認名字",
-             "synthesis": "綜合卡", "adopt": "收舊 wiki", "tags": "標籤", "obsidian": "Obsidian", "finish": "交付報告", "done": "完成"}
-SOURCE_STEPS = ("inventory", "sample", "cards", "names", "synthesis", "tags")  # 沒登記資料夾就跳過（D-044）
+STEPS = ("env", "setup", "inventory", "cards", "names", "synthesis", "adopt", "finish", "done")
+STEP_TEXT = {"env": "環境", "setup": "訪談", "inventory": "盤點", "cards": "全量整理", "names": "記名字",
+             "synthesis": "綜合卡", "adopt": "收舊 wiki", "finish": "交付報告", "done": "完成"}
+GONE_STEPS = {"sample": "cards", "tags": "finish", "obsidian": "finish"}  # 拿掉的步驟 → 舊的 build.json 停在那裡時接著做哪一步（D-650）
+SOURCE_STEPS = ("inventory", "cards", "names", "synthesis")  # 沒登記資料夾就跳過（D-044）
 LOCK_MINUTES = 30
 REPORT_POSIX = "系統/建置報告.md"
 REPORT_HEADS = ("你的資料去了哪", "怎麼開始問", "我猜的請改", "讀不到的", "要你決定的", "數字")  # D-066
@@ -59,17 +63,24 @@ OFFICE_POSIX = ".system/temp/office"
 TIME = "%Y-%m-%dT%H:%M:%S"
 
 ALREADY = "這裡已經是建好的知識庫，要加資料夾、整理檔案直接跟我說"
-BUSY = "另一個對話正在建置（{step}，最後動作 {time}）；那個對話還開著就回那邊繼續，已經關掉了就說『接手建置』"
+BUSY = "上次建到一半的那個對話還開著嗎？關掉了就說『關了』，我接著做"  # 只問這一句，她不用記指令（D-650 裁定 10）
 TERMINAL_HINT = "。這一句被當成終端機（kb 後面串了 ; | > 之類別的指令，守門就認不出是哪個對話）：你就是那個對話的話，kb 指令單獨一行再跑一次，接手也是"
 NOT_STARTED = "還沒開始建置，先跑 kb build start"
 DONE_LINE = "建置：{step} 做完了，下一步 {next}"
 FINISHED_LINE = "建置：{step} 做完了，建置完成"
 NOT_NOW = "現在是「{now}」這一步，不是「{want}」"
 REDO_LATER = "還沒做到「{step}」，不能重做"
+STEP_GONE = "沒有這一步了"
 REDO_SKIPPED = "這次建置沒有「{step}」這一步"
 REDO_LINE = "建置：回到「{step}」"
+REDO_FAILED = "；沒做成的 {n} 份下次派工再試"
 SET_PEOPLE = "記下了：幾個人用：{value}"
 SET_ADOPT = "記下了：要收的舊 wiki 在 {value}"
+SET_WANTS = "記下了：最想問的是 {value}"
+SET_LATER = "記下了：先不讀「{value}」，別的做完再讀"
+WANTS_MAX = 500
+WANTS_LONG = "太長了，500 字內"
+LATER_NOT_FOUND = "找不到「{}」：要寫 <別名>/<夾名>，照 kb folders add --check 印的"
 VALUE_EMPTY = "要記的值是空的"
 VALUE_LONG = "太長了，一句話 200 字內"
 NOT_OLD_VAULT = "這不像舊的 llm-wiki 資料夾"
@@ -78,11 +89,10 @@ PROFILE_PENDING = "客戶設定檔有改還沒套用，先跑 kb profile apply"
 PROFILE_MISSING = "還沒有客戶設定檔，跑 kb init 補"
 LEFT_CARDS = "還有 {n} 份沒整理完，整理完再往下"
 RUNNING = {True: "還有 {n} 批沒整理完，做完再往下", False: "還有 {n} 批在背景整理，做完再往下"}  # 鍵：主對話自己做嗎
-LEFT_NAMES = "還有 {n} 個名字沒確認，確認完再往下"
+LEFT_NAMES = "還有 {n} 個名字沒記，記完再往下（沒把握的 kb entity accept 帶 --unsure）"
 LEFT_SYNTHESIS = "還有 {n} 張綜合卡沒寫好，寫完再往下"
 RUNNING_ADOPT = {True: "舊的 wiki 還沒讀完，讀完再往下", False: "還在背景讀舊的 wiki，讀完再往下"}
 ADOPT_SYNTHESIS = "剛記的口述、裁示要寫進 {n} 張綜合卡，先跑 kb cards dispatch 更新完再往下"
-LEFT_TAGS = "還有 {n} 張綜合卡沒補完標籤，補完再往下"
 NO_REPORT = "建置報告還沒寫，先跑 kb build report --from <寫好的那份>"
 REPORT_OK = "建置報告寫好了：" + REPORT_POSIX
 REPORT_MISSING = "建置報告少了一段：{}"
@@ -90,14 +100,12 @@ REPORT_EXTRA = "建置報告多了一段：{}"
 REPORT_PLACE = "建置報告要先寫在工作區（.system/temp/office/ 底下）再交給我"
 REPORT_UNREADABLE = "讀不到寫好的建置報告：{}"
 ADOPT_PLACE = "切段的暫存位置不對（.system/temp 是連結），沒有寫"
-SAMPLE_RUNNING = {True: "抽樣還沒做完，做完再往下", False: "抽樣還在背景做，做完再往下"}
 SET_HELPER = {"on": "記好了：這次建置派製卡助手", "off": "記好了：這次建置不派製卡助手"}
 HELPER_VALUES = tuple(SET_HELPER)
 BAD_HELPER = "helper 只能是 on 或 off"
-SET_AUTO = {"on": "記好了：建置做完會打開自動整理", "off": "記好了：不開自動整理"}
+SET_AUTO = {"on": "記好了：資料夾加好就打開自動整理", "off": "記好了：不開自動整理"}
 AUTO_VALUES = tuple(SET_AUTO)
 BAD_AUTO = "auto 只能是 on 或 off"
-NO_HELPER = "還沒問這次建置要不要派製卡助手"
 GIVEN_UP = {True: "- 沒整理成 {n} 份：{names}", False: "- 在背景沒整理成 {n} 份：{names}"}
 TERMINAL = "終端機"  # 沒有守門插的 --session：終端機跑的
 ENV_KEYS = ("python", "kb", "trust", "memory", "sac", "pdf", "office", "disk", "old_wiki")  # 九項
@@ -131,16 +139,24 @@ def _path(vault):
 
 
 def load(vault):
-    """沒檔回 None；讀不懂或形狀不對丟 Unreadable（訊息帶檔名）。"""
+    """沒檔回 None；讀不懂或形狀不對丟 Unreadable（訊息帶檔名）。停在拿掉的步驟（GONE_STEPS）的當成停在下一步。"""
+    return _load(vault)[0]
+
+
+def _load(vault):
+    """(build.json 的內容, 原本停在哪個拿掉的步驟或 None)。"""
     try:
         data = read_json(_path(vault))
     except ValueError as e:
         raise Unreadable(f"{BUILD_POSIX}：{e}") from None
     if data is None:
-        return None
+        return None, None
+    gone = data.get("step") if isinstance(data, dict) and data.get("step") in GONE_STEPS else None
+    if gone:
+        data["step"] = GONE_STEPS[gone]
     if not (isinstance(data, dict) and data.get("step") in STEPS and isinstance(data.get("done"), dict)):
         raise Unreadable(f"{BUILD_POSIX}：形狀不對")
-    return data
+    return data, gone
 
 
 def lock(vault):
@@ -193,14 +209,6 @@ def _vault_or_refuse(cwd):
     return p, data
 
 
-def _last_action(data):
-    t = _parse(data.get("last_action"))
-    if t is None:
-        until = _parse(data.get("lock_until"))
-        t = until - timedelta(minutes=LOCK_MINUTES) if until is not None else _parse(data.get("started"))
-    return t.strftime("%H:%M") if t is not None else "不明"
-
-
 def _claim(data, session, takeover=False, readonly=False):
     """同時兩個建置（D-194）：記著的 session 不是這一個、lock_until 還沒到就擋（takeover 例外：換成這一個、記一行接手）；
     否則記成這一個、最後動作記現在、lock_until 往後推。終端機（R3）不認領：有對話拿著時只准 readonly（status），其他（含 --takeover）回 BUSY 加 TERMINAL_HINT（#36）。"""
@@ -209,10 +217,10 @@ def _claim(data, session, takeover=False, readonly=False):
     busy = owner and session and owner != session and until is not None and until > now
     if session == TERMINAL:
         if busy and (not readonly or takeover):  # 終端機不搶鎖；status --takeover 也要說擋了，不能無聲（#36）
-            raise Refused(BUSY.format(step=STEP_TEXT[data["step"]], time=_last_action(data)) + TERMINAL_HINT)
+            raise Refused(BUSY + TERMINAL_HINT)
         return None
     if busy and not takeover:
-        raise Refused(BUSY.format(step=STEP_TEXT[data["step"]], time=_last_action(data)))
+        raise Refused(BUSY)
     taken = None
     if takeover and owner and owner != session:
         data.setdefault("takeovers", []).append({"time": _stamp(now), "from": owner, "to": session})
@@ -228,14 +236,16 @@ def _locked(cwd, change, takeover=False, readonly=False):
     readonly（status）：終端機在別的對話拿著鎖時也照讀；沒改到東西就不寫回。"""
     vault, _data = _vault_or_refuse(cwd)
     with lock(vault):
-        data = load(vault)
+        data, gone = _load(vault)
         if data is None or data["step"] == "done":
             raise Refused(ALREADY)
         before = json.dumps(data, sort_keys=True, ensure_ascii=False)
         taken = _claim(data, session_of(vault), takeover, readonly)
         tid = _turn_id(vault)
+        if gone == "sample" and session_of(vault) != TERMINAL:  # 舊版抽樣只派那幾份的 job 收掉，接著的派工才切全部
+            batches.close_ids_job(vault, session_of(vault), tid)
         got = change(vault, data, tid)
-        if json.dumps(data, sort_keys=True, ensure_ascii=False) != before:
+        if gone or json.dumps(data, sort_keys=True, ensure_ascii=False) != before:
             save(vault, data, tid)
     if taken:  # 接手：前一個對話的 job 與 open 批次放掉，項目回到可派（S1）
         batches.release_session(vault, taken, tid, by=session_of(vault))
@@ -279,19 +289,19 @@ def _workspace_report(vault):
 def view(vault, data):
     """build status 的 JSON：{"step","not_empty","do","read","after"} 加 done、people、adopt。"""
     step = data["step"]
+    auto = _auto_state(vault, data)
+    can = auto["can"]
     do = {
         "env": ["kb build env --json"],
-        "setup": ["kb build set auto on|off", 'kb profile apply --from "<填好的設定檔>"', 'kb folders add "<資料夾>"',
+        "setup": [*(["kb build set auto on|off"] if can else []), 'kb build set wants "<她的話>"', 'kb folders add "<資料夾>" --check --json',
+                  'kb profile apply --from "<填好的設定檔>"', 'kb folders add "<資料夾>"',
                   'kb folders exclude "<別名/相對路徑>" --kind hidden|unused --reason "<一句>"',
                   "kb profile add <節> <欄>=<值>…", 'kb build set people "<她的話>"',
-                  'kb build set adopt "<舊 wiki 的路徑>"'],
-        "inventory": ["kb build facts --json", "kb build set helper on|off"],
-        "sample": ["kb build facts --json", "kb cards dispatch --ids <挑的編號> --json"],
+                  'kb build set adopt "<舊 wiki 的路徑>"', 'kb build set later "<別名/夾>"'],
+        "inventory": ["kb build facts --json"],
         "cards": ["kb cards todo --json", "kb cards dispatch --json"],
-        "names": ["kb cards todo --json"],
+        "names": ["kb cards todo --json", 'kb entity accept <名> --unsure "<猜什麼、為什麼>"'],
         "synthesis": ["kb cards dispatch --json"],
-        "tags": ["kb profile show --json"],
-        "obsidian": ["kb obsidian status --json", "kb obsidian open"],
         "adopt": [f"kb build adopt {_arg(data.get('adopt') or '')} --check --json",
                   f"kb build adopt {_arg(data.get('adopt') or '')} --extract --json", "kb cards dispatch --adopt --json"],
         "finish": ["kb build report --facts --json", f"kb build report --from {_arg(_workspace_report(vault))}"],
@@ -300,16 +310,15 @@ def view(vault, data):
     got = {"step": step, "not_empty": False, "do": do, "read": read, "after": f"kb build done {step}",
            "done": data.get("done") or {}, "people": data.get("people"), "adopt": data.get("adopt"),
            "no_sources": bool(data.get("no_sources")), "helper": data.get("helper"),
-           "auto_ingest": _auto_state(vault, data)}
-    if step == "tags":
-        from kb._lib import config
-        got["tag_suggest_cards_max"] = config.get(vault, "tag_suggest_cards_max")
+           "auto_ingest": auto, "wants": data.get("wants"), "later": data.get("later") or []}
+    if step == "setup":
+        got["first_folder_min"] = config.get(vault, "build_first_folder_min")
     return got
 
 
 def status(cwd, takeover=False):
     """kb build status：還沒建（沒有 .system/）回 env 那步與 not_empty；建置中認領後回 view；別的擋。
-    takeover（客戶或服務人員說「接手建置」）：別的對話拿著鎖也換成這一個。"""
+    takeover（她說那個對話關了，或服務人員說「接手建置」）：別的對話拿著鎖也換成這一個。"""
     p = Path(cwd).resolve()
     if _above(p) is not None:
         raise Refused(ALREADY)
@@ -317,9 +326,34 @@ def status(cwd, takeover=False):
         return {"step": "env", "not_empty": not_empty(p), "do": ["kb build env --json"],
                 "read": f"references/steps.md {STEP_TEXT['env']}", "after": "kb build start", "done": {},
                 "people": None, "adopt": None, "no_sources": False, "helper": None,
-                "auto_ingest": _auto_state(None, {})}
+                "auto_ingest": _auto_state(None, {}), "wants": None, "later": []}
+    rest = _rest(p)
+    if rest is not None:
+        return rest
     vault, data, _got = _locked(p, lambda v, d, t: None, takeover, readonly=True)
     return view(vault, data)
+
+
+def _rest(vault):
+    """交付之後、先不讀的夾還沒讀完（continuing）：再打一次 build 就接著讀，換成這個對話；讀完了拿掉 continuing。其他回 None。"""
+    data = load(vault)
+    if data is None or data["step"] != "done" or not data.get("continuing"):
+        return None
+    sid, left = session_of(vault), batches.waiting(vault, batches._collect(vault))
+    with lock(vault):
+        data = load(vault)
+        if left and sid != TERMINAL:
+            data["continuing"] = sid
+        elif not left:
+            data.pop("continuing", None)
+        save(vault, data, _turn_id(vault))
+    if not left:
+        return None
+    return {"step": "done", "not_empty": False, "do": ["kb cards dispatch --json"],
+            "read": f"references/steps.md {STEP_TEXT['finish']}", "after": "kb cards dispatch --json", "left": left,
+            "done": data.get("done") or {}, "people": data.get("people"), "adopt": data.get("adopt"),
+            "no_sources": False, "helper": None, "auto_ingest": _auto_state(vault, data),
+            "wants": data.get("wants"), "later": []}
 
 
 def start(cwd):
@@ -336,8 +370,7 @@ def start(cwd):
         with lock(p):  # 兩個視窗同時 start：慢的那個等到這裡，看到 build.json 就回 BUSY（第一輪修 S10）
             data = load(p)
             if data is not None:
-                raise Refused(ALREADY if data["step"] == "done" else
-                              BUSY.format(step=STEP_TEXT[data["step"]], time=_last_action(data)))
+                raise Refused(ALREADY if data["step"] == "done" else BUSY)
             if (machine.at(p, sources_lib.SOURCES_REL)).is_file() or streams.exists(p, "profile") or streams.exists(p, "sources"):
                 raise Refused(ALREADY)  # 剛 clone 的庫這台還沒有副本，看共用流水檔（#127）
             buf = _io.StringIO()
@@ -352,36 +385,42 @@ def start(cwd):
                     "session_id": None, "lock_until": None}
             write_json_atomic(_path(p), data)
     except TimeoutError:
-        raise Refused(BUSY.format(step=STEP_TEXT["env"], time=_now().strftime("%H:%M"))) from None
+        raise Refused(BUSY) from None
     return p, data
 
 
 def done(cwd, step):
     """kb build done <步>：要是目前這一步、前提要過（_check），再記完成、往下一步。回 (vault, data, 說的那句)。"""
     def change(vault, data, tid):
+        if step in GONE_STEPS:
+            raise Refused(STEP_GONE)
         if step != data["step"]:
             raise Refused(NOT_NOW.format(now=STEP_TEXT[data["step"]], want=STEP_TEXT.get(step, step)))
         _check(vault, data, step)
-        if step == "sample":  # 抽樣的 ids job 收掉：進全量整理時第一次 dispatch 就全量切（S3）
-            batches.close_ids_job(vault, session_of(vault), tid)
+        if step == "inventory" and data.get("helper") not in HELPER_VALUES:
+            data["helper"] = "on"  # 不問，一律放背景（D-650）
         if step == "adopt":  # 段讀完了：暫存清掉（報告的數字不從這裡算）
             _clear_adopt(vault)
         if step == "setup":
             data["no_sources"] = not sources_lib.load(vault).entries
         if step in ("env", "inventory") or (step == "setup" and data["no_sources"]):
-            # PDF 工具在盤點開頭（沒登記資料夾的在 setup 最後）才問要不要裝（D-637），裝好的報告不能還寫缺
+            # 建知識庫之後才裝好的工具，報告不能還寫缺
             data["env"] = {"checked": _stamp(), "items": env_items(vault)}
         data["done"][step] = _stamp()
         data["step"] = next_step(data, step)
         if data["step"] == "done":
+            if data.pop("later", None):  # 先不讀的夾放回來，這個對話接著讀（D-650）
+                data["continuing"] = session_of(vault)
             return FINISHED_LINE.format(step=STEP_TEXT[step])
         return DONE_LINE.format(step=STEP_TEXT[step], next=STEP_TEXT[data["step"]])
     return _locked(cwd, change)
 
 
 def redo(cwd, step):
-    """kb build redo <步>：回到做過的那一步（例「重新抽樣」），那一步之後的完成紀錄拿掉。"""
+    """kb build redo <步>：回到做過的那一步，那一步之後的完成紀錄拿掉；cards 另把沒做成的放回待做（batches.retry_failed）。"""
     def change(vault, data, tid):
+        if step in GONE_STEPS:
+            raise Refused(STEP_GONE)
         seq = sequence(data)
         if step not in seq:
             raise Refused(REDO_SKIPPED.format(step=STEP_TEXT.get(step, step)))
@@ -390,7 +429,14 @@ def redo(cwd, step):
         for s in seq[seq.index(step):]:
             data["done"].pop(s, None)
         data["step"] = step
-        return REDO_LINE.format(step=STEP_TEXT[step])
+        if step == "setup":  # 重問先讀哪個夾：上次的不留
+            data.pop("later", None)
+        n = 0
+        if step == "cards":
+            from kb._lib import cards
+            cards._restore_pdf(vault)  # 缺 PDF 元件的裝好了：先從待處理放回待做
+            n = batches.retry_failed(vault, session_of(vault), tid)
+        return REDO_LINE.format(step=STEP_TEXT[step]) + (REDO_FAILED.format(n=n) if n else "")
     return _locked(cwd, change)
 
 
@@ -415,9 +461,64 @@ def people_number(text):
     return n if n >= 1 else None
 
 
+def _later(vault, text):
+    """「別名」或「別名/夾」→ 照登記表的別名寫好；對不到登記的來源或找不到那個夾丟 Refused。"""
+    alias, _, rel = text.replace("\\", "/").strip().strip("/").partition("/")
+    srcs = sources_lib.load(vault)
+    row = next((s for s in srcs.entries if s["alias"].casefold() == alias.casefold()), None)
+    rel = "/".join(x for x in rel.split("/") if x)
+    path = inventory.path_of(vault, srcs, f"file://{row['alias']}/{rel}") if row else None
+    if path is None or not os.path.isdir(path):
+        raise Refused(LATER_NOT_FOUND.format(text))
+    return f"{row['alias']}/{rel}" if rel else row["alias"]
+
+
+def later_prefixes(vault):
+    """建置中先不讀的夾（later），寫成 file:// 的前綴；建置做完了、沒有、讀不懂都回 []。"""
+    try:
+        data = load(vault)
+    except ValueError:
+        return []
+    if data is None or data["step"] == "done":
+        return []
+    return [f"file://{x}" for x in data.get("later") or []]
+
+
+def _turn_times(vault, sid):
+    """那個對話這一句的回合檔、和這一句備份夾裡的檔（每次寫檔都會動）最近改過的時間。只讀。"""
+    p = turn._session_file(vault, sid)
+    data = turn._read_turn(p)
+    if not data:
+        return []
+    got, d = [], machine.at(vault, turn.VERSIONS_REL) / str(data["turn"])
+    for x in [p, *(d.iterdir() if d.is_dir() else [])]:
+        try:
+            got.append(datetime.fromtimestamp(x.stat().st_mtime))
+        except OSError:
+            continue
+    return got
+
+
+def active(vault, now=None):
+    """建置還沒做完，而且在建的那個對話 LOCK_MINUTES 內有動靜嗎（定時自動整理跳過那輪，D-650）。動靜：kb build 指令、她說話、
+    寫檔（那個回合的備份夾）、派出去的批次。讀不懂 build.json 當沒在建。"""
+    try:
+        data = load(vault)
+    except ValueError:
+        return False
+    if data is None or data["step"] == "done":
+        return False
+    sid, now = data.get("session_id"), now or datetime.now()
+    seen = [_parse(data.get("last_action")) or _parse(data.get("started"))]
+    if sid and sid != TERMINAL:
+        seen += _turn_times(vault, sid) + batches.session_times(vault, sid)
+    return any(t is not None and now - t < timedelta(minutes=LOCK_MINUTES) for t in seen)
+
+
 def set_value(cwd, key, value):
-    """kb build set people|adopt|helper|auto "<值>"：people 記她的原話（一句、遮值）；adopt 要是舊 llm-wiki vault，記絕對路徑；
-    helper（這次建置要不要派製卡助手，#85）只收 on、off；auto（做完要不要打開自動整理，D-637）同。"""
+    """kb build set people|adopt|helper|auto|wants|later "<值>"：people 記她的原話（一句、遮值）；adopt 要是舊 llm-wiki vault，記絕對路徑；
+    helper（這次建置要不要派製卡助手，#85）只收 on、off；auto（要不要打開自動整理，D-637）同；
+    wants（以後最想問什麼，D-650）記原話、遮值；later（先不讀的夾）一次一個，可以重複跑。"""
     def change(vault, data, tid):
         text = str(value or "").strip()
         if not text:
@@ -432,6 +533,17 @@ def set_value(cwd, key, value):
                 raise Refused(BAD_AUTO)
             data["auto"] = text
             return SET_AUTO[text]
+        if key == "wants":
+            line = " ".join(text.split())
+            if len(line) > WANTS_MAX:
+                raise Refused(WANTS_LONG)
+            data["wants"] = credentials.mask_secrets(line, credentials.known_names(vault))
+            return SET_WANTS.format(value=data["wants"])
+        if key == "later":
+            got = _later(vault, text)
+            if got.casefold() not in [x.casefold() for x in data.get("later") or []]:
+                data.setdefault("later", []).append(got)
+            return SET_LATER.format(value=got)
         if key == "people":
             if len(text) > 200 or "\n" in text:
                 raise Refused(VALUE_LONG)
@@ -482,13 +594,7 @@ def _given_up(vault):
 
 def _check(vault, data, step):
     """done 的前提（build 釐清）：不過丟 Refused 一句原因。"""
-    if step == "sample":
-        if batches.ids_running(vault, session_of(vault)):
-            raise Refused(SAMPLE_RUNNING[_alone(vault, _running(vault, ("cards", "agenda")))])
-    elif step == "inventory":
-        if data.get("helper") not in HELPER_VALUES:
-            raise Refused(NO_HELPER)
-    elif step == "setup":
+    if step == "setup":
         profile.render_if_missing(vault)  # md 還沒畫先畫（#42 問題 12）
         st = profile.status(vault)
         if st["state"] == "missing":
@@ -533,15 +639,6 @@ def _check(vault, data, step):
         n = sum(1 for _b, k, _i in parts["synthesis"] if k not in skip)
         if n:
             raise Refused(ADOPT_SYNTHESIS.format(n=n))
-    elif step == "tags":
-        run = _running(vault, ("synthesis",))
-        if run:
-            raise Refused(running_text(len(run), _alone(vault, run)))
-        parts = batches.split(vault, batches._collect(vault))
-        skip = _given_up(vault)
-        n = sum(1 for b, k, i in parts["synthesis"] if k not in skip and batches.tag_only(b, i))
-        if n:
-            raise Refused(LEFT_TAGS.format(n=n))
     elif step == "finish":
         if not data.get("report"):
             raise Refused(NO_REPORT)
@@ -798,9 +895,32 @@ def env_items(cwd):
     return [got[k] for k in ENV_KEYS]
 
 
+TOOLS = ("pdf", "docs", "node")  # 讀 PDF 的、做 Word 和簡報的、Node.js
+
+
+def tools(cwd):
+    """kb build env 的 tools（D-650）：{"missing": 缺哪幾樣, "ask": 要不要問她一次裝好}。只數裝得起來的：PDF 元件裝了但被擋的
+    不算缺（再裝也一樣）。Python 太舊先停在那裡，不問。看不出來的那樣不算缺。"""
+    got = []
+    try:
+        env = _office_env()
+        if not _pdfium_installed():
+            got.append("pdf")
+        if set(env["py_missing"]) - {"pypdfium2"} or not env["node_packages"]:  # pypdfium2 算在 pdf
+            got.append("docs")
+        if not (env["node"] and env["npm"]):
+            got.append("node")
+    except Exception as e:  # noqa: BLE001  看不出來就不問，要用到時照舊會說
+        from kb._lib import ledger
+        if (Path(cwd) / ".system").is_dir():
+            ledger.log_error(cwd, f"看不出缺哪些工具：{type(e).__name__}: {str(e)[:200]}", source="build")
+    return {"missing": got, "ask": bool(got) and _env_python()["level"] == "ok"}
+
+
 # ---------- 盤點（facts） ----------
 
 PROBE_EXTS = (".pdf",) + extract.WORD_EXTS + extract.EXCEL_EXTS + extract.SLIDE_EXTS + extract.LEGACY_EXTS
+LOOSE = "（直接放在這裡）"  # 沒在第一層夾裡的檔
 READ_TEXT = {"placeholder": "只在雲端", "credential": "檔名像密碼", "too_large": "太大", "error": "讀不到", "elsewhere": "檔在別台電腦"}
 
 
@@ -829,13 +949,16 @@ def _why_unreadable(vault, srcs, entry, open_reasons):
     return None
 
 
+EXAMPLES = 5
+
+
 def _count(d, key):
     d[key] = d.get(key, 0) + 1
 
 
 def facts(vault):
     """kb build facts：每個來源 {"alias","files"（檔數，同 folders add）,"contents"（內容不同的份數）,"duplicates"（跟別的檔內容一樣的）,
-    "formats","folders","subfolders","unreadable":{"count","reasons"}}；
+    "formats","folders"（每個多 examples：最多 EXAMPLES 個檔名，照夾名檔名先定分類用，像密碼的檔名不列）,"subfolders","unreadable":{"count","reasons"}}；
     total、unreadable 合計、estimate（要整理的份數、派製卡助手大約幾分鐘 text、主對話自己做大約幾分鐘 alone_text（#85）、
     份數多時的用量那句）。只讀。"""
     from kb._lib import plan
@@ -849,6 +972,7 @@ def facts(vault):
                     if i.get("kind") == "unreadable" and i.get("status") == "open"}
     per = {s["alias"]: {"alias": s["alias"], "files": 0, "contents": 0, "duplicates": 0, "formats": {}, "folders": {},
                         "subfolders": {}, "unreadable": {"count": 0, "reasons": {}}} for s in srcs.entries}
+    examples = {}
     for e in inventory.load(vault)["entries"]:
         if e.get("status") != "active" or inventory.is_link(e) or not e.get("locations"):
             continue
@@ -862,7 +986,11 @@ def facts(vault):
             row["files"] += 1
             _count(row["formats"], Path(rel).suffix.lower() or "（沒有副檔名）")
             parts = rel.split("/")
-            _count(row["folders"], parts[0] if len(parts) > 1 else "（直接放在這裡）")
+            top = parts[0] if len(parts) > 1 else LOOSE
+            _count(row["folders"], top)
+            names = examples.setdefault((alias, top), [])
+            if len(names) < EXAMPLES and e.get("read") != "credential" and not credentials.match_segment(parts):
+                names.append(parts[-1])
             if len(parts) > 2:
                 _count(row["subfolders"], "/".join(parts[:2]))
             if alias in seen:
@@ -876,7 +1004,7 @@ def facts(vault):
                 _count(row["unreadable"]["reasons"], why)
     rows = []
     for row in per.values():
-        row["folders"] = [{"name": k, "files": n} for k, n in sorted(row["folders"].items(), key=lambda x: (-x[1], x[0]))]
+        row["folders"] = [{"name": k, "files": n, "examples": examples.get((row["alias"], k), [])} for k, n in sorted(row["folders"].items(), key=lambda x: (-x[1], x[0]))]
         row["subfolders"] = [{"name": k, "files": n}
                              for k, n in sorted(row["subfolders"].items(), key=lambda x: (-x[1], x[0]))]
         rows.append(row)
@@ -1146,8 +1274,27 @@ def adopt_extract(vault, path):
 
 # ---------- 交付報告（D-066、D-047） ----------
 
+def _blocked(vault, data):
+    """盤點時記的環境問題，現在再看一次：中途裝好的不列（D-650 裁定 11）。"""
+    bad = [i for i in (data.get("env") or {}).get("items") or [] if i.get("level") != "ok"]
+    now = {i["key"]: i for i in env_items(vault)} if bad else {}
+    return [i for i in (now.get(i.get("key"), i) for i in bad) if i.get("level") != "ok"]
+
+
+def report_auto(vault, line):
+    """交付時自動整理到底開了沒，寫進建置報告最後一段（數字）：排程在 done finish 才最後再試一次，跟她聽到的同一句（D-650 裁定 7）。
+    回有沒有寫。"""
+    p = machine.at(vault, REPORT_POSIX)
+    if not p.is_file():
+        return False
+    text = p.read_text(encoding="utf-8")
+    turn.backup(vault, REPORT_POSIX, _turn_id(vault))
+    write_text_atomic(p, text.rstrip("\n") + f"\n- 自動整理：{line}\n")
+    return True
+
+
 def report_facts(vault):
-    """kb build report --facts：數字與清單（份數、卡數、綜合卡數、讀不到的、AI 判斷登記的名字、合併了哪些、被擋掉的功能、
+    """kb build report --facts：數字與清單（份數、卡數、綜合卡數、讀不到的、AI 判斷登記的名字、還沒跟她確認的名字、合併了哪些、被擋掉的功能、
     幾個人用、花了多久）。只讀。"""
     from kb._lib import cards
     data = load(vault) or {}
@@ -1186,10 +1333,13 @@ def report_facts(vault):
             "cards": len(cards._scan_groups(vault)[0]),
             "synthesis": sum(len(v) for v in entities.synthesis_files(vault).values()),
             "unreadable": unreadable, "unreadable_counts": counts,
-            "ai_judged": [e["name"] for e in ents if e.get("status") == "active" and e.get("source") == entities.AI_JUDGED],
+            "ai_judged": [e["name"] for e in ents if e.get("status") == "active" and e.get("source") == entities.AI_JUDGED
+                          and not e.get("unsure")],
+            "unsure": [{"name": e["name"], "why": e["unsure"]} for e in ents if e.get("status") == "active" and e.get("unsure")],
+            "wants": data.get("wants"), "later": data.get("later") or [],
             "merged": [{"from": e["name"], "into": names.get(e.get("merged_into"), e.get("merged_into"))}
                        for e in ents if e.get("status") == "merged"],
-            "blocked": [i for i in (data.get("env") or {}).get("items") or [] if i.get("level") != "ok"],
+            "blocked": _blocked(vault, data),
             "given_up": given, "adopt_skipped": skipped,
             "people": data.get("people"), "no_sources": bool(data.get("no_sources")), "adopt": data.get("adopt"),
             "started": data.get("started"), "finished": _stamp(now),
@@ -1220,6 +1370,10 @@ def numbers_lines(f):
         lines.append("- 舊 wiki 裡檔名像密碼、沒讀的：" + "、".join(f["adopt_skipped"]))
     if f["ai_judged"]:
         lines.append(f"- 名字由 AI 判斷登記的 {len(f['ai_judged'])} 個：{'、'.join(f['ai_judged'])}")
+    if f.get("unsure"):
+        lines.append(f"- 名字還沒跟你確認的 {len(f['unsure'])} 個：{'、'.join(u['name'] for u in f['unsure'])}")
+    if f.get("later"):
+        lines.append("- 接著讀的夾：" + "、".join(f["later"]))
     if f["merged"]:
         lines.append("- 合併了：" + "、".join(f"{m['from']} 併進 {m['into']}" for m in f["merged"]))
     if f["blocked"]:

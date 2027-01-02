@@ -5,7 +5,7 @@
 import argparse
 import json
 
-from kb._lib import card_index, find, unsorted
+from kb._lib import card_index, entities, find, unsorted
 from kb.lookup_cli import ruling_lines, said_lines, wip_lines
 from kb.inventory_cli import NOT_IN_VAULT, find_vault
 
@@ -47,6 +47,8 @@ def run(args):
         print("照這樣找：" + "、".join(p["label"] for p in out["parsed"]))
     if out["entities"]:
         print("實體：" + "、".join(e["name"] for e in out["entities"]))
+    for line in entities.unsure_line(out.get("unsure")):
+        print(line)
     for f in out["files"]:
         where = _where(f)
         print(f"{f['title']}（{f['type']}，{f['date']}）" + (f" — {where}" if where else ""))

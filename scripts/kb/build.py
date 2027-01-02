@@ -20,7 +20,7 @@ from kb._lib import io as kio
 CLI_LOCK_TIMEOUT = 30
 LOCK_BUSY = "等不到鎖，沒有寫入"
 LEVEL_TEXT = {"ok": "可以", "warn": "注意", "fail": "不行"}
-STEP_CHOICES = [s for s in lib.STEPS if s != "done"]
+STEP_CHOICES = [s for s in (*lib.STEPS, *lib.GONE_STEPS) if s != "done"]  # 拿掉的步驟照收，由 _lib/build 說「沒有這一步了」
 
 
 def add_arguments(sub):
@@ -29,15 +29,16 @@ def add_arguments(sub):
     st.add_argument("--takeover", action="store_true", help="接手建置：另一個對話已經關掉了，鎖換成這個對話")
     sa = subs.add_parser("start", help="開始建置：在這個資料夾建知識庫", description="在目前的資料夾跑 kb init、記下環境檢查。")
     ev = subs.add_parser("env", help="檢查這台電腦（只讀）", description="Python、kb、信任、自動記憶、智慧型應用程式控制、PDF 元件、Office、磁碟、舊 llm-wiki。")
-    se = subs.add_parser("set", help="記下幾個人用、舊 wiki 在哪、要不要派製卡助手、要不要開自動整理",
+    se = subs.add_parser("set", help="記下最想問什麼、幾個人用、舊 wiki 在哪、先不讀哪個夾、要不要開自動整理",
                          description="people：幾個人用（她的原話）；adopt：舊 llm-wiki 的資料夾；helper：這次建置派不派製卡助手（on／off）；"
-                                     "auto：做完要不要打開自動整理（on／off）。")
-    se.add_argument("key", choices=["people", "adopt", "helper", "auto"], help="people、adopt、helper 或 auto")
+                                     "auto：要不要打開自動整理（on／off，資料夾加好就開）；wants：以後最想問什麼（原話）；"
+                                     "later：先不讀的夾（<別名>/<夾>，可以重複跑），交付報告之後接著讀。")
+    se.add_argument("key", choices=["people", "adopt", "helper", "auto", "wants", "later"], help="要記哪一項")
     se.add_argument("value", help="值（有空白加引號）")
     fa = subs.add_parser("facts", help="盤點（只讀）", description="每個來源幾份、什麼格式、哪些夾、讀不到幾份與原因、大約多久。")
     dn = subs.add_parser("done", help="這一步做完了", description="程式驗前提，過了往下一步。")
     dn.add_argument("step", choices=STEP_CHOICES, help="步驟名")
-    rd = subs.add_parser("redo", help="回到做過的一步", description="例：重新抽樣 → kb build redo sample。")
+    rd = subs.add_parser("redo", help="回到做過的一步", description="例：綜合卡重來 → kb build redo synthesis。")
     rd.add_argument("step", choices=STEP_CHOICES, help="步驟名")
     ad = subs.add_parser("adopt", help="收舊 llm-wiki", description="--check 只看舊 wiki 有什麼；--extract 切成段給製卡助手讀。")
     ad.add_argument("path", help="舊 llm-wiki 的資料夾")
@@ -60,7 +61,11 @@ def _journal(vault, note, changed, command):
     journal_cli.record_program_or_warn(vault, note, changed, command, journal_cli.in_conversation(vault))
 
 
+TOOL_TEXT = {"pdf": "讀 PDF 的", "docs": "做 Word 和簡報的", "node": "Node.js"}
 AUTO_CANNOT = "這台開不了自動整理"
+AUTO_CLOSED = "沒開；之後放了新檔，說「整理」"
+CONTINUE_DO = "kb cards dispatch --json"
+CONTINUE_TEXT = f"先不讀的夾放回來了：接著跑 {CONTINUE_DO}，不用再問份數那題"
 BUILD_CHANGED = [{"path": lib.BUILD_POSIX, "action": "modify"}]
 
 
@@ -84,7 +89,10 @@ def _start(cwd, as_json):
 def _env(cwd, as_json):
     items = lib.env_items(cwd)
     lines = [f"{LEVEL_TEXT[i['level']]}：{i['text']}" + (f"（要裝：{i['fix']}）" if i.get("fix") else "") for i in items]
-    _out(as_json, lines, {"items": items})
+    tools = lib.tools(cwd)
+    if tools["missing"]:
+        lines.append("缺的工具：" + "、".join(TOOL_TEXT[x] for x in tools["missing"]))
+    _out(as_json, lines, {"items": items, "tools": tools})
     return 0
 
 
@@ -97,7 +105,11 @@ def _set(cwd, args, as_json):
         return 2
     vault, _data, line = lib.set_value(cwd, args.key, args.value)
     _journal(vault, line, BUILD_CHANGED, "build set")
-    _out(as_json, [line], {"key": args.key, "value": _data.get(args.key), "message": line})
+    payload, lines = {"key": args.key, "value": _data.get(args.key), "message": line}, [line]
+    if args.key == "auto" and "setup" in _data["done"]:  # 資料夾加好之後才改答案：當場開關（D-650）
+        payload["auto_ingest"] = _open_auto(vault, _data) if _data["auto"] == "on" else _close_auto(vault)
+        lines += [payload["auto_ingest"]] if payload["auto_ingest"] else []
+    _out(as_json, lines, payload)
     return 0
 
 
@@ -126,13 +138,17 @@ def _facts(cwd, as_json):
 
 
 def _open_auto(vault, data):
-    """交付報告過了，她在建置時說要自動整理就在這裡打開（D-637）；回要印的那句，沒開回 None。打不開不擋交付；
-    已經開著的不動，只說現況（中途她自己說過「自動整理打開」）。"""
+    """資料夾加好了，她在建置時說要自動整理就在這裡打開（D-637、D-650）；回要印的那句，沒開回 None。打不開不擋建置；
+    已經開著的不動，只說現況（中途她自己說過「自動整理打開」）；設定開著、排程沒建成的再試一次，不行就照實說（裁定 7）。"""
     from kb import auto_ingest
-    from kb._lib import config, ledger
+    from kb._lib import config, ledger, schedule
     try:
         minutes = config.get(vault, auto_ingest.KEY)
         if minutes > 0:
+            if not auto_ingest.can(vault):
+                return AUTO_CANNOT
+            if schedule.ensure_auto(vault) == "failed" and not _task_there(vault):
+                return auto_ingest.SCHEDULE_FAILED
             return auto_ingest.on_text(minutes)
         if data.get("auto") != "on":
             return None
@@ -140,17 +156,49 @@ def _open_auto(vault, data):
             return AUTO_CANNOT
         return auto_ingest.switch(vault, auto_ingest.ON_MINUTES)[1]
     except Exception as e:  # noqa: BLE001  建置已經算完成，這裡出錯只講打不開
-        ledger.log_error(vault, f"建置完打開自動整理失敗：{type(e).__name__}: {str(e)[:200]}", source="build")
+        ledger.log_error(vault, f"建置打開自動整理失敗：{type(e).__name__}: {str(e)[:200]}", source="build")
         return auto_ingest.SCHEDULE_FAILED
+
+
+def _task_there(vault):
+    """排程其實在嗎：電腦忙時短查會逾時，說設不起來之前多等一下再看一次。"""
+    from kb._lib import schedule
+    try:
+        return schedule._schtasks(["schtasks", "/query", "/tn", schedule.auto_task_name(vault)], timeout=15)[0] == 0
+    except (schedule.Failed, schedule.Skipped, OSError):
+        return False
+
+
+def _close_auto(vault):
+    """中途改說不要：開著就關，回要印的那句；本來就關著回 None。"""
+    from kb import auto_ingest
+    from kb._lib import config
+    return auto_ingest.switch(vault, 0)[1] if config.get(vault, auto_ingest.KEY) > 0 else None
+
+
+def _report_auto(vault, line):
+    """補進報告；補不了（檔被佔著）不擋：建置已經記成做完，後面的話與 continue 照印。"""
+    from kb._lib import ledger
+    try:
+        if lib.report_auto(vault, line):
+            _journal(vault, "建置報告補上自動整理開了沒", [{"path": lib.REPORT_POSIX, "action": "modify"}], "build done")
+    except Exception as e:  # noqa: BLE001
+        ledger.log_error(vault, f"建置報告補不上自動整理那行：{type(e).__name__}: {str(e)[:200]}", source="build")
 
 
 def _done(cwd, args, as_json):
     vault, data, line = lib.done(cwd, args.step)
     _journal(vault, line, BUILD_CHANGED, "build done")
     payload, lines = {"step": args.step, "next": data["step"], "message": line}, [line]
-    if args.step == "finish":
-        payload["auto_ingest"] = _open_auto(vault, data)
+    if args.step in ("setup", "finish"):  # finish 再看一次：資料夾加好那時沒開成的
+        off = args.step == "setup" and data.get("auto") == "off"  # 訪談重來改說不要：上次開的關掉
+        payload["auto_ingest"] = _close_auto(vault) if off else _open_auto(vault, data)
         lines += [payload["auto_ingest"]] if payload["auto_ingest"] else []
+    if args.step == "finish":
+        _report_auto(vault, payload["auto_ingest"] or AUTO_CLOSED)
+    if args.step == "finish" and data.get("continuing"):
+        payload["continue"] = CONTINUE_DO
+        lines.append(CONTINUE_TEXT)
     _out(as_json, lines, payload)
     return 0
 

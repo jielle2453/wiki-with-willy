@@ -259,6 +259,11 @@ def run_once(vault):
 
 def _round(vault, seen):
     """run_once 鎖裡的那一輪；量過清冊就把跳過的步驟記進 seen["skipped"]，沒進展記 seen["stuck"]。"""
+    from kb._lib import build
+    if build.active(vault):  # 建置的對話還在做（D-650）：不量清冊，跳過；同一件事連著只記一筆
+        seen["busy"] = True
+        last = _rows(vault)[-1:]
+        return None if last and last[0].get("why") == BUILDING else {"result": "skip", "why": BUILDING}
     retry = False
     changed = changes_count(vault)
     if changed:
@@ -301,6 +306,7 @@ def _round(vault, seen):
     return row
 
 
+BUILDING = "建置的對話還在做"
 AGENDA_TITLE = "自動整理有事要你處理"  # 裁定 10（D-606）：當天一條，主管每天看日程
 SAY = "跟我說「整理一下」"
 FAILED = {"timeout": "逾時，跑超過 {h} 小時", "no_claude": "這台找不到 claude"}

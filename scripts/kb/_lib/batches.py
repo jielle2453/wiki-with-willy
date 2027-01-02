@@ -91,6 +91,10 @@ SAY_PROGRESS = "做好 {done} 份了{failed}；還在做 {running} 批"
 SAY_RUNNING = "還在做 {running} 批"
 SAY_DONE = "整理完了：做好 {done} 份{failed}"
 SAY_DONE_NONE = "整理完了：{n} 份沒做成"
+SAY_BUILD = "做好 {done}／{total} 份"  # 建置（D-650）：超過 BUILD_SAY_MIN 份的每做完一成講一次
+SAY_BUILD_DONE = "檔案都讀完了：做好 {done} 份{failed}"
+SAY_BUILD_FIRST = "先讀的夾讀完了：做好 {done} 份{failed}；接著整理名字和報告，其他夾之後繼續讀"  # 還有後讀的夾（裁定 8）
+BUILD_SAY_MIN = 20
 SAY_FAILED = "，{n} 份沒做成"
 FAIL_TEXT = "這份沒整理成"  # 沒做成的預設原因
 TWICE_TEXT = "這份兩次沒整理成：{}"
@@ -537,6 +541,13 @@ def _purge_prefixes_of(pend):
     return [purge.folder_uri(p["alias"], p["spec"]) for p in pend or [] if p.get("spec")]
 
 
+def _in_later(uri, prefixes):
+    """uri 在建置先不讀的夾底下；前綴只有別名（file://別名）的是整個來源。"""
+    alias = inventory.split_uri(uri)[0].casefold()
+    return any(not rel and alias == a.casefold() or rel and inventory._under(uri, p) is not None
+               for p in prefixes for a, rel in [inventory.split_uri(p)])
+
+
 def _in_any(uri, prefixes):
     from kb._lib import purge
     return any(purge._in_folder(uri, p) for p in prefixes)
@@ -607,7 +618,9 @@ def split(vault, out, source=None):
     source 給了只留那個來源的項目（綜合卡不受限）；purge pending 那夾的不切也不列；broken 沒有 header 的不列（照舊不處理）。"""
     by_id = _by_id(vault)
     locked = _locked_ids(vault)
+    from kb._lib import build
     prefixes = _purge_prefixes_of(out.get("purge_pending"))
+    later = build.later_prefixes(vault)  # 建置先不讀的夾（D-650）：做完才放回來
     got = {k: [] for k in KINDS + ("main",)}
     seen = set()
     ctx = []  # 有 synthesis_broken 才建 _SynthesisContext
@@ -620,6 +633,8 @@ def split(vault, out, source=None):
         uri = entry["locations"][0]["uri"] if entry and entry.get("locations") else None
         if uri and prefixes and _in_any(uri, prefixes):
             return
+        if uri and later and all(_in_later(loc["uri"], later) for loc in entry["locations"]):
+            return  # 同一份內容也在先讀的夾裡的照讀
         if source is not None and kind != "synthesis" and inventory.split_uri(uri or "")[0] != source:
             return
         seen.add((kind, key))
@@ -744,6 +759,32 @@ def busy_any(vault):
     except Unreadable:
         return True
     return bool(_claimed(data, _now(), st["card_batch_expire_minutes"], st["card_batch_idle_minutes"]))
+
+
+def session_times(vault, session_id):
+    """這個對話派的批次最近有動靜的時間（派出、子代理動過、job 關掉）：建置的對話還在不在做（build.active）。"""
+    try:
+        data = load(vault)
+    except ValueError:
+        return []
+    got = [x.get(k) for x in data["batches"] if _job_session(data, x) == session_id for k in ("created", "last_seen")]
+    got += [j.get(k) for j in data["jobs"] if j.get("session_id") == session_id for k in ("created", "closed")]
+    return [t for t in map(_parse, got) if t is not None]
+
+
+def _build_job(vault, data, session_id):
+    """新開的 job 算建置的嗎（D-650，進度照建置的說法講）：建置還沒做完；或交付後接著讀先不讀的夾，那個對話的第一個 job。"""
+    from kb._lib import build
+    try:
+        b = build.load(vault)
+    except ValueError:
+        return False
+    if b is None:
+        return False
+    if b["step"] != "done":
+        return True
+    return b.get("continuing") == session_id and not any(
+        j.get("session_id") == session_id and j.get("build") == "rest" for j in data["jobs"])
 
 
 def helper_mode(vault):
@@ -935,6 +976,9 @@ def dispatch(vault, session_id, turn_id, source=None, ids=None):
             job = {"job": _new_id("j", {j.get("job") for j in data["jobs"]}), "session_id": session_id, "turn": turn_id,
                    "created": now.strftime(_TIME), "status": "open", "source": source,
                    "unattended": unattended()}  # 自動整理裁定 8：暫停時分得出是不是無人那輪留下的
+            if _build_job(vault, data, session_id):
+                from kb._lib import build
+                job["build"] = "rest" if build.load(vault)["step"] == "done" else "first"
             inherited = _same_turn_failed(data, session_id, turn_id)
             if inherited:
                 job["failed"] = inherited
@@ -1018,19 +1062,23 @@ def dispatch(vault, session_id, turn_id, source=None, ids=None):
             job["status"] = "closed"
             job["closed"] = now.strftime(_TIME)
             changed = True
-        if changed:
+        told = _build_say(data, job, parts_all, out, _has_later(vault)) if job.get("build") and not (fresh and not made) else None
+        if changed or told:
             save(vault, data, jt)
     first = fresh and bool(made)
     say = None if (fresh and not made) else _say(first, done, approval, made, run, _done_count(data, job, out), len(failed))
+    if job.get("build"):
+        say = told
     if _is_self(job) and not done:
         say = None  # 自己當句做完，不說「我在背景整理」
     if not made and not run and others and approval is None:
-        say = OTHER_SESSION.format(n=others)  # 別的對話認領著：不說整理完了
+        say = None if job.get("build") else OTHER_SESSION.format(n=others)  # 別的對話認領著：不說整理完了
     n0 = sum(1 for b in data["batches"] if b.get("job") == job["job"]) - len(made)
     pend = {(k, x[1]) for k in KINDS for x in parts_all[k]}
     shown = _shown(_resumed(job, run) + made, n0, _is_self(job), vault, session_id, pend)
     has_job = not (fresh and not (made or approval))
-    return {"job": job["job"] if has_job else None, "turn": jt, "batches": shown, "running": len(run), "left": counts,
+    wait = {"others": others} if job.get("build") and others and not made and not run else {}  # 建置：等一下再派，不叫她再說（D-650）
+    return {**wait, "job": job["job"] if has_job else None, "turn": jt, "batches": shown, "running": len(run), "left": counts,
             "approval": approval, "done": done,
             "note_cmd": f'kb turn note --turn {jt} "{{做了什麼}}"' if done and not fresh else None, "stopped": False,
             "failed": [{"id": k, "kind": v["kind"], "reason": v["reason"]} for k, v in failed.items()],
@@ -1081,6 +1129,39 @@ def _say(first, done, approval, made, run, done_n, failed_n):
     if not (done_n or failed_n):
         return SAY_RUNNING.format(running=len(run) + len(made))
     return SAY_PROGRESS.format(done=done_n, failed=tail, running=len(run) + len(made))
+
+
+def _has_later(vault):
+    from kb._lib import build
+    return bool(build.later_prefixes(vault))
+
+
+def _build_progress(data, phase, out):
+    """同一段建置的每個 job 合起來：(做好的, 沒做成的, 講到幾成)。用編號算：中斷後換 job 做完的同一份只算一次。"""
+    jobs = [j for j in data["jobs"] if j.get("build") == phase]
+    done = set().union(*(_done_keys(data, j, out) for j in jobs))
+    failed = {k for j in jobs for k in j.get("failed") or {}} - done
+    return done, failed, max([j.get("told", 0) for j in jobs], default=0)
+
+
+def _build_say(data, job, parts, out, later=False):
+    """建置的進度（D-650）：超過 BUILD_SAY_MIN 份的，做卡每過一成講一次「做好 300／3,000 份」，讀完講一次；其他回 None。
+    講到幾成記在 job 的 told（改了就要存）。份數：同一段建置的每個 job（接手、排程接著讀的都算）做好的＋還在待做的卡（沒做成的不算）。"""
+    done, failed, before = _build_progress(data, job["build"], out)
+    did, bad = len(done), len(failed)
+    total = did + sum(1 for b, k, _i in parts["cards"] if b in ("new", "stale", "unlinked") and k not in failed)
+    if total + bad <= BUILD_SAY_MIN:
+        return None
+    if did >= total:
+        if before == 10:
+            return None
+        job["told"] = 10
+        return (SAY_BUILD_FIRST if later else SAY_BUILD_DONE).format(done=f"{did:,}", failed=SAY_FAILED.format(n=bad) if bad else "")
+    tenth = did * 10 // total
+    if tenth <= before:
+        return None
+    job["told"] = tenth
+    return SAY_BUILD.format(done=f"{did:,}", total=f"{total:,}")
 
 
 def _same_turn_failed(data, session_id, turn_id):
@@ -1264,13 +1345,15 @@ def _with_abs(base, item):
 
 def _done_count(data, job, out):
     """這次做好幾份：這個 job 的 cards 批次裡、現在已不在待做的卡。"""
-    if job is None:
-        return 0
+    return len(_done_keys(data, job, out)) if job is not None else 0
+
+
+def _done_keys(data, job, out):
     pending_keys = {key_of(b, i) for b, i in _todo_items(out, CARD_BUCKETS)}
     mine = [b for b in data["batches"] if b.get("job") == job["job"] and b.get("kind") == "cards"]
     items = {k for b in mine for k in b["items"]}
     told = {k for b in mine for k in b.get("failed") or {}} | set(job.get("failed") or {})  # 回報沒做成的不算做好（B-821）
-    return len(items - pending_keys - told)
+    return items - pending_keys - told
 
 
 def status(vault, session_id):
@@ -1413,6 +1496,37 @@ def ids_running(vault, session_id):
         return 0
     run = running(data, session_id, _now(), _minutes(vault))
     return sum(1 for b in run if b.get("job") == job["job"])
+
+
+def retry_failed(vault, session_id, turn_id):
+    """kb build redo cards（D-650）：這個對話沒做成的再試一次（同一個原因失敗一大片、修好之後）。沒做成的紀錄拿掉、
+    那幾批改成放掉的（不然下次派工又照做完了還在待做記成沒做成），下一次 dispatch 重切。在跑的批次不動。
+    沒回到待做的（記進待處理、讀不到的）紀錄留著，不然會算成做好。回幾份。"""
+    if not _path(vault).is_file():
+        return 0
+    with lock(vault):
+        data = load(vault)
+        parts = split(vault, _collect(vault))
+        back, keys = {x[1] for k in KINDS for x in parts[k]}, set()
+
+        def drop(row):  # 回到待做的拿掉，其他留著
+            keys.update(set(row.get("failed") or {}) & back)
+            if row.get("failed"):
+                row["failed"] = {k: v for k, v in row["failed"].items() if k not in back}
+        for j in data["jobs"]:
+            if j.get("session_id") == session_id and j.get("kind") != ADOPT:
+                drop(j)
+        for b in data["batches"]:
+            if b.get("status") == "done" and _job_session(data, b) == session_id:
+                drop(b)
+                if keys & set(b.get("items") or []):
+                    b["status"] = "released"
+        if not keys:
+            return 0
+        for k in keys:
+            (data.get("failures") or {}).pop(k, None)
+        save(vault, data, turn_id)
+    return len(keys)
 
 
 def given_up(vault):

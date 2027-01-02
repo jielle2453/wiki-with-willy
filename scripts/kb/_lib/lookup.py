@@ -15,6 +15,7 @@ tags（標籤字典第四節第 6 點）：實體清單的標籤正本 [{"field"
 D-645：沒登記時 statements 是文字提到問的字的口述（statements.matching，每條多 entities），多 statements_total；照簡稱查時不在它名下、
 提到那個字的另放 elsewhere_statements、elsewhere_statements_total，沒有就不帶。
 D-648：有 cards、mentions 或 elsewhere 時多 unsorted_files（像是同一件事、還沒整理的檔，unsorted.related），沒有就不帶。
+D-650：帶出來的名字有 AI 猜的、還沒跟她確認的，多 unsure [{"name","unsure"}]，沒有就不帶。
 推算 stale 的那筆 text 是 null、多 redo「依據變了，要用就重算：<how>」（B-100）；findings.brief 不動，綜合卡待辦要原文。
 """
 from pathlib import Path
@@ -196,7 +197,7 @@ def lookup(vault, query):
             out["no_name"] = no_name
         if not found:  # 還沒整理的檔沒有卡，可能就在裡面（#37）
             out["in_progress"], out["in_progress_total"] = wip_hint(vault, [query], sorted_=sorted_)
-        return _with_unsorted(vault, out, query, [], sorted_)
+        return _with_unsorted(vault, _with_unsure(ent, out), query, [], sorted_)
     prof = entities._profile(vault)
     name = e["name"]
     groups = cards._scan_groups(vault)[0]
@@ -255,7 +256,18 @@ def lookup(vault, query):
         files = [r for r in cards.wip(vault, sorted_=sorted_) if r["id"] not in listed and k in entities.key(r["name"])]
         if files:
             out["elsewhere_in_progress"] = files
-    return _with_unsorted(vault, out, query, [name, *(e.get("aliases") or [])], sorted_)
+    return _with_unsorted(vault, _with_unsure(ent, out), query, [name, *(e.get("aliases") or [])], sorted_)
+
+
+def _with_unsure(ent, out):
+    """這次帶出來的名字裡，AI 猜的、還沒跟她確認的（D-650）放 unsure；沒有就不帶這欄。"""
+    names = [out["entity"]["name"]] if out["entity"] else []
+    for key in ("cards", "mentions", "elsewhere", "agenda"):
+        names += [n for row in out.get(key) or [] for n in row.get("entities") or []]
+    got = entities.unsure_of(ent, names)
+    if got:
+        out["unsure"] = got
+    return out
 
 
 def _with_unsorted(vault, out, query, names, sorted_):

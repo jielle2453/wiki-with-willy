@@ -27,6 +27,7 @@ rule（D-642）：每個夾放什麼、檔名怎麼取、用哪份範本；list�
 import argparse
 import contextlib
 import json
+import math
 import os
 from datetime import date
 from pathlib import Path
@@ -302,12 +303,34 @@ def _reconcile(vault, raw, turn_id):
 
 
 def _scan_source(vault, raw, alias, turn_id):
-    """add、include：只掃那個來源；turn_id 是 None（--check）只比不套。回 (report, 有沒有改到清冊)。"""
-    report = inventory.scan(vault, sources_lib.Sources(vault, raw), only_roots=alias if isinstance(alias, list) else [alias])
+    """add、include：只掃那個來源；turn_id 是 None（--check）只比不套、只看檔名不讀內容（D-650）。回 (report, 有沒有改到清冊)。"""
+    look = {"quick": True, "seconds": float("inf"), "hash_budget": 0} if turn_id is None else {}
+    report = inventory.scan(vault, sources_lib.Sources(vault, raw),
+                            only_roots=alias if isinstance(alias, list) else [alias], **look)
     if turn_id is None or not inventory.has_changes(vault, report):
         return report, False
     inventory.apply(vault, report, turn_id)
     return report, True
+
+
+def _minutes(vault, n):
+    """n 份大約幾分鐘（同 plan._how_long 派製卡助手的算法）。"""
+    seconds = n * config.get(vault, "card_seconds_per_file") + config.get(vault, "card_batch_overhead_seconds")
+    return math.ceil(seconds / 60) if n else 0
+
+
+def _first_level(vault, report, alias):
+    """--check 的 folders（D-650）：每個第一層夾幾份、大約幾分鐘，份數多的在前；直接放在來源裡的檔算一列。檔名像密碼的不算。"""
+    from kb._lib.build import LOOSE
+    counts = {}
+    for e in report["entries"]:
+        if e.get("status") != "active" or e.get("read") == "credential":
+            continue
+        for a, rel in (inventory.split_uri(loc["uri"]) for loc in e["locations"]):
+            if a.casefold() == alias.casefold():
+                top = rel.split("/")[0] if "/" in rel else LOOSE
+                counts[top] = counts.get(top, 0) + 1
+    return [{"name": k, "files": n, "minutes": _minutes(vault, n)} for k, n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))]
 
 
 def _credential_rels(report, alias):
@@ -492,6 +515,8 @@ def _add(vault, args, as_json):
         print(json.dumps({"id": entry_id, "alias": alias, "spec": spec, "path": str(t), "files": files,
                           "credential_files": creds, "warnings": warnings, "check": bool(args.check),
                           "inventory": {"added": files, "restored": len(report["restored"]), "credential": len(creds)},
+                          **({"folders": _first_level(vault, report, alias),
+                              "minutes": _minutes(vault, files - len(creds))} if args.check else {}),
                           **({"left_in_vault": left} if alias == HOLD_DIR else {})},
                          ensure_ascii=False))
         return 0

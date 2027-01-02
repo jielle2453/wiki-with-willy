@@ -113,6 +113,8 @@
   "_why_adopt_chunk_chars": "kb build adopt --extract 把舊 wiki 切成段，每段最多幾個字（D-193）；製卡助手一批讀四段約五萬字不會被摺疊，一段夠放一整頁舊專案頁",
   "build_disk_warn_mb": 1024,
   "_why_build_disk_warn_mb": "kb build env 磁碟剩不到幾 MB 就提醒（D-189）：知識庫的卡、暫存與回合備份建置當天約幾百 MB，少於 1 GB 可能做到一半寫不下",
+  "build_first_folder_min": 500,
+  "_why_build_first_folder_min": "第一次建知識庫超過幾份才問「先讀哪個夾」（D-650）：每份 6 秒，500 份約 50 分鐘，少的等全部做完就好",
   "backup_keep": 3,
   "_why_backup_keep": "備份夾裡最多留幾份「我們做的」備份，更舊的刪（D-204）：三份夠回到上個月、也不會把隨身碟塞滿；客戶自己放的別的檔不碰",
   "snapshots_keep": 2,

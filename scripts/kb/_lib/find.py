@@ -255,6 +255,10 @@ def find(vault, q, today=None):
         if new:
             out["unsorted_files"] = new
     out["statements"], out["statements_total"] = statements.matching(vault, parsed)
+    unsure = entities.unsure_of(ent_data, [e["name"] for e in out["entities"]] +
+                                [n for f in out["files"] for n in f["entities"]])
+    if unsure:  # 名字是 AI 猜的、還沒跟她確認（D-650）：沒有就不帶這欄
+        out["unsure"] = unsure
     return out
 
 

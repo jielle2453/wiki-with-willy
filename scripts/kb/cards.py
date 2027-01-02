@@ -218,6 +218,7 @@ def _brief(data):
     return out
 
 
+TODO_FIRST = ("plan", "asks", "tell", "announce", "custom", "not_ingest_machine")
 NI_KEYS = ("plan", "asks", "tell", "announce", "set_aside")
 
 
@@ -246,6 +247,7 @@ def _todo(vault, args, as_json):
         extra = batches.custom(vault)
         if extra is not None:
             out = dict(out, custom=extra)  # B-818：整理後步驟，主對話自己做
+        out = {**{k: out[k] for k in TODO_FIRST if k in out}, **out}  # 份數多時後面看不到：要照做的排最前面（D-650 裁定 9）
         print(json.dumps(out, ensure_ascii=False))
         return 0
     limit = args.limit if args.limit is not None else config.get(vault, "ingest_auto_max")

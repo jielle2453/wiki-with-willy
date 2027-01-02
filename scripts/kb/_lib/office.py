@@ -1,8 +1,8 @@
 """做文件的工具與副本（produce 第 1 點，D-162、D-170）：kb office 的本體。不寫知識庫，只寫工作區 .system/temp/office/<回合>/。
 
 工具夾在 %LOCALAPPDATA%\\wiki-with-willy\\tools\\（node\\、pylib\\），按機器、不進知識庫，路徑不寫進任何狀態檔（D-019 同理，每次從環境變數算）。
-偵測：桌面版 Office 查登錄檔 App Paths（WINWORD、EXCEL、POWERPNT），LibreOffice 找 PATH 與常見位置，Node.js 與 npm 找 PATH，
-套件看工具夾裡的套件夾。轉 PDF、重算：有 Office 用 Office（PowerShell COM），否則 LibreOffice（--headless --norestore、
+偵測：桌面版 Office 查登錄檔 App Paths（WINWORD、EXCEL、POWERPNT），LibreOffice 找 PATH 與常見位置，Node.js 與 npm 找 PATH 與 NODE_DIR
+（剛裝完、Claude 還沒重開時 PATH 是舊的，D-650），套件看工具夾裡的套件夾。轉 PDF、重算：有 Office 用 Office（PowerShell COM），否則 LibreOffice（--headless --norestore、
 固定 profile 在 %TEMP%\\wiki-with-willy\\lo（短路徑：profile 路徑太長 LibreOffice 會閃退，測試後修正裁定 20 L-1；不寫進狀態檔）、
 輸出一律用 UTF-8 解，B-081 spike 結論 4）；都沒有回 Unavailable 帶固定句。setup 驗 import 成功才在工具夾寫「裝好了」記號
 （READY_NAME），check、setup 看記號不看夾在不在（L-2）。
@@ -39,6 +39,12 @@ NODE_PINS = {"docx": "9.16.2", "pptxgenjs": "4.0.1"}
 PY_REQUIREMENTS = ("config", "office-requirements.txt")  # 相對 plugin 根目錄
 PY_IMPORTS = "import defusedxml, lxml.etree, openpyxl, pypdfium2"
 NODE_REQUIRE = "require('docx'); require('pptxgenjs')"
+PY_DEPENDS = {"openpyxl": ("et-xmlfile",)}  # 一個一個裝時要一起列的相依（--require-hashes）
+PY_OWNS = {"pypdfium2": ("pypdfium2", "pypdfium2_raw", "pypdfium2_cfg", "pypdfium2_cli"), "openpyxl": ("openpyxl", "et_xmlfile")}  # 裝進工具夾的夾名跟套件名不同的
+PY_MODULES = {"lxml": "lxml.etree"}  # 驗載得起來時 import 的名字跟套件名不同的
+LACK = {"defusedxml": "跑改 Office 檔的腳本", "lxml": "跑改 Office 檔的腳本", "openpyxl": "新做 Excel", "pypdfium2": "讀 PDF、看版面",
+        "docx": "新做 Word", "pptxgenjs": "新做簡報"}
+ONE_TIMEOUT = 120  # 一個一個裝時每個最多幾秒
 VERIFY_TRIES = 4  # 第一次加重試三次
 VERIFY_WAIT = 5
 RUN_TAIL = 40
@@ -49,6 +55,7 @@ KIND_APP = {".docx": "word", ".doc": "word", ".docm": "word", ".rtf": "word", ".
             ".pptx": "powerpoint", ".ppt": "powerpoint", ".pptm": "powerpoint", ".odp": "powerpoint"}
 SOFFICE_PLACES = (r"C:\Program Files\LibreOffice\program\soffice.exe",
                   r"C:\Program Files (x86)\LibreOffice\program\soffice.exe")
+NODE_DIR = r"C:\Program Files\nodejs"  # winget 裝 Node.js 的位置
 
 # 固定句（spec 介面「降級固定句」）
 NO_CONVERTER = "這台沒有能轉 PDF 或重算的程式；要的話可以裝 LibreOffice（免費），或用 Word／Excel 打開另存"
@@ -168,9 +175,14 @@ def find_soffice():
     return next((p for p in SOFFICE_PLACES if os.path.isfile(p)), None)
 
 
+def _in_node_dir(name):
+    path = os.path.join(NODE_DIR, name)
+    return path if os.path.isfile(path) else None
+
+
 def find_node():
     """回 (node 路徑, 版本) 或 (None, None)。"""
-    node = _which("node")
+    node = _which("node") or _in_node_dir("node.exe")
     if not node:
         return None, None
     try:
@@ -181,7 +193,7 @@ def find_node():
 
 
 def find_npm():
-    return _which("npm") or _which("npm.cmd")
+    return _which("npm") or _which("npm.cmd") or _in_node_dir("npm.cmd")
 
 
 def _ready():
@@ -193,11 +205,11 @@ def _ready():
     return data if isinstance(data, dict) else {}
 
 
-def mark_ready(kind):
-    """setup 驗 import 成功後記一筆（kind 是 python 或 node）。"""
+def mark_ready(kind, value=True):
+    """setup 驗 import 成功後記一筆（kind 是 python 或 node）；只裝好一部分時 value 是裝好的那幾個。"""
     import json
     data = _ready()
-    data[kind] = True
+    data[kind] = value
     tools_dir().mkdir(parents=True, exist_ok=True)
     tmp = tools_dir() / (READY_NAME + ".tmp")
     tmp.write_text(json.dumps(data), encoding="utf-8")
@@ -206,14 +218,23 @@ def mark_ready(kind):
 
 def node_packages_ok():
     """有「裝好了」記號才算（只有夾、沒驗過 import 不算，L-2）。"""
-    return bool(_ready().get("node")) and all((node_modules() / name).is_dir() for name in NODE_PACKAGES)
+    return not node_packages_missing()
+
+
+def node_packages_missing():
+    return _missing("node", NODE_PACKAGES, node_modules())
+
+
+def _missing(kind, names, place):
+    """沒有「裝好了」記號就整組算缺（L-2）；有記號再看夾還在不在、裝好一部分的看名單。"""
+    ready = _ready().get(kind)
+    if not ready:
+        return list(names)
+    return [n for n in names if not (place / n).is_dir() or (isinstance(ready, list) and n not in ready)]
 
 
 def py_packages_missing():
-    """沒有「裝好了」記號就整組算缺（L-2）；有記號再看夾還在不在。"""
-    if not _ready().get("python"):
-        return list(PY_PACKAGES)
-    return [name for name in PY_PACKAGES if not (pylib() / name).is_dir()]
+    return _missing("python", PY_PACKAGES, pylib())
 
 
 def pdfium_ok():
@@ -224,7 +245,7 @@ def detect():
     """這台有什麼，回 dict（check 與其他子指令共用）。只讀。"""
     node, version = find_node()
     return {"office": find_office(), "soffice": find_soffice(), "node": node, "node_version": version,
-            "npm": find_npm(), "node_packages": node_packages_ok(), "py_missing": py_packages_missing(),
+            "npm": find_npm(), "node_packages": node_packages_ok(), "node_missing": node_packages_missing(), "py_missing": py_packages_missing(),
             "pdfium": pdfium_ok(), "tools": str(tools_dir())}
 
 
@@ -233,11 +254,11 @@ def capabilities(env):
     改 Word／Excel／簡報只要 python（office unpack／pack）；新做 Word、簡報要 Node.js 與 node 套件；新做 Excel 要 openpyxl；
     轉 PDF、看版面要 Office 或 LibreOffice（看版面另要 pypdfium2）；重算要 Excel 或 LibreOffice。"""
     can, later, cannot = ["改 Word", "改 Excel", "改簡報"], [], []
-    py_ready = not env["py_missing"]
-    if env["node"] and env["node_packages"]:
-        can += ["新做 Word", "新做簡報"]
-    elif env["node"] and env["npm"]:
-        later += ["新做 Word", "新做簡報"]
+    py_ready = "openpyxl" not in env["py_missing"]
+    lack = [] if env["node_packages"] else env.get("node_missing", NODE_PACKAGES)
+    if env["node"] and (env["npm"] or not lack):
+        for what, name in (("新做 Word", "docx"), ("新做簡報", "pptxgenjs")):
+            (later if name in lack else can).append(what)
     elif env["node"]:
         cannot.append(("新做 Word、新做簡報", "要重裝 Node.js"))  # 有 node 沒 npm：裝得不完整（L-5）
     else:
@@ -258,6 +279,11 @@ def capabilities(env):
     return {"can": can, "after_setup": later, "cannot": cannot, "setup": setup}
 
 
+def _node_text(env):
+    lack = env.get("node_missing", NODE_PACKAGES)
+    return "裝好了" if env["node_packages"] else "沒裝" if len(lack) == len(NODE_PACKAGES) else f"缺 {'、'.join(lack)}"
+
+
 def check_lines(env):
     office = env["office"]
     apps = [APP_NAMES[a] for a, p in office.items() if p]
@@ -266,7 +292,7 @@ def check_lines(env):
     if env["node"]:
         npm = "" if env["npm"] else "；沒有 npm（Node.js 裝得不完整）"
         version = f"（{env['node_version']}）" if env["node_version"] else ""
-        lines.append(f"Node.js：有{version}{npm}；工具夾 node 套件：{'裝好了' if env['node_packages'] else '沒裝'}")
+        lines.append(f"Node.js：有{version}{npm}；工具夾 node 套件：{_node_text(env)}")
     else:
         lines.append("Node.js：沒有")
     missing = env["py_missing"]
@@ -302,73 +328,168 @@ def _node_env():
     return env
 
 
-def _verify(argv, env):
-    """裝完驗載得起來：剛寫進去的 .pyd 可能被系統掃描擋一下（spike 結論 2），失敗等 VERIFY_WAIT 秒再試，最多 VERIFY_TRIES 次。
+def _npm_env(node):
+    """npm 跑的套件腳本要從 PATH 找到 node：剛裝完、PATH 還沒更新時補上 node 所在的夾。"""
+    env = dict(os.environ)
+    env["PATH"] = os.path.dirname(node) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _verify(argv, env, tries=VERIFY_TRIES):
+    """裝完驗載得起來：剛寫進去的 .pyd 可能被系統掃描擋一下（spike 結論 2），失敗等 VERIFY_WAIT 秒再試，最多 tries 次。
     回 (成功嗎, 試了幾次, 最後的輸出)。"""
     out = ""
-    for i in range(1, VERIFY_TRIES + 1):
+    for i in range(1, tries + 1):
         try:
             code, out = _call(argv, 60, env=env)
         except (OSError, subprocess.TimeoutExpired) as e:
             code, out = 1, str(e)
         if code == 0:
             return True, i, out
-        if i < VERIFY_TRIES:
+        if i < tries:
             _sleep(VERIFY_WAIT)
-    return False, VERIFY_TRIES, out
+    return False, tries, out
+
+
+def _run_install(argv, timeout, env=None):
+    """裝一次：成功回 None，失敗回原因。"""
+    try:
+        code, text = _call(argv, timeout, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return _short(e)
+    return None if code == 0 else _last_line(text)
+
+
+def _requirements():
+    """office-requirements.txt 照套件切開：{套件名: 那一段（版本加每個 hash）}。"""
+    text = plugin_root().joinpath(*PY_REQUIREMENTS).read_text(encoding="utf-8")
+    parts = re.split(r"^(?=[A-Za-z0-9_.-]+==)", text, flags=re.M)[1:]
+    return {x.split("==", 1)[0]: x for x in parts}
+
+
+def _pip(req, timeout, *more):
+    return _run_install([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", *more,
+                         "--require-hashes", "--target", str(pylib()), "-r", str(req)], timeout)
+
+
+def _pip_one(name, timeout):
+    """只裝一個（openpyxl 連相依）：照釘住的版本與 hash 檔裡它那一段，hash 一樣要對。"""
+    for d in PY_OWNS.get(name, (name,)):  # --target 不蓋已有的夾：上次沒裝好的整份拿掉，壞掉的才換得掉
+        for x in [pylib() / d, *pylib().glob(f"{d}-*.dist-info")]:
+            shutil.rmtree(x, ignore_errors=True)
+    parts = _requirements()
+    req = tools_dir() / f"req-{name}.txt"
+    try:
+        req.write_text("".join(parts[n] for n in PY_DEPENDS.get(name, ()) + (name,)), encoding="utf-8")
+        return _pip(req, min(timeout, ONE_TIMEOUT), "--retries", "1", "--timeout", "15")
+    except OSError as e:
+        return _short(e)
+    finally:
+        req.unlink(missing_ok=True)
+
+
+def _setup_python(missing, timeout, out):
+    """裝 python 那組，回這次裝好的。先整組裝；有一個不行就一個一個裝，能裝的照裝（D-650 裁定 12）。
+    上次裝好一部分的不清，只補缺的。沒裝成的原因放進 out["why"]。"""
+    have = [n for n in PY_PACKAGES if n not in missing]
+    if _is_reparse(pylib()):  # 是連結就不清（清了會刪到連過去的地方）
+        out["why"].append(f"python 工具夾是連結，不清它：{pylib()}；刪掉這個連結再跑一次 kb office setup")
+        return []
+    whole = None
+    if not have:
+        # --target 沒有 --upgrade 時 pip 不蓋掉已有的套件夾：先清空，裝進來的才會是釘住的版本
+        try:
+            if pylib().exists():
+                shutil.rmtree(pylib())
+            pylib().mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            out["why"].append(f"python 工具夾清不掉：{_short(e)}；關掉正在做文件的程式再跑一次 kb office setup")
+            return []
+        whole = _pip(plugin_root().joinpath(*PY_REQUIREMENTS), timeout)
+        if whole is None:
+            ok, out["tries"]["python"], text = _verify([sys.executable, "-c", PY_IMPORTS], _py_env())
+            if ok:
+                mark_ready("python")
+                return list(PY_PACKAGES)
+            out["why"].append(f"python 套件裝好了但載不起來：{_last_line(text)}；過一兩分鐘再跑一次 kb office setup")
+    got = []
+    for name in missing:
+        fresh = bool(have) or whole is not None  # 整組裝好只是載不起來的不重裝，也已經等過了
+        why = _pip_one(name, timeout) if fresh else None
+        if why is None:
+            mod = PY_MODULES.get(name, name)
+            ok, _n, text = _verify([sys.executable, "-c", f"import {mod}"], _py_env(), VERIFY_TRIES if fresh else 1)
+            why = None if ok else _last_line(text)
+        if why is None:
+            got.append(name)
+        else:
+            out["why"].append(f"{name} 裝不起來：{why}")
+    if got:
+        ready = [n for n in PY_PACKAGES if n in have or n in got]
+        mark_ready("python", True if len(ready) == len(PY_PACKAGES) else ready)
+    return got
+
+
+def _setup_node(env, timeout, out):
+    """裝 node 那組，回裝好的；先兩個一起，不行再一個一個。"""
+    home = tools_dir() / "node"
+
+    def install(names, seconds, *more):
+        return _run_install([env["npm"], "install", "--prefix", str(home), "--no-audit", "--no-fund", *more,
+                             "--save-exact", *(f"{n}@{NODE_PINS[n]}" for n in names)], seconds, env=_npm_env(env["node"]))
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        out["why"].append(f"node 套件裝不起來：{_short(e)}")
+        return []
+    whole = install(NODE_PACKAGES, timeout)
+    if whole is None:
+        ok, out["tries"]["node"], text = _verify([env["node"], "-e", NODE_REQUIRE], _node_env())
+        if ok:
+            mark_ready("node")
+            return list(NODE_PACKAGES)
+        out["why"].append(f"node 套件裝好了但載不起來：{_last_line(text)}")
+    got = []
+    for name in NODE_PACKAGES:
+        why = install((name,), min(timeout, ONE_TIMEOUT), "--fetch-retries=1") if whole is not None else None
+        if why is None:
+            ok, _n, text = _verify([env["node"], "-e", f"require('{name}')"], _node_env(), VERIFY_TRIES if whole is not None else 1)
+            why = None if ok else _last_line(text)
+        if why is None:
+            got.append(name)
+        else:
+            out["why"].append(f"{name} 裝不起來：{why}")
+    if got:
+        mark_ready("node", True if len(got) == len(NODE_PACKAGES) else got)
+    return got
+
+
+def lack_line(names):
+    """沒裝成的：缺哪個、少了什麼功能。"""
+    return "還缺 " + "、".join(f"{n}（{LACK[n]}）" for n in names) + "：這幾樣先不能用，其他不受影響"
 
 
 def setup(timeout=600):
-    """裝到工具夾。回 {"already", "python", "node", "skipped_node", "seconds", "tries"}；裝不起來丟 Unavailable。"""
+    """裝到工具夾，有一個裝不起來其他照裝。回 {"already","python","node","failed"（沒裝成的）,"why","skipped_node","seconds","tries"}；
+    這次一個都沒裝成丟 Unavailable（原因，最後接缺哪個）。"""
     env = detect()
     need_py = bool(env["py_missing"])
     need_node = bool(env["node"] and env["npm"] and not env["node_packages"])
-    out = {"already": False, "python": [], "node": [], "skipped_node": not (env["node"] and env["npm"]),
-           "has_node": bool(env["node"]),
+    out = {"already": False, "python": [], "node": [], "failed": [], "why": [],
+           "skipped_node": not (env["node"] and env["npm"]), "has_node": bool(env["node"]),
            "seconds": 0, "tries": {}}
     if not need_py and not need_node:
         out["already"] = True
         return out
     started = _clock()
     if need_py:
-        # --target 沒有 --upgrade 時 pip 不蓋掉已有的套件夾：先清空，裝進來的才會是釘住的版本
-        if _is_reparse(pylib()):  # 是連結就不清（清了會刪到連過去的地方）
-            raise Unavailable(f"python 工具夾是連結，不清它：{pylib()}；刪掉這個連結再跑一次 kb office setup")
-        try:
-            if pylib().exists():
-                shutil.rmtree(pylib())
-            pylib().mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            raise Unavailable(f"python 工具夾清不掉：{_short(e)}；關掉正在做文件的程式再跑一次 kb office setup") from None
-        req = plugin_root().joinpath(*PY_REQUIREMENTS)
-        try:
-            code, text = _call([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
-                                "--require-hashes", "--target", str(pylib()), "-r", str(req)], timeout)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise Unavailable(f"python 套件裝不起來：{_short(e)}") from None
-        if code != 0:
-            raise Unavailable(f"python 套件裝不起來：{_last_line(text)}")
-        ok, tries, text = _verify([sys.executable, "-c", PY_IMPORTS], _py_env())
-        out["tries"]["python"] = tries
-        if not ok:
-            raise Unavailable(f"python 套件裝好了但載不起來：{_last_line(text)}；過一兩分鐘再跑一次 kb office setup")
-        mark_ready("python")
-        out["python"] = list(PY_PACKAGES)
+        out["python"] = _setup_python(env["py_missing"], timeout, out)
+        out["failed"] += [n for n in env["py_missing"] if n not in out["python"]]
     if need_node:
-        (tools_dir() / "node").mkdir(parents=True, exist_ok=True)
-        try:
-            code, text = _call([env["npm"], "install", "--prefix", str(tools_dir() / "node"), "--no-audit", "--no-fund",
-                                "--save-exact", *(f"{n}@{v}" for n, v in NODE_PINS.items())], timeout)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise Unavailable(f"node 套件裝不起來：{_short(e)}") from None
-        if code != 0:
-            raise Unavailable(f"node 套件裝不起來：{_last_line(text)}")
-        ok, tries, text = _verify([env["node"], "-e", NODE_REQUIRE], _node_env())
-        out["tries"]["node"] = tries
-        if not ok:
-            raise Unavailable(f"node 套件裝好了但載不起來：{_last_line(text)}")
-        mark_ready("node")
-        out["node"] = list(NODE_PACKAGES)
+        out["node"] = _setup_node(env, timeout, out)
+        out["failed"] += [n for n in NODE_PACKAGES if n not in out["node"]]
+    if not (out["python"] or out["node"]):
+        raise Unavailable("；".join(out["why"]) + "；" + lack_line(out["failed"]))
     out["seconds"] = round(_clock() - started, 1)
     return out
 
